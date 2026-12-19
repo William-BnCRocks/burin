@@ -50,7 +50,8 @@
         const signatures = new Map();
         for (const view of views) {
             const doc = view.frame.contentDocument;
-            for (const group of doc.querySelectorAll("[data-burin-clock] [data-burin-layer]")) {
+            // Every pane mounts the same document, so a group's position identifies it.
+            for (const [slot, group] of [...doc.querySelectorAll("[data-burin-clock] [data-burin-layer]")].entries()) {
                 if (!group.getClientRects().length) continue;
                 const type = group.dataset.burinLayer;
                 const active = [...group.children].filter(child => {
@@ -60,12 +61,12 @@
                 const node = active[0];
                 const signature = node?.getAttribute("src") || node?.innerText;
                 if (active.length !== 1 || node !== group.children[expected] ||
-                    (signatures.has(type) && signatures.get(type) !== signature)) {
+                    (signatures.has(slot) && signatures.get(slot) !== signature)) {
                     status.textContent = "Mismatch at " + view.width + "px · " + type +
                         " · expected slide " + (expected + 1);
                     return;
                 }
-                signatures.set(type, signature);
+                signatures.set(slot, signature);
             }
         }
         if (signatures.size) status.textContent += "  ·  Verified";
@@ -118,16 +119,21 @@
         if (control) root.querySelector('[data-burin-id="' + (control >>> 0) + '"]')?.setAttribute("data-etch-focus", "");
     }
     function field(id, key, klen, ptr, len, checked) {
-        const doc = views[id-1].frame.contentDocument;
-        const control = doc.querySelector('[data-etch-key="' + CSS.escape(text(key,klen)) + '"]');
+        const doc = views[id-1].frame.contentDocument, name = text(key,klen), value = text(ptr,len);
+        // A radio group checks the member its value names and clears the others.
+        const group = [...doc.querySelectorAll('[data-etch-group="' + CSS.escape(name) + '"]')];
+        if (group.length) {
+            const choice = group.find(radio => radio.dataset.etchKey === value);
+            if (value && !choice) throw Error("Etch control is missing.");
+            for (const radio of group) radio.checked = radio === choice;
+            return;
+        }
+        const control = doc.querySelector('[data-etch-key="' + CSS.escape(name) + '"]');
         if (!control) throw Error("Etch control is missing.");
         // Toggle events from this write report the delivered state, which Etch ignores.
         if (control.localName === "details") control.open = !!checked;
         else if (control.type === "radio" || control.type === "checkbox") control.checked = !!checked;
-        else {
-            const value = text(ptr,len);
-            if (control.value !== value) control.value = value;
-        }
+        else if (control.value !== value) control.value = value;
     }
     function mount(id, revision, ptr, len, owned) {
         const frame = views[id-1].frame, doc = frame.contentDocument, focused = doc.hasFocus();
@@ -142,8 +148,12 @@
         // A retired document can blur synchronously while its replacement mounts.
         views[id-1].root = root;
         doc.replaceChild(root, doc.documentElement);
+        const forms = [...root.querySelectorAll("form")];
         root.querySelectorAll("form input,form select,form textarea").forEach((node, i) => {
             node.dataset.etchKey = node.dataset.burinId || "slot-" + i;
+            // A browser checks one radio per form owner and name. Etch retains
+            // that group as one field whose value is the checked member's key.
+            if (node.type === "radio" && node.name) node.dataset.etchGroup = "radio-" + forms.indexOf(node.form) + "-" + node.name;
         });
         root.querySelectorAll("details").forEach((node, i) => { node.dataset.etchKey = "details-" + i; });
         const current = node => views[id-1]?.root === root && root.contains(node);
@@ -155,12 +165,15 @@
         root.addEventListener("focusin", focus);
         root.addEventListener("focusout", focus);
         const edit = node => {
-            const key = node.dataset.etchKey;
+            const group = node.dataset.etchGroup, key = group ?? node.dataset.etchKey;
             // A queued event can outlive its document or its pane.
             if (!key || !current(node)) return;
             const details = node.localName === "details";
+            // Whichever radio reports it, a group sends its current choice or none.
+            const choice = group && [...root.querySelectorAll('[data-etch-group="' + CSS.escape(group) + '"]')].find(radio => radio.checked);
+            const value = group ? choice?.dataset.etchKey ?? "" : details ? "" : node.value;
             try {
-                if (!etch.input(id, revision, ...send(key, details ? "" : node.value), details ? node.open : node.checked))
+                if (!etch.input(id, revision, ...send(key, value), group ? !!choice : details ? node.open : node.checked))
                     throw Error("Etch refused this edit.");
             } catch (err) {
                 // Etch remounts only this view from its accepted edits.

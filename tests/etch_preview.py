@@ -189,9 +189,12 @@ def check(browser, base):
     page.emulate_media(reduced_motion="no-preference")
     expect(page.locator("footer")).to_have_text(re.compile(r"Slide 2 of 3.*Verified"))
     page.emulate_media(reduced_motion="reduce")
+    # Two caption groups with different text verify against themselves.
     for view in views:
         expect(view.get_by_text("Rose", exact=True)).to_be_visible()
         expect(view.get_by_text("Mint", exact=True)).to_be_hidden()
+        expect(view.get_by_text("Two", exact=True)).to_be_visible()
+        expect(view.get_by_text("One", exact=True)).to_be_hidden()
     history = initial + [("GET", saved), ("GET", "/"), ("GET", "/missing.html"), ("GET", "/automatic.html")]
     assert requests == history, requests
 

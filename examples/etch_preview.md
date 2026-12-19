@@ -15,6 +15,8 @@ Click **Save** for a single GET navigation. Use **Back** in the tester to return
 [HtmlSession](../src/etch_html.zig) keeps the source bytes, route history, field values and slide
 deadline in Zig/Wasm. Each attached viewer consumes its own updates. The browser adapter translates
 native events, fetches the next page, updates the addressed DOM and checks the rendered layers.
+Each slide layer group is compared only with the same group in the other views, so
+several caption or image groups can share one clock.
 A failed projection identifies the affected width. The other views keep receiving
 updates. On the next delivery Etch remounts the failed view and replays its
 current state. It rejects input from that view until delivery succeeds, and
@@ -95,7 +97,8 @@ the generated Wasm, its returned content type and policy, and
   highlight. When a view is remounted, keyboard focus returns to the same
   control only if that view still has focus and the control can take it;
   otherwise the highlight is cleared. Committed text, disclosure state, history and the slideshow clock
-  are shared.
+  are shared. Radio buttons sharing a form and name are retained as one choice,
+  as the browser groups them.
   Reduced motion stops automatic advances.
 - An app request times out after five seconds. The current document stays
   mounted and can be used while you retry. Check whether a submitted form

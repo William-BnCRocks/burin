@@ -2,6 +2,9 @@ const ui = @import("burin").ui;
 
 const labels = [_]ui.Node{ .{ .caption = "Mint" }, .{ .caption = "Rose" }, .{ .caption = "Sky" } };
 const captions = ui.arrange(.{ .slides = .captions }, .{ .column = &labels });
+// A second caption group under the same clock shows different text.
+const numbers = [_]ui.Node{ .{ .caption = "One" }, .{ .caption = "Two" }, .{ .caption = "Three" } };
+const counts = ui.arrange(.{ .slides = .captions }, .{ .column = &numbers });
 // The breakpoint applies to the slide layer itself rather than to a wrapper.
 const narrow = ui.arrange(.{ .slides = .captions, .visible_below = 860 }, .{ .column = &labels });
 const wide = ui.arrange(.{ .slides = .captions, .visible_from = 860 }, .{ .column = &labels });
@@ -36,6 +39,7 @@ pub const app: ui.App = .{
         .{ .path = "/automatic.html", .title = "Automatic", .children = &.{
             ui.arrange(.{ .slides = .{ .clock = .{ .count = labels.len, .interval_ms = 1500, .fade_ms = 80 } } }, .{ .column = &.{
                 captions,
+                counts,
             } }),
         } },
     },

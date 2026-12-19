@@ -124,17 +124,35 @@ console.log("Etch Wasm delivery, focus ownership and partial projection recovery
 // Drive the browser adapter with stand-in DOM bindings and the same Wasm.
 const dashed = key => "data-" + key.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
 class Element {
+    #checked = false;
     constructor(localName, attributes = {}, children = []) {
         Object.assign(this, {localName, attributes: new Map(Object.entries(attributes)), children, listeners: {}});
         this.type = attributes.type ?? localName;
+        this.name = attributes.name ?? "";
         this.value = attributes.value ?? "";
-        this.checked = this.open = false;
+        this.checked = "checked" in attributes;
+        this.open = false;
+        this.style = {props: new Map(), setProperty(name, value) { this.props.set(name, value); }};
         this.dataset = new Proxy({}, {
             get: (_, key) => this.attributes.get(dashed(key)),
             set: (_, key, value) => (this.attributes.set(dashed(key), String(value)), true),
         });
         for (const child of children) child.parentNode = this;
     }
+    get form() { return this.parentNode?.closest("form") ?? null; }
+    get checked() { return this.#checked; }
+    // Checking a radio unchecks the others with the same form owner and name.
+    set checked(value) {
+        this.#checked = value;
+        const name = this.attributes.get("name");
+        if (!value || this.type !== "radio" || !name) return;
+        let scope = this;
+        while (scope.parentNode) scope = scope.parentNode;
+        for (const other of scope.querySelectorAll(`input[name="${name}"]`))
+            if (other !== this && other.type === "radio" && other.form === this.form) other.#checked = false;
+    }
+    getClientRects() { return [{}]; }
+    getAnimations() { return []; }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     setAttribute(name, value) { this.attributes.set(name, value); }
     removeAttribute(name) { this.attributes.delete(name); }
@@ -194,6 +212,18 @@ const page = () => new Element("html", {class: "burin"}, [new Element("body", {}
     form({method: "POST", action: "/save?x=1"}, [field("input", "method", 1), field("input", "getAttribute", 2),
         field("input", "action", 3), field("textarea", "note", 4), new Element("button", {name: "go", value: "1"})]),
     form({}, [field("input", "q", 5)]),
+    // The second "a" repeats a value. Another form reuses the name.
+    form({}, ["a", "b", "a"].map(value => new Element("input", {type: "radio", name: "choice", value}))
+        .concat(new Element("input", {type: "radio", value: "alone"}))),
+    form({}, [new Element("input", {type: "radio", name: "choice", value: "x", checked: ""}),
+        new Element("input", {type: "radio", name: "choice", value: "y"})]),
+])]);
+// One clock drives two caption groups with different text.
+const caption = (...texts) => new Element("div", {"data-burin-layer": "captions"},
+    texts.map(innerText => Object.assign(new Element("span"), {innerText})));
+const slides = () => new Element("html", {class: "burin"}, [new Element("body", {}, [
+    new Element("div", {"data-burin-clock": "3,1000"}, [caption("Mint", "Rose", "Sky"), caption("One", "Two", "Three"),
+        new Element("div", {}, [0, 2, 4].map(value => new Element("input", {type: "radio", "data-burin-slide": "", name: "burin-slide", value: String(value)})))]),
 ])]);
 class FormData {
     constructor(form, submitter) {
@@ -205,7 +235,7 @@ class FormData {
 class DOMParser {
     parseFromString(raw) {
         assert(raw.startsWith("/"));
-        const root = page(), doc = new Element("#document", {}, [root]);
+        const root = raw === "/slides" ? slides() : page(), doc = new Element("#document", {}, [root]);
         doc.documentElement = root;
         return doc;
     }
@@ -234,13 +264,21 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
             this.documentElement = root;
             if (lost) fire(lost, "focusout");
         },
-        querySelector(selector) { return this.documentElement.querySelector(selector); }};
+        querySelector(selector) { return this.documentElement.querySelector(selector); },
+        querySelectorAll(selector) { return this.documentElement.querySelectorAll(selector); },
+        // The generated stylesheet shows the slide that the clock's properties select.
+        defaultView: {getComputedStyle(node) {
+            const index = node.parentNode.children.indexOf(node), clock = node.closest("[data-burin-clock]");
+            return {opacity: "1", visibility: node.style.props.get("visibility") ??
+                clock.style.props.get("--burin-visibility-" + index) ?? (index ? "hidden" : "visible")};
+        }}};
     return node;
 }};
 const scope = {document, fetch, Element, FormData, DOMParser, location: {origin: "http://127.0.0.1"},
     WebAssembly: {instantiateStreaming: (_, imports) => WebAssembly.instantiate(wasm, imports)},
     matchMedia: () => ({matches: true}), CSS: {escape: String}, ResizeObserver: class { observe() {} },
-    requestAnimationFrame: () => 0};
+    // Slides advance only by explicit selection here, so only paint waits run.
+    requestAnimationFrame: callback => callback.name === "tick" ? 0 : setTimeout(callback)};
 new Function(...Object.keys(scope), await readFile("src/etch_preview.js", "utf8"))(...Object.values(scope));
 async function until(done) {
     for (let i = 0; i < 1000 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 1));
@@ -363,11 +401,35 @@ shown("q", "");
 assert(!/failed/.test(status.textContent), status.textContent);
 assert.equal(requests.length, 3);
 
+// Each radio group keeps one choice, so returning to an earlier option, a
+// repeated value and a nameless radio reach every pane. The other form's
+// group with the same name keeps its default.
+const radios = (root, form) => root.querySelectorAll("form")[form].querySelectorAll("input");
+const pick = (root, form, index) => fire(Object.assign(radios(root, form)[index], {checked: true}), "change");
+const picked = (form, expected) => assert.deepEqual(panes().map(root => radios(root, form).map(radio => radio.checked)), [expected, expected, expected]);
+picked(3, [true, false]);
+pick(panes()[0], 2, 0);
+pick(panes()[1], 2, 1);
+pick(panes()[2], 2, 0);
+picked(2, [true, false, false, false]);
+pick(panes()[1], 2, 2);
+picked(2, [false, false, true, false]);
+pick(panes()[0], 2, 3);
+picked(2, [false, false, true, true]);
+picked(3, [true, false]);
+pick(panes()[2], 3, 1);
+pick(panes()[2], 2, 0);
+assert(!/failed/.test(status.textContent), status.textContent);
+
 // Retired documents stay inert after a preset change.
 const retired = panes();
 sizes.value = "859×900, 860×900, 861×900";
 sizes.onchange();
 shown("note", "tea");
+picked(2, [true, false, false, true]);
+picked(3, [false, true]);
+pick(retired[0], 2, 1);
+picked(2, [true, false, false, true]);
 assert(fire(retired[0].querySelector("a"), "click").defaultPrevented);
 fire(retired[1].querySelector("form"), "submit", {submitter: control(retired[1], "go")});
 type(retired[2], "note", "retired");
@@ -377,4 +439,25 @@ assert.equal(requests.length, 3);
 fire(panes()[1].querySelectorAll("form")[1], "submit");
 await loaded(4);
 assert.deepEqual(requests[3], ["GET", "/save?q=", undefined]);
+
+// Verification compares each layer group only with the same group in the
+// other panes, and still reports a group that disagrees.
+const dot = (root, index) => root.querySelectorAll("input[data-burin-slide]")[index];
+path.value = "/slides";
+path.onkeydown({key: "Enter"});
+await until(() => /Slide 1 of 3.*Verified$/.test(status.textContent));
+fire(dot(panes()[2], 1), "click");
+await until(() => /Slide 2 of 3.*Verified$/.test(status.textContent));
+const late = panes()[1].querySelectorAll('[data-burin-layer="captions"]')[1].children;
+late[1].style.setProperty("visibility", "hidden");
+late[2].style.setProperty("visibility", "visible");
+fire(dot(panes()[0], 1), "click");
+await until(() => status.textContent === "Mismatch at 860px · captions · expected slide 2");
+late[1].style.props.clear();
+late[2].style.props.clear();
+fire(dot(panes()[0], 1), "click");
+await until(() => /Slide 2 of 3.*Verified$/.test(status.textContent));
+panes()[2].querySelectorAll('[data-burin-layer="captions"]')[0].children[1].innerText = "Changed";
+fire(dot(panes()[0], 1), "click");
+await until(() => status.textContent === "Mismatch at 861px · captions · expected slide 2");
 console.log("Etch adapter navigation gates, authored form attributes and edit restoration passed");
