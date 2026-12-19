@@ -1,0 +1,237 @@
+// Exercise refused edits and widths against the compiled tests/components_apple_viewport.zig ABI.
+#import <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#import "ios_test_tap.h"
+typedef UIView View;
+typedef UITextView Editor;
+typedef UITextView Secure;
+#else
+#import <AppKit/AppKit.h>
+typedef NSView View;
+typedef NSTextView Editor;
+typedef NSSecureTextField Secure;
+#endif
+#include <stdio.h>
+#include "burin_components.h"
+
+View *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
+
+static NSString *body;
+
+static void Collect(View *view, Class kind, NSMutableArray *out) {
+    if ([view isKindOfClass:kind]) [out addObject:view];
+    for (View *child in view.subviews) Collect(child, kind, out);
+}
+
+static id Labelled(View *host, Class kind, NSString *label) {
+    NSMutableArray *all = [NSMutableArray array];
+    Collect(host, kind, all);
+    id hit = nil;
+    for (id control in all) {
+        if (![[control accessibilityLabel] isEqual:label]) continue;
+        if (hit) return nil; // A stale duplicate is a failure.
+        hit = control;
+    }
+    return hit;
+}
+
+static id Button(View *host, NSString *title) {
+    NSMutableArray *all = [NSMutableArray array];
+#if TARGET_OS_IOS
+    Collect(host, UIButton.class, all);
+    for (UIButton *button in all)
+        if ([button.configuration.attributedTitle.string isEqual:title]) return button;
+#else
+    Collect(host, NSButton.class, all);
+    for (NSButton *button in all)
+        if ([button.title isEqual:title]) return button;
+#endif
+    return nil;
+}
+
+static BOOL Shown(View *host, NSString *text) {
+    NSMutableArray *all = [NSMutableArray array];
+#if TARGET_OS_IOS
+    Collect(host, UILabel.class, all);
+    for (UILabel *label in all)
+        if (!label.hidden && [label.text isEqual:text]) return YES;
+#else
+    Collect(host, NSTextField.class, all);
+    for (NSTextField *label in all)
+        if (!label.hidden && [label.stringValue isEqual:text]) return YES;
+#endif
+    return NO;
+}
+
+static void Press(id button) {
+#if TARGET_OS_IOS
+    Tap(button);
+#else
+    NSButton *control = button;
+    [NSApp sendAction:control.action to:control.target from:control];
+#endif
+}
+
+static BOOL Submit(View *host) {
+    body = nil;
+    Press(Button(host, @"Save"));
+    return body != nil;
+}
+
+static void Resize(View *host, CGFloat width, CGFloat height) {
+#if TARGET_OS_IOS
+    host.frame = CGRectMake(0, 0, width, height);
+    [host layoutIfNeeded];
+#else
+    [host.window setContentSize:CGSizeMake(width, height)];
+    [host layoutSubtreeIfNeeded];
+#endif
+}
+
+// Let deferred host work run, then lay out as a display pass would.
+static void Settle(View *host) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+#if TARGET_OS_IOS
+    [host layoutIfNeeded];
+#else
+    [host layoutSubtreeIfNeeded];
+#endif
+}
+
+#if !TARGET_OS_IOS
+// AppKit edits a secure field through the window's field editor.
+static NSTextView *Editing(Secure *field) {
+    return (NSTextView *)field.currentEditor;
+}
+#endif
+
+static NSString *Value(Secure *field) {
+#if TARGET_OS_IOS
+    return field.text;
+#else
+    return Editing(field) ? Editing(field).string : field.stringValue;
+#endif
+}
+
+static BOOL Focused(Secure *field) {
+#if TARGET_OS_IOS
+    return field.isFirstResponder;
+#else
+    return Editing(field) && field.window.firstResponder == Editing(field);
+#endif
+}
+
+// Type as the user would. AppKit needs the field editor, so it focuses first.
+static BOOL Enter(Secure *field, NSString *text) {
+#if TARGET_OS_IOS
+    field.text = text;
+    [field.delegate textViewDidChange:field];
+    return field.window && [field becomeFirstResponder];
+#else
+    if (!Focused(field) && ![field.window makeFirstResponder:field]) return NO;
+    NSTextView *editor = Editing(field);
+    editor.string = text;
+    [editor didChangeText];
+    return YES;
+#endif
+}
+
+static BOOL Compose(Secure *field, NSString *text) {
+#if TARGET_OS_IOS
+    field.selectedRange = NSMakeRange(field.text.length, 0);
+    [field setMarkedText:text selectedRange:NSMakeRange(text.length, 0)];
+    return field.markedTextRange != nil;
+#else
+    NSTextView *editor = Editing(field);
+    editor.selectedRange = NSMakeRange(editor.string.length, 0);
+    [editor setMarkedText:text selectedRange:NSMakeRange(text.length, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    return editor.hasMarkedText;
+#endif
+}
+
+static void Unmark(Secure *field) {
+#if TARGET_OS_IOS
+    [field unmarkText];
+#else
+    [Editing(field) unmarkText];
+#endif
+}
+
+static int Check(void) {
+    // The account page fits 700 and overflows from 900, which keeps 700.
+    burin_ui_set_viewport_width(700);
+    if (burin_ui_viewport_width() != 700) return 10;
+    if (burin_ui_set_viewport_width(1000) || burin_ui_viewport_width() != 700) return 11;
+
+    View *host = BurinCreateComponentView(^(int kind, NSString *path, NSString *data) {
+        (void)path;
+        if (kind == 3) body = data;
+    });
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 200)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 700, 200);
+    Secure *pin = Labelled(host, [Secure class], @"PIN");
+    if (!pin || !Labelled(host, [Editor class], @"Note") || !Button(host, @"Report") ||
+        Button(host, @"Details") || Shown(host, @"Row")) return 20;
+    BOOL focus = Enter(pin, @"1234");
+#if !TARGET_OS_IOS
+    if (!focus) return 21;
+#endif
+    if (!Submit(host) || ![body isEqual:@"pin=1234&note=&action=save"]) return 22;
+
+    // A refused secure edit stays in the replacement editor when a width
+    // change rebuilds its page, and the accepted value is never submitted.
+    NSString *refused = [@"" stringByPaddingToLength:4097 withString:@"7" startingAtIndex:0];
+    Enter(pin, refused);
+    if (Submit(host)) return 23;
+    Resize(host, 500, 200);
+    Secure *replaced = Labelled(host, [Secure class], @"PIN");
+    if (!replaced || replaced == pin || Labelled(host, [Editor class], @"Note") ||
+        ![Value(replaced) isEqual:refused]) return 24;
+    if (focus && !Focused(replaced)) return 25;
+    if (Submit(host)) return 26;
+    Resize(host, 700, 200);
+    pin = Labelled(host, [Secure class], @"PIN");
+    if (!pin || ![Value(pin) isEqual:refused] || Submit(host)) return 27;
+    Enter(pin, @"5678");
+    if (!Submit(host) || ![body isEqual:@"pin=5678&note=&action=save"]) return 28;
+
+    // Secure composition that ends on the characters it shows reports no
+    // edit. The pending width still follows once those characters are saved.
+    if (focus && Compose(pin, @"9")) {
+        Resize(host, 500, 200);
+        if (!Labelled(host, [Editor class], @"Note") || burin_ui_viewport_width() != 700) return 30;
+        Unmark(pin);
+        Settle(host);
+        if (Labelled(host, [Editor class], @"Note") || burin_ui_viewport_width() != 500) return 31;
+        if (!Submit(host) || ![body isEqual:@"pin=56789&note=&action=save"]) return 32;
+        Resize(host, 700, 200);
+    }
+
+    // A refused width keeps the mounted page and the model's width. Another
+    // page is offered that width again and shows its wide-only control.
+    Resize(host, 1000, 200);
+    if (burin_ui_viewport_width() != 700 || !Labelled(host, [Editor class], @"Note") ||
+        Shown(host, @"Row") || Shown(host, @"Unable to display content.")) return 40;
+    Press(Button(host, @"Report"));
+    Settle(host);
+    if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") ||
+        Labelled(host, [Secure class], @"PIN")) return 41;
+    return 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+#if !TARGET_OS_IOS
+        [NSApplication sharedApplication];
+#endif
+        int failure = Check();
+        if (failure) fprintf(stderr, "viewport edit check %d failed\n", failure);
+        else puts("Refused viewport edits and widths passed");
+        return failure;
+    }
+}

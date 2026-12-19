@@ -82,17 +82,30 @@ static UILabel *Label(const BurinElement *element) {
     UIStackView *_root;
     NSMutableArray<UITextView *> *_fields;
     NSMutableSet<UITextView *> *_rejectedFields;
+    // Refused drafts of hidden editors by field ID, until they return, the
+    // user corrects them or navigation leaves the page.
+    NSMutableDictionary<NSNumber *, NSString *> *_dormant;
+    // Form action by editor and submit ID, and link IDs, kept for hidden
+    // controls until navigation.
+    NSMutableDictionary<NSNumber *, NSString *> *_forms;
+    NSMutableSet<NSNumber *> *_links;
     BOOL _showingEditError;
     BurinSnapshot *_snapshot;
     UIStackView *_page;
     CGFloat _viewportWidth;
+    CGFloat _refusedWidth;
     BOOL _viewportPending;
+    NSMutableSet<NSNumber *> *_composed;
     uint32_t _focusTarget;
     NSRange _focusSelection;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
+    _dormant = [NSMutableDictionary dictionary];
+    _forms = [NSMutableDictionary dictionary];
+    _links = [NSMutableSet set];
+    _composed = [NSMutableSet set];
     _error = [UILabel new];
     _error.numberOfLines = 0;
     _error.hidden = YES;
@@ -136,13 +149,47 @@ static UILabel *Label(const BurinElement *element) {
     UIEdgeInsets insets = self.safeAreaInsets;
     CGFloat width = CGRectGetWidth(self.bounds) - insets.left - insets.right;
     _viewportPending = NO;
-    if (width <= 0 || width == _viewportWidth) return NO;
+    if (width <= 0 || width == _viewportWidth || width == _refusedWidth) {
+        [_composed removeAllObjects];
+        return NO;
+    }
     // Composition belongs to the mounted editor, so its control must stay
     // available until it commits. Install the new bounds after that.
-    for (UITextView *field in _fields) if (field.markedTextRange) _viewportPending = YES;
-    if (_viewportPending) return NO;
+    if ([self composing]) {
+        _viewportPending = YES;
+        for (UITextView *field in _fields) if (field.markedTextRange) [_composed addObject:@(field.tag)];
+        [self awaitComposition];
+        return NO;
+    }
+    // A composition can end on the characters it showed, which reports no
+    // edit. Save them before the new bounds can hide their editor.
+    for (UITextView *field in _fields) if ([_composed containsObject:@(field.tag)]) [self save:field];
+    [_composed removeAllObjects];
+    // Zero means unchanged or refused, so read back the width the model kept.
+    BOOL changed = burin_ui_set_viewport_width((float)width) != 0;
+    if (burin_ui_viewport_width() != (float)width) {
+        // An overflowing projection keeps the previous bounds and controls.
+        // This projection is not offered the same width again.
+        _refusedWidth = width;
+        return NO;
+    }
     _viewportWidth = width;
-    return burin_ui_set_viewport_width((float)width) != 0;
+    _refusedWidth = 0;
+    return changed;
+}
+
+- (BOOL)composing {
+    for (UITextView *field in _fields) if (field.markedTextRange) return YES;
+    return NO;
+}
+
+// Composition can end without changing its characters, so no edit reports
+// it. Look again until the deferred bounds can be installed.
+- (void)awaitComposition {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:_cmd object:nil];
+    if (!_viewportPending || !self.window) return;
+    if (![self composing]) [self setNeedsLayout];
+    else [self performSelector:_cmd withObject:nil afterDelay:0.1 inModes:@[NSRunLoopCommonModes]];
 }
 
 - (void)layoutSubviews {
@@ -165,21 +212,23 @@ static UILabel *Label(const BurinElement *element) {
     }
     // Committed values stay in the model while their controls are hidden.
     // Each accepted edit was saved while its control was available; saving
-    // now would target the new bounds. Rejected drafts are carried unchanged.
-    NSMutableDictionary<NSNumber *, NSString *> *drafts = [NSMutableDictionary dictionary];
-    for (UITextView *field in _rejectedFields) drafts[@(field.tag)] = [field.text copy];
+    // now would target the new bounds. Refused drafts follow their field ID
+    // to a replacement, or wait until their editor returns.
+    for (UITextView *field in _rejectedFields) _dormant[@(field.tag)] = [field.text copy];
     CGPoint offset = _scroll.contentOffset;
     [self render];
     if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;
     UITextView *target = nil;
     for (UITextView *field in _fields) {
-        NSString *draft = drafts[@(field.tag)];
+        NSString *draft = _dormant[@(field.tag)];
         if (draft) {
             field.text = draft;
             [_rejectedFields addObject:field];
+            [_dormant removeObjectForKey:@(field.tag)];
         }
         if (_focusTarget && (uint32_t)field.tag == _focusTarget) target = field;
     }
+    if (_rejectedFields.count && !_showingEditError) [self showRefusal:NO];
     // A hidden target is remembered until another control takes focus.
     if (!target) {
         if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
@@ -250,6 +299,25 @@ static UILabel *Label(const BurinElement *element) {
     if (message.length) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
 }
 
+// A refusal that returns with its editor is shown again, not announced.
+- (void)showRefusal:(BOOL)announce {
+    NSString *message = @"Could not save this edit.";
+    if (announce) {
+        [self feedback:message];
+    } else {
+        _error.text = message;
+        _error.hidden = NO;
+    }
+    _showingEditError = YES;
+}
+
+// A hidden refused draft blocks submissions of its form, whose body would
+// carry the accepted value instead. Other actions stay available.
+- (BOOL)dormantRefusalIn:(NSString *)form {
+    for (NSNumber *field in _dormant) if ([_forms[field] isEqual:form]) return YES;
+    return NO;
+}
+
 - (BOOL)save:(UITextView *)field {
     if (![_fields containsObject:field] || ![field isDescendantOfView:_root]) return NO;
     if (field.markedTextRange) return NO;
@@ -257,8 +325,7 @@ static UILabel *Label(const BurinElement *element) {
     BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length);
     if (!saved) {
         [_rejectedFields addObject:field];
-        [self feedback:@"Could not save this edit."];
-        _showingEditError = YES;
+        [self showRefusal:YES];
     } else {
         [_snapshot commit:field.text forField:(uint32_t)field.tag];
         [_rejectedFields removeObject:field];
@@ -301,7 +368,18 @@ static UILabel *Label(const BurinElement *element) {
     }
     [self feedback:nil];
     int result = burin_ui_activate(identity);
+    NSString *form = _forms[@(identity)];
+    if ((result == 2 || result == 3) && form && [self dormantRefusalIn:form]) {
+        [self showRefusal:YES];
+        return;
+    }
     if (result == 1) {
+        // Navigation, even to the same page, retires the drafts it refused.
+        if ([_links containsObject:@(identity)]) {
+            [_dormant removeAllObjects];
+            [_forms removeAllObjects];
+            [_links removeAllObjects];
+        }
         _focusTarget = 0;
         [self render];
     } else if (result == 4) [_commands openedFrom:identity];
@@ -324,6 +402,22 @@ static UILabel *Label(const BurinElement *element) {
         [self feedback:@"Unable to display content."];
         return;
     }
+    NSMutableArray *forms = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; ++i) {
+        BurinElement e = items[i];
+        switch (e.role) {
+            case BURIN_END: [forms removeLastObject]; break;
+            case BURIN_FORM: [forms addObject:String(e.value)]; break;
+            case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
+            case BURIN_COLUMN: case BURIN_ROW: case BURIN_CARD:
+                [forms addObject:forms.lastObject ?: NSNull.null];
+                break;
+            case BURIN_LINK: [_links addObject:@(e.id)]; break;
+            case BURIN_TEXTAREA: case BURIN_SUBMIT:
+                if ([forms.lastObject isKindOfClass:NSString.class]) _forms[@(e.id)] = forms.lastObject;
+                break;
+        }
+    }
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;
@@ -335,6 +429,11 @@ static UILabel *Label(const BurinElement *element) {
     NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
         ? [BurinFlow offsetsIn:_scroll] : nil;
     _snapshot = next;
+    // Another projection can fit a width the previous one overflowed.
+    if (_refusedWidth) {
+        _refusedWidth = 0;
+        [self setNeedsLayout];
+    }
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (UITextView *field in [_fields copy]) {

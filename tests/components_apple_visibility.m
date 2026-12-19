@@ -149,6 +149,16 @@ static void Commit(View *host, Editor *field, NSString *text) {
 #endif
 }
 
+// Let deferred host work run, then lay out as a display pass would.
+static void Settle(View *host) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+#if TARGET_OS_IOS
+    [host layoutIfNeeded];
+#else
+    [host layoutSubtreeIfNeeded];
+#endif
+}
+
 static BOOL Focus(Editor *field, NSRange selection) {
 #if TARGET_OS_IOS
     if (!field.window || ![field becomeFirstResponder]) return NO;
@@ -325,6 +335,36 @@ static int Check(void) {
     if (Submit(host) || rejections != 2) return 57;
     Type(Field(host, @"Draft"), @"alpha");
     if (Rejected(host)) return 58;
+
+    // A refused draft whose editor leaves the viewport waits for it by field
+    // ID. Meanwhile its form cannot submit the accepted value, while other
+    // edits and choices stay available.
+    Resize(host, 1000, 90);
+    Type(Field(host, @"Inspector"), @"x\ny");
+    if (!Rejected(host) || rejections != 3) return 75;
+    Resize(host, 700, 90);
+    if (!Matches(host, 700) || Field(host, @"Inspector") || rejections != 3) return 76;
+    Type(Field(host, @"Draft"), @"alpha");
+    Press(Button(host, @"Compact: [ ]"));
+    if (!Button(host, @"Compact: [x]")) return 77;
+    Press(Button(host, @"Compact: [x]"));
+    if (!Button(host, @"Compact: [ ]")) return 85;
+    if (Submit(host) || !Rejected(host) || rejections != 4) return 78;
+    Resize(host, 1000, 90);
+    inspector = Field(host, @"Inspector");
+    if (!Matches(host, 1000) || ![Text(inspector) isEqual:@"x\ny"] || !Rejected(host) || rejections != 4) return 79;
+    if (Submit(host) || rejections != 5) return 80;
+    Type(inspector, @"gamma");
+    if (Rejected(host)) return 81;
+    if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=gamma&action=save"]) return 82;
+
+    // Navigation, even to the same page, discards a hidden refused draft.
+    Type(Field(host, @"Inspector"), @"x\ny");
+    Resize(host, 700, 90);
+    Press(Button(host, @"Sidebar"));
+    Resize(host, 1000, 90);
+    if (![Text(Field(host, @"Inspector")) isEqual:@"gamma"] || Rejected(host)) return 83;
+    if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=gamma&action=save"]) return 84;
     rejections = 0;
 
     // Composition keeps its editor mounted. The commit is saved before the
@@ -337,6 +377,19 @@ static int Check(void) {
         Commit(host, inspector, @"delta");
         if (!Matches(host, 700) || Field(host, @"Inspector") || Rejected(host) || rejections) return 61;
         if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=delta&action=save"]) return 62;
+    }
+
+    // Composition can end on the characters it already shows, with no edit.
+    // The pending bounds still follow, after those characters are saved.
+    Resize(host, 1000, 90);
+    inspector = Field(host, @"Inspector");
+    if (focus && Focus(inspector, NSMakeRange(5, 0)) && Compose(inspector, @"s")) {
+        Resize(host, 700, 90);
+        if (Field(host, @"Inspector") != inspector || burin_ui_viewport_width() != 1000) return 63;
+        [inspector unmarkText];
+        Settle(host);
+        if (!Matches(host, 700) || Field(host, @"Inspector") || Rejected(host) || rejections) return 64;
+        if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=deltas&action=save"]) return 65;
     }
 
     // A press begun on the first palette result must not choose the command
