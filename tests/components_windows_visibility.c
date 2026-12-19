@@ -157,6 +157,11 @@ static void append_text(HWND h, const WCHAR *tail, const WCHAR *expected) {
     expect_text(h, expected);
 }
 
+static void pump(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+}
+
 static void key(WPARAM code, BOOL ctrl) {
     BYTE keys[256], held[256] = {0};
     assert(GetKeyboardState(keys));
@@ -459,6 +464,40 @@ int main(void) {
     assert(update_view(v, TRUE));
     check(v, 900, ++expected);
     assert(!strcmp(note_value, "note") && !v->editing && !v->changed);
+    // A breakpoint never tears down a composing editor. Its caret and draft
+    // stay, and only the latest width is offered once composition ends,
+    // after a refused final save too. Crossing back rebuilds nothing.
+    float offered = burin_ui_viewport_width();
+    SetFocus(inspector_draft);
+    SendMessageW(inspector_draft, WM_IME_STARTCOMPOSITION, 0, 0);
+    edit_text(inspector_draft, L"note\r\nime");
+    DWORD start = 0, end = 0;
+    SendMessageW(inspector_draft, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    resize(v, 600);
+    resize(v, 950);
+    assert(projections == expected && current_item(v, inspector_draft)->composing && v->deferred);
+    assert(burin_ui_viewport_width() == offered && GetFocus() == inspector_draft);
+    DWORD after_start = 1, after_end = 1;
+    SendMessageW(inspector_draft, EM_GETSEL, (WPARAM)&after_start, (LPARAM)&after_end);
+    assert(after_start == start && after_end == end);
+    expect_text(inspector_draft, L"note\r\nime");
+    SendMessageW(inspector_draft, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(!current_item(v, inspector_draft)->composing && current_item(v, inspector_draft)->dirty);
+    assert(v->retry && projections == expected);
+    pump();
+    assert(!v->retry && !v->deferred && projections == expected);
+    assert(burin_ui_viewport_width() != offered && command_target(v, 3) == inspector_draft);
+    SendMessageW(inspector_draft, WM_IME_STARTCOMPOSITION, 0, 0);
+    resize(v, 600);
+    assert(projections == expected && IsWindow(inspector_draft) && v->deferred);
+    SendMessageW(inspector_draft, WM_IME_ENDCOMPOSITION, 0, 0);
+    pump();
+    check(v, 600, ++expected);
+    assert(!IsWindow(inspector_draft) && v->draft_count == 1 && !v->deferred && !v->retry);
+    check(v, 900, ++expected);
+    inspector_draft = command_target(v, 3);
+    expect_text(inspector_draft, L"note\r\nime");
+    assert(current_item(v, inspector_draft)->dirty && !v->draft_count && !strcmp(note_value, "note"));
     edit_text(inspector_draft, L"note\r\nkept");
     assert(current_item(v, inspector_draft)->dirty);
     fail_realloc = TRUE;
@@ -494,13 +533,18 @@ int main(void) {
     check(v, 620, ++expected);
     assert(v->draft_count == 1 && warnings == 4 && submitted == sent);
 
-    // A failed projection keeps the draft for a retry on the same page.
+    // A failed projection keeps the draft for a retry on the same page. An
+    // ordinary resize in the same band retries without another warning and
+    // recovers without a forced rebuild.
     failing = TRUE;
     resize(v, 900);
-    assert(projections == ++expected && !v->count && warnings == 5 && v->draft_count == 1);
+    assert(projections == ++expected && !v->count && warnings == 5 && v->draft_count == 1 && v->stale);
+    resize(v, 920);
+    assert(projections == ++expected && !v->count && warnings == 5 && v->stale);
     failing = FALSE;
-    assert(update_view(v, TRUE));
-    check(v, 900, ++expected);
+    resize(v, 940);
+    check(v, 940, ++expected);
+    assert(!v->stale);
     inspector_draft = command_target(v, 3);
     expect_text(inspector_draft, L"note\r\nkept");
     assert(current_item(v, inspector_draft)->dirty && !v->draft_count);

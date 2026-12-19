@@ -70,10 +70,12 @@ typedef struct {
     int dpi, offset, wheel, width, height;
     // Stale when the model's width changed but its projection was not built.
     // Refused when the model kept its width, and a retry is posted after an
-    // accepted edit that may have freed the capacity it lacked.
-    BOOL building, restoring, updating, stale, refused, retry;
+    // accepted edit that may have freed the capacity it lacked. Deferred when
+    // the latest width still waits for a busy editor or a running update.
+    BOOL building, restoring, updating, stale, refused, retry, deferred;
+    float offered;
     HWND editor, next_focus;
-    // The editor whose native message is running, and whether it changed.
+    // The editor whose native message or save is running, and whether it changed.
     // An editor whose composition ended while a projection was being built.
     HWND editing, ended;
     BOOL changed;
@@ -152,6 +154,20 @@ static WCHAR *control_text(HWND h) {
     return w;
 }
 
+// A rebuild could tear down an editor that is composing or still running its
+// own message or save, so a new width waits until it is idle.
+static BOOL editor_busy(View *v) {
+    if (v->editing) return TRUE;
+    for (unsigned i = 0; i < v->count; ++i)
+        if (v->items[i].composing) return TRUE;
+    return FALSE;
+}
+
+// Offer the width again once the message loop resumes, at most once queued.
+static void request_width(View *v) {
+    if (!v->retry && !v->building) v->retry = PostMessageW(v->window, RETRY_WIDTH, 0, 0);
+}
+
 static BOOL save_edit(Item *it) {
     if (!it->dirty) return TRUE;
     WCHAR *w = control_text(it->control);
@@ -162,11 +178,16 @@ static BOOL save_edit(Item *it) {
     w[n] = 0;
     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, NULL, 0, NULL, NULL);
     char *str = bytes ? malloc(bytes) : NULL;
+    // A resize from inside the model call waits, so this item stays alive.
+    View *v = (View *)GetWindowLongPtrW(GetParent(it->control), GWLP_USERDATA);
+    HWND prior = v ? v->editing : NULL;
+    if (v) v->editing = it->control;
     if (str && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, str, bytes, NULL, NULL)
-            && burin_ui_edit(it->s.id, str, bytes-1)) {
-        it->dirty = FALSE;
-        View *v = (View *)GetWindowLongPtrW(GetParent(it->control), GWLP_USERDATA);
-        if (v && v->refused && !v->retry) v->retry = PostMessageW(v->window, RETRY_WIDTH, 0, 0);
+            && burin_ui_edit(it->s.id, str, bytes-1)) it->dirty = FALSE;
+    if (v) {
+        v->editing = prior;
+        // An accepted edit may have freed the capacity a refused width lacked.
+        if ((v->refused && !it->dirty) || (v->deferred && !editor_busy(v))) request_width(v);
     }
     free(str);
     free(w);
@@ -226,6 +247,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     view->editing = prior;
     view->changed = prior == h ? prior_changed || changed : prior_changed;
     if (now && changed && prior != h && !now->composing) save_edit(now);
+    if (view->deferred && !editor_busy(view)) request_width(view);
     return result;
 }
 
@@ -846,9 +868,12 @@ static void end_composition(View *v) {
     save_edit(it);
 }
 
+// A view whose projection failed stays stale, reported once, and retries
+// on the next layout.
 static BOOL project(View *v, BOOL activation) {
+    BOOL was_stale = v->stale;
     if (!hold_drafts(v)) {
-        if (!v->stale) error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
+        if (!was_stale) error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
         v->stale = TRUE;
         return FALSE;
     }
@@ -889,7 +914,8 @@ static BOOL project(View *v, BOOL activation) {
     if (!v->count) {
         command_refresh(v);
         InvalidateRect(v->window, NULL, TRUE);
-        error(v, L"Could not display the component tree.");
+        if (!was_stale) error(v, L"Could not display the component tree.");
+        v->stale = TRUE;
         return FALSE;
     }
     arrange(v, v->offset);
@@ -904,29 +930,41 @@ static BOOL project(View *v, BOOL activation) {
 }
 
 static BOOL update_view(View *v, BOOL force) {
-    if (v->building || v->updating) return TRUE;
-    v->updating = TRUE;
     RECT client;
     UINT dpi = GetDpiForWindow(v->window);
-    BOOL changed = FALSE;
     // The child client excludes the native scrollbar. WM_SIZE's packed
     // dimensions are truncated and unavailable during creation or DPI changes.
-    if (dpi && GetClientRect(v->window, &client) && client.right > 0) {
-        float width = client.right * 96.0f / dpi;
+    BOOL measured = dpi && GetClientRect(v->window, &client) && client.right > 0;
+    float width = measured ? client.right * 96.0f / dpi : 0;
+    if (v->building || v->updating) {
+        if (measured && width != v->offered) v->deferred = TRUE;
+        return TRUE;
+    }
+    // Keep a busy editor mounted. Only the latest width is offered later.
+    if (!force && editor_busy(v)) {
+        v->deferred = TRUE;
+        if (dpi && dpi != (UINT)v->dpi) fonts(v);
+        arrange(v, v->offset);
+        return TRUE;
+    }
+    v->updating = TRUE;
+    v->deferred = FALSE;
+    BOOL changed = FALSE;
+    if (measured) {
+        v->offered = width;
         changed = burin_ui_set_viewport_width(width);
         v->refused = !changed && burin_ui_viewport_width() != width;
     }
-    // A stale view retries once per layout, but never remounts a composing editor.
-    BOOL retry = v->stale;
-    for (unsigned i = 0; retry && i < v->count; ++i) retry = !v->items[i].composing;
     BOOL ok = TRUE;
-    if (force || changed || retry) {
+    // A stale view retries once per layout.
+    if (force || changed || v->stale) {
         ok = project(v, force);
     } else {
         if (dpi && dpi != (UINT)v->dpi) fonts(v);
         arrange(v, v->offset);
     }
     v->updating = FALSE;
+    if (v->deferred && !editor_busy(v)) request_width(v);
     return ok;
 }
 
@@ -1452,15 +1490,11 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
-    case RETRY_WIDTH: {
-        // A composing editor saves its outcome when composition ends, which
-        // posts again. A running update already requests the width itself.
+    case RETRY_WIDTH:
+        // A busy editor defers the offer again and requests it once idle.
         v->retry = FALSE;
-        BOOL composing = FALSE;
-        for (unsigned i = 0; i < v->count; ++i) composing |= v->items[i].composing;
-        if (v->refused && !composing) update_view(v, FALSE);
+        if (v->refused || v->deferred) update_view(v, FALSE);
         return 0;
-    }
     case WM_DESTROY: {
         MSG pending;
         PeekMessageW(&pending, h, RETRY_WIDTH, RETRY_WIDTH, PM_REMOVE);

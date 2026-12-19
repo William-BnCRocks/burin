@@ -29,6 +29,17 @@ const char *burin_ui_font_family(const BurinElement *element) {
     return NULL;
 }
 
+// Moves the view once from inside the next model call of the chosen kind:
+// a projection, or an edit made during an editor's own message.
+static HWND resize_view;
+static int resize_cx, resize_cy, resize_in_build;
+static void resize_hook(int in_build) {
+    if (!resize_view || resize_in_build != in_build) return;
+    HWND h = resize_view;
+    resize_view = NULL;
+    MoveWindow(h, 0, 0, resize_cx, resize_cy, TRUE);
+}
+
 static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned height) {
     tree[count] = (BurinElement){.role=role, .id=id, .text=text, .value="",
         .font_size=14, .weight=400, .min_height=height};
@@ -52,6 +63,7 @@ int burin_ui_set_viewport_width(float width) {
 float burin_ui_viewport_width(void) { return model_width; }
 
 const BurinElement *burin_ui_elements(uint32_t *n) {
+    resize_hook(1);
     count = 0;
     builds++;
     add(BURIN_APP, 0, "", 0);
@@ -125,6 +137,7 @@ int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) 
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
 int burin_ui_edit(uint32_t id, const char *s, uint32_t n) {
     assert(id == 4);
+    resize_hook(0);
     if (n >= sizeof field) {
         rejected_edits++;
         return 0;
@@ -598,8 +611,9 @@ static void test_commands(HWND parent) {
     assert(notice && shown(toast));
     notice = remaining = 0;
     fail_sizes = 1;
+    int sized = failed_sizes;
     SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Updated"), BM_CLICK, 0, 0);
-    assert(reported == 2 && failed_sizes == 2 && !shown(toast) && !shown(dismiss));
+    assert(reported == 2 && failed_sizes == sized + 1 && !shown(toast) && !shown(dismiss));
     fail_sizes = 0;
 #endif
     DestroyWindow(view);
@@ -695,16 +709,67 @@ static void test_capacity_retry(HWND parent) {
     replace_text(editor, 4, 4, L"s");
     pump();
     assert(!strcmp(field, "tinys") && width_requests == requests + 3 && builds == built + 1);
-    // Destruction cancels a pending retry.
+    // A resize from inside a model edit waits until the editor is idle, then
+    // offers the latest width once.
+    RECT outer;
+    assert(GetWindowRect(view, &outer));
+    resize_view = view;
+    resize_cx = DP(800);
+    resize_cy = outer.bottom - outer.top;
+    resize_in_build = 0;
+    replace_text(editor, 0, -1, L"tiny");
+    assert(!resize_view && !strcmp(field, "tiny") && IsWindow(editor));
+    assert(width_requests == requests + 3 && builds == built + 1 && model_width < 600);
+    pump();
+    assert(width_requests == requests + 4 && builds == built + 2 && model_width >= 600);
+    assert(FindWindowExW(view, NULL, L"EDIT", NULL) == editor);
+    // A resize during a projection is offered after it, once.
+    resize_view = view;
+    resize_cx = DP(500);
+    resize_in_build = 1;
+    SendMessageW(FindWindowExW(view, NULL, L"BUTTON", changed ? L"Updated" : L"Change"), BM_CLICK, 0, 0);
+    assert(!resize_view && width_requests == requests + 5 && builds == built + 3 && model_width >= 600);
+    pump();
+    assert(width_requests == requests + 6 && builds == built + 4 && model_width < 600);
+    pump();
+    assert(width_requests == requests + 6 && builds == built + 4);
+    // While a width is refused, a refused ordinary save asks for nothing. A
+    // retry consumed during composition is still owed after a refused final save.
+    SetFocus(editor);
     MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
     replace_text(editor, 0, -1, L"long value");
     MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
-    assert(width_requests == requests + 5 && model_width >= 600);
+    assert(width_requests == requests + 8 && builds == built + 5 && model_width >= 600);
+    unsigned rejected = rejected_edits;
+    replace_text(editor, 0, -1, L"far too long for it");
+    pump();
+    assert(rejected_edits == rejected + 1 && width_requests == requests + 8);
+    replace_text(editor, 0, -1, L"tiny");
+    assert(!strcmp(field, "tiny"));
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    pump();
+    assert(width_requests == requests + 8 && builds == built + 5);
+    replace_text(editor, 0, -1, L"far too long again");
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(rejected_edits == rejected + 2 && !strcmp(field, "tiny") && width_requests == requests + 8);
+    pump();
+    assert(width_requests == requests + 9 && builds == built + 6 && model_width < 600);
+    assert(FindWindowExW(view, NULL, L"EDIT", NULL) == editor && GetFocus() == editor);
+    WCHAR draft[32];
+    assert(GetWindowTextW(editor, draft, 32) == 18 && !wcscmp(draft, L"far too long again"));
+    pump();
+    assert(width_requests == requests + 9 && builds == built + 6);
+    // Destruction cancels a pending retry.
+    requests = width_requests;
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    replace_text(editor, 0, -1, L"long value");
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    assert(width_requests == requests + 2 && model_width >= 600);
     replace_text(editor, 0, -1, L"tiny");
     assert(!strcmp(field, "tiny"));
     DestroyWindow(view);
     pump();
-    assert(width_requests == requests + 5);
+    assert(width_requests == requests + 2);
     narrow_room = sizeof field;
     puts("Win32 refused width converged after an edit freed capacity");
 }
@@ -858,8 +923,17 @@ int main(void) {
     assert(failed_sizes == 1 && reported == 1);
     View *failed = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
     assert(failed && !failed->items && !failed->tracks && !failed->sizes && !failed->page && !failed->count);
+    // An ordinary resize in the same band retries the failed build once,
+    // reporting nothing new, and recovers once memory is available.
+    int retried = builds;
+    MoveWindow(view, 0, 0, DP(790), DP(400), TRUE);
+    assert(failed->stale && !failed->count && failed_sizes == 2 && reported == 1 && builds == retried + 1);
     fail_sizes = 0;
-    puts("Win32 failed sizes allocation cleared all projection storage");
+    MoveWindow(view, 0, 0, DP(780), DP(400), TRUE);
+    assert(!failed->stale && failed->count && failed_sizes == 2 && reported == 1 && builds == retried + 2);
+    inner = FindWindowExW(view, NULL, L"BUTTON", L"Inner");
+    assert(inner && shown(inner) && shown(FindWindowExW(view, NULL, L"EDIT", NULL)));
+    puts("Win32 failed sizes allocation cleared all projection storage and recovered");
 #endif
     DestroyWindow(view);
 
