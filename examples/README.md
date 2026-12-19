@@ -90,8 +90,12 @@ Both bounds are optional. The lower bound is inclusive and the upper bound exclu
 A hidden group loses its layout space, focus and shortcuts. Its successful controls still submit in form order,
 just as they do in script-free HTML. Keep required, email and password controls visible with their form.
 To show those inputs conditionally, put the whole form in the group.
-Custom C hosts call [burin_ui_set_viewport_width](../include/burin_components.h) with logical width before
-enumeration and on resize. The supplied platform hosts handle that step.
+Custom C hosts pass the usable logical width to [burin_ui_set_viewport_width](../include/burin_components.h)
+before enumeration and on resize. A zero result can mean unchanged or refused, so compare
+`burin_ui_viewport_width()` with the offered width. On a link press, call `burin_ui_activate_at_width(id, width)`
+with the actual usable width, because a page that refuses a resize can link to one that fits the new size.
+A -3 result leaves the current page intact. `burin_ui_activate(id)` uses the accepted width, so existing hosts
+still work. The supplied native hosts handle these steps for apps.
 
 ## HTML responses
 
