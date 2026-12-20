@@ -1035,6 +1035,7 @@ pub const State = struct {
                 return .{ .navigate = l.path };
             },
             .select => |f| {
+                if (!control_lookup.enabled(hit.node)) return error.UnknownControl;
                 const current = self.fieldValue(hit.node);
                 for (f.options, 0..) |o, i| {
                     if (std.mem.eql(u8, o.value, current)) {

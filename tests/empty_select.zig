@@ -88,6 +88,13 @@ test "empty select HTML keeps required validation and a real empty-valued option
         "name=\"needed\" required aria-disabled=\"true\" tabindex=\"-1\"></select>",
         "name=\"blank\"><option value=\"\">None</option></select>",
     }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+    state.focus = 5;
+    for ([_]u32{ 1, 2 }) |id| {
+        try t.expectError(error.UnknownControl, state.activate(app, id));
+        try t.expectEqual(5, state.focus);
+        try t.expect(state.hasControl(app, id) and state.edited(id) == null);
+        try t.expectEqualStrings("", state.currentValue(app, id));
+    }
     try t.expect(ui.State.canActivate(app, 0, 3));
     _ = try state.activate(app, 3);
     try t.expectEqualStrings("", state.edited(3).?);

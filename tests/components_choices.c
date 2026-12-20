@@ -41,4 +41,13 @@ int main(void) {
     assert(burin_ui_elements(&count) && burin_ui_choice(1, &c));
     burin_ui_reset();
     assert(!burin_ui_choice(1, &c));
+    burin_ui_set_viewport_width(599);
+    assert(burin_ui_viewport_width() == 599 && burin_ui_elements(&count));
+    assert(burin_ui_choice(3, &c) && c.kind == BURIN_SELECT && !c.count);
+    assert(burin_ui_activate(3) == -1);
+    assert(burin_ui_activate_at_width(3, 599) == -1);
+    assert(burin_ui_choice(3, &c) && c.selected == UINT32_MAX && !burin_ui_select(3, 0));
+    assert(burin_ui_activate(2) == 1 && burin_ui_choice(2, &c) && c.selected == 0);
+    assert(burin_ui_activate(5) == 3 && !strcmp(burin_ui_body(), "flag=yes&sort=a%26b&note=&action=save"));
+    burin_ui_reset();
 }
