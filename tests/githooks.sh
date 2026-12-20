@@ -104,8 +104,8 @@ same_tree() ( # commit dir: raw committed bytes, modes and symlinks, nothing els
     case $mode in
       120000)
         [ -L "$f" ] || exit 1
-        # readlink adds one line terminator. Retain any others in both values.
-        [ "$(readlink "$f" && printf .)" = "$(git cat-file blob "$oid" && printf '\n.')" ] || exit 1
+        # BSD and GNU readlink differ when a target already ends in a newline.
+        [ "$(readlink -n "$f" && printf .)" = "$(git cat-file blob "$oid" && printf .)" ] || exit 1
         ;;
       100755) [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] || exit 1 ;;
       100644) [ -f "$f" ] && [ ! -L "$f" ] && [ ! -x "$f" ] || exit 1 ;;
