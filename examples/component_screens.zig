@@ -210,8 +210,9 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
     defer alloc.free(expected);
     if (opt.expect) |path| {
         const w, const h = try physical(try viewportFor(opt, first));
-        png = root.readFileAlloc(io, path, alloc, .limited(64 << 20)) catch |err| {
+        png = root.readFileAlloc(io, path, alloc, .limited(referenceLimit(w, h))) catch |err| {
             note("[component-screens] cannot read reference {s}: {s}\n", .{ path, @errorName(err) });
+            if (err == error.StreamTooLong) return error.InvalidReference;
             return err;
         };
         expected = reference.read(alloc, png, w, h) catch |err| {
@@ -324,6 +325,11 @@ fn viewportFor(opt: Options, i: usize) !burin.ViewportMetrics {
 /// Unit tests check results instead of reading the log.
 fn note(comptime fmt: []const u8, args: anytype) void {
     if (!@import("builtin").is_test) std.debug.print(fmt, args);
+}
+
+// readFileAlloc's limit is exclusive. Size it for the encoder used by --capture.
+fn referenceLimit(w: u32, h: u32) usize {
+    return cpu.pngBufferSize(w, h) + 1;
 }
 
 fn physical(vp: burin.ViewportMetrics) !struct { u32, u32 } {
@@ -502,6 +508,13 @@ test "visibility controls change at the app's 600 dp breakpoint" {
     try std.testing.expect(!std.mem.eql(u8, below.value[0].semantics_sha256, at.value[0].semantics_sha256));
     const io = std.testing.io;
     for ([_][]const u8{ "w599/screen-12.png", "w600/screen-12.png", "w601/screen-12.png" }) |png| try tmp.dir.access(io, png, .{});
+}
+
+test "a valid wide reference can exceed 64 MiB" {
+    const w, const h = try physical(try viewportFor(.{ .profile = 9, .width = 4096 }, 9));
+    const size = cpu.pngBufferSize(w, h);
+    try std.testing.expect(size > 64 << 20);
+    try std.testing.expectEqual(size + 1, referenceLimit(w, h));
 }
 
 test "--width sizes references and rejects oversized frames before output" {
