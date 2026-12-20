@@ -15,7 +15,8 @@ Run these commands from the repository root with Zig 0.17.1. For a named step in
 | A command palette, popover and timed notice | [commands.md](commands.md) and [commands.zig](commands.zig) | See the guide |
 | Rows, columns and scrolling panes | [tracks.md](tracks.md) and [tracks.zig](tracks.zig) | See the guide |
 | HTML forms with no JavaScript | [native_forms.md](native_forms.md) and [native_forms.zig](native_forms.zig) | `zig build native-forms -j2` |
-| Responsive layout checked across thousands of screen sizes | [screen_matrix.zig](screen_matrix.zig) | `zig build test-screens` |
+| Render your own typed app and inspect its actions | [component_screens.zig](component_screens.zig) and [reference checks](preview.md#headless-app-screens) | `zig build test-screens -Dcomponent-app=examples/visibility.zig -Dsluice=false -- --profile 12` |
+| Sample layouts checked across thousands of screen sizes | [screen_matrix.zig](screen_matrix.zig) | `zig build test-screens` |
 | Animated software-rendered showcases | [Rendered showcases](#rendered-showcases) | `zig build console` and others |
 | Etch windows, streams and input replies | [Etch](#etch-compositor-and-transport) | `zig build etch` |
 | Swapping running behavior without a restart | [wasm_replacement.md](wasm_replacement.md) and [etch_replacement.md](etch_replacement.md) | `zig build test-replacement -Dsluice=false` |
@@ -107,7 +108,12 @@ still work. The supplied native hosts handle these steps for apps.
 
 ## Responsive screen checks
 
-`zig build test-screens` checks every case and compares five [reference PNGs](screens) pixel by pixel. Add `-- --out NEW_DIR` to export images and an HTML gallery.
+`zig build test-screens` checks the sample matrix and compares five [reference PNGs](screens) pixel by pixel. Add `-- --out NEW_DIR` to export images and an HTML gallery.
+
+Pass `-Dcomponent-app=path/to/app.zig` to run the selected app instead. Use
+`-- --profile 12 --capture first.png` to create a reference, then replace
+`--capture` with `--expect` to compare it. The [app screen guide](preview.md#headless-app-screens)
+covers routes, viewports, action digests and differences.
 
 | Source | Label | Role |
 | --- | --- | --- |

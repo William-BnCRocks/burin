@@ -249,7 +249,7 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
         }
         if (opt.capture) |path| {
             try root.writeFile(io, .{ .sub_path = path, .data = try cpu.encodePng(&fb, encoded), .flags = .{ .exclusive = true } });
-            report.png = path;
+            if (dir == null) report.png = path;
         }
         if (opt.semantics) |want| {
             references += 1;
@@ -453,7 +453,8 @@ test "a mismatch report names the files it wrote" {
     const out = try gpa.alloc(u8, cpu.pngBufferSize(397, 320));
     defer gpa.free(out);
     try tmp.dir.writeFile(io, .{ .sub_path = "changed.png", .data = try cpu.encodePng(&fb, out) });
-    try std.testing.expectError(error.VisualRegression, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "o", .expect = "changed.png" }));
+    try std.testing.expectError(error.VisualRegression, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "o", .capture = "copy.png", .expect = "changed.png" }));
+    try tmp.dir.access(io, "copy.png", .{});
     const json = try tmp.dir.readFileAlloc(io, "o/report.json", gpa, .unlimited);
     defer gpa.free(json);
     const Entry = struct { png: ?[]const u8, expected_png: ?[]const u8, diff_png: ?[]const u8, image: []const u8, changed_pixels: usize };
