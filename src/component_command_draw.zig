@@ -38,6 +38,8 @@ pub const Controller = struct {
     page_back: bool = false,
     last_ms: ?u64 = null,
     pressed: ?u32 = null,
+    // A resize can supply the first match between frames, even on a timer tick.
+    undrawn_match: u32 = 0,
     launcher_present: bool = false,
     launcher_focused: bool = false,
 
@@ -73,14 +75,16 @@ pub const Controller = struct {
         return self.event(in, 6, delta_ms, "");
     }
 
-    fn resize(self: *Controller, in: *Input, width: f32) void {
+    fn resize(self: *Controller, in: *Input, width: ?f32) void {
         // Result action IDs are indices. A resize can rebind an index even
         // when the new list has the same length and enabled flags.
         if (self.commands.viewport_width != width) {
             self.pressed = null;
             self.actions.publish(&.{});
         }
+        const previous = self.commands.selected_id;
         self.commands.resize(in.app, in.state, width);
+        if (self.commands.selected_id != previous) self.undrawn_match = self.commands.selected_id;
     }
 
     /// Raw command protocol. Send event 2 for a complete query replacement.
@@ -88,10 +92,16 @@ pub const Controller = struct {
         const app = in.app;
         if (self.commands.get(app, 0, 0) == 0) return null;
         const old = self.mode(app);
-        if (in.surface.component_width) |width| self.resize(in, width);
+        const width = in.surface.component_width orelse in.state.viewport_width;
+        if (in.surface.component_width != null or width != self.commands.viewport_width or in.state.page != self.commands.page)
+            self.resize(in, width);
+        if (old == 1 and kind == 5 and arg & 255 == 13 and self.undrawn_match != 0) return null;
         const result = self.commands.event(app, in.state, kind, arg, bytes);
         if (result == 0) return null;
         const current = self.mode(app);
+        // Query edits and explicit selection are valid without an intervening frame.
+        if (old != current or kind == 2 or kind == 8 or
+            (kind == 5 and (arg & 255 == 38 or arg & 255 == 40))) self.undrawn_match = 0;
         if (kind != 6 and kind != 7) {
             self.browsing_results = false;
             self.pressed = null;
@@ -460,6 +470,8 @@ pub const Controller = struct {
         self.actions.publish(f.items[0..f.n]);
         self.actions.clearFocus();
         if (f.focus != 0) try self.actions.focusById(f.focus);
+        if (self.undrawn_match != 0 and c.get(app, 15, c.selected) == self.undrawn_match and
+            self.actions.findById(first_result + c.selected) != null) self.undrawn_match = 0;
     }
 };
 
@@ -1059,6 +1071,58 @@ test "Tab retains the only launcher or moves once to the nearest canvas control"
         try c.drawOverlay(&in, vp, &b);
         try t.expect(!c.launcher_focused);
         try t.expect(try c.desktop(&in, tab, false) == null);
+    }
+}
+
+test "canvas Enter waits for a resize-discovered match to be drawn or explicitly selected" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Narrow", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Narrow", .binding = .{ .key = 'j' }, .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Notice", .binding = .{ .key = 'n' }, .action = .{ .toast = .{ .title = "Notice" } } },
+    } };
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(400, 400, 1);
+    for (0..4) |variant| {
+        var surface = a11y.ActionSurface.init(1);
+        var state: ui.State = .{};
+        var c = Controller.init(2);
+        var in = c.input(app, &state, &surface);
+        surface.component_width = 800;
+        if (variant == 1) _ = try c.key(&in, 'n', 2, false);
+        _ = try c.event(&in, 1, 0, "");
+        _ = try c.edit(&in, "Narrow");
+        try t.expectEqual(0, c.commands.count);
+        try t.expect((try c.key(&in, 13, 0, false)).? == .none);
+        surface.component_width = 400;
+        if (variant == 1) try t.expect((try c.tick(&in, 1)).? == .none);
+        if (variant == 2) {
+            surface.component_width = null;
+            state.setViewportWidth(app, 400);
+            try t.expect(try c.event(&in, 99, 0, "") == null);
+        }
+        for (0..2) |_| {
+            try t.expect((try c.key(&in, 13, 0, false)).? == .none);
+            try t.expectEqual(1, c.mode(app));
+            try t.expectEqual(0, c.commands.activation);
+        }
+        switch (variant) {
+            0 => try c.drawOverlay(&in, vp, &b),
+            1 => _ = try c.key(&in, 40, 0, false),
+            2 => _ = try c.edit(&in, null),
+            else => {
+                _ = try c.key(&in, 27, 0, false);
+                try t.expect((try c.key(&in, 'j', 2, false)).? == .navigate);
+                continue;
+            },
+        }
+        try t.expect((try c.key(&in, 13, 0, false)).? == .navigate);
+        try t.expectEqual(1, c.commands.activation);
     }
 }
 
