@@ -817,6 +817,15 @@ pub fn build(b: *std.Build) void {
     alias.addCheck(.{ .expect_stderr_match = "already exists" });
     alias.expectExitCode(1);
     control_step.dependOn(&alias.step);
+    // examples/visibility.zig shows its sidebar from 600 dp, so --width must cross it.
+    for ([_][3][]const u8{ .{ "599", "\"width_px\":599,\"height_px\":320,", "\"actions\":3," }, .{ "600", "\"width_px\":600,\"height_px\":320,", "\"actions\":5," } }) |c| {
+        const run = b.addRunArtifact(control_a);
+        run.addArgs(&.{ "--profile", "12", "--width", c[0] });
+        run.addCheck(.{ .expect_stderr_match = c[1] });
+        run.addCheck(.{ .expect_stderr_match = c[2] });
+        run.expectExitCode(0);
+        control_step.dependOn(&run.step);
+    }
 
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);

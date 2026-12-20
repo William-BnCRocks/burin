@@ -15,13 +15,18 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const profiles = matrix.profiles;
 
 const max_instances = 16384;
-const usage = "usage: zig build test-screens -Dcomponent-app=APP.zig -- [--route PATH] [--profile N] [--out NEW_DIRECTORY] " ++
+/// The selected profile can impose a tighter physical limit at higher scales.
+const max_width_dp = cpu.MAX_FB_DIM;
+const usage = "usage: zig build test-screens -Dcomponent-app=APP.zig -- [--route PATH] [--profile N [--width DP]] [--out NEW_DIRECTORY] " ++
     "[--capture NEW_FILE.png] [--expect FILE.png] [--expect-semantics SHA256]\n" ++
-    std.fmt.comptimePrint("PROFILE is 0 to {d}. --capture, --expect and --expect-semantics require --profile.\n", .{profiles.len - 1});
+    std.fmt.comptimePrint("N is 0 to {d}. --width (1 to {d}) replaces only that profile's logical width. " ++
+        "--width, --capture, --expect and --expect-semantics require --profile.\n", .{ profiles.len - 1, max_width_dp });
 
 const Options = struct {
     route: ?[]const u8 = null,
     profile: ?usize = null,
+    /// Logical width replacing the selected profile's, keeping its other metrics.
+    width: ?u16 = null,
     output: ?[]const u8 = null,
     capture: ?[]const u8 = null,
     expect: ?[]const u8 = null,
@@ -37,6 +42,10 @@ const Options = struct {
             } else if (std.mem.eql(u8, arg, "--profile") and opt.profile == null) {
                 opt.profile = try std.fmt.parseInt(usize, value, 10);
                 if (opt.profile.? >= profiles.len) return error.InvalidProfile;
+            } else if (std.mem.eql(u8, arg, "--width") and opt.width == null) {
+                const width = std.fmt.parseInt(u16, value, 10) catch return error.InvalidWidth;
+                if (width == 0 or width > max_width_dp) return error.InvalidWidth;
+                opt.width = width;
             } else if (std.mem.eql(u8, arg, "--out") and opt.output == null) {
                 opt.output = value;
             } else if (std.mem.eql(u8, arg, "--capture") and opt.capture == null) {
@@ -51,6 +60,7 @@ const Options = struct {
         }
         const single = opt.capture != null or opt.expect != null or opt.semantics != null;
         if (single and opt.profile == null) return error.ReferenceRequiresProfile;
+        if (opt.width != null and opt.profile == null) return error.WidthRequiresProfile;
         return opt;
     }
 };
@@ -64,6 +74,8 @@ const Report = struct {
     page: usize,
     profile: usize,
     profile_name: []const u8,
+    /// --width when given. width_dp and width_px are always the drawn size.
+    width_override: ?u16 = null,
     width_dp: f32,
     height_dp: f32,
     scale: f32,
@@ -94,8 +106,7 @@ const Studio = struct {
     planned: burin.a11y.ActionSurface,
     instances: [max_instances]burin.instance.Instance,
 
-    fn render(self: *Studio, route: []const u8, page: usize, profile: usize, pixels: []u8) !Report {
-        const vp = profiles[profile].input.viewport;
+    fn render(self: *Studio, route: []const u8, page: usize, profile: usize, vp: burin.ViewportMetrics, pixels: []u8) !Report {
         const w, const h = try physical(vp);
         const pixel_count = @as(usize, w) * h;
         self.atlas.reset();
@@ -178,8 +189,8 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
     // Every buffer is sized once for the largest selected profile.
     var largest: usize = 0;
     var png_bytes: usize = 0;
-    for (profiles[first..last]) |p| {
-        const w, const h = try physical(p.input.viewport);
+    for (first..last) |i| {
+        const w, const h = try physical(try viewportFor(opt, i));
         largest = @max(largest, @as(usize, w) * h);
         png_bytes = @max(png_bytes, cpu.pngBufferSize(w, h));
     }
@@ -198,7 +209,7 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
     var expected: []u8 = &.{};
     defer alloc.free(expected);
     if (opt.expect) |path| {
-        const w, const h = try physical(profiles[first].input.viewport);
+        const w, const h = try physical(try viewportFor(opt, first));
         png = root.readFileAlloc(io, path, alloc, .limited(64 << 20)) catch |err| {
             note("[component-screens] cannot read reference {s}: {s}\n", .{ path, @errorName(err) });
             return err;
@@ -234,8 +245,9 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
     var failures: usize = 0;
     var references: usize = 0;
     for (first..last) |i| {
-        const vp = profiles[i].input.viewport;
-        var report = try studio.render(route, page, i, pixels);
+        const vp = try viewportFor(opt, i);
+        var report = try studio.render(route, page, i, vp, pixels);
+        report.width_override = opt.width;
         const w = report.width_px;
         const h = report.height_px;
         const fb = cpu.Framebuffer.initScaled(w, h, vp.scale_factor, pixels[0 .. @as(usize, w) * h * 4]);
@@ -292,6 +304,21 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
         mode, last - first, references, failures, elapsed(started, io),
     });
     if (failures != 0) return error.VisualRegression;
+}
+
+/// The selected preset, with only its logical width replaced by --width.
+fn viewportFor(opt: Options, i: usize) !burin.ViewportMetrics {
+    var vp = profiles[i].input.viewport;
+    if (opt.width) |w| vp.width_dp = @floatFromInt(w);
+    vp.validate() catch |err| {
+        note("[component-screens] profile {d} ({s}) at {d} dp wide is not a valid viewport: {s}\n", .{ i, profiles[i].name, vp.width_dp, @errorName(err) });
+        return err;
+    };
+    _ = physical(vp) catch |err| {
+        note("[component-screens] profile {d} ({s}) at {d} dp x{d} exceeds {d} physical pixels\n", .{ i, profiles[i].name, vp.width_dp, vp.scale_factor, cpu.MAX_FB_DIM });
+        return err;
+    };
+    return vp;
 }
 
 /// Unit tests check results instead of reading the log.
@@ -411,6 +438,88 @@ test "structure rejects actions that do not own their center hit" {
     try std.testing.expectError(error.WrongHit, checkStructure(vp, b.slice(), &surface));
     surface.publish(&.{burin.a11y.ActionItem.init(7, "Open", true, .{ 150, 10, 100, 44 })});
     try std.testing.expectError(error.UnsafeTarget, checkStructure(vp, b.slice(), &surface));
+}
+
+test "--width overrides one profile and rejects bad values" {
+    const Args = struct {
+        list: []const []const u8,
+        i: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.i == self.list.len) return null;
+            defer self.i += 1;
+            return self.list[self.i];
+        }
+    };
+    const cases = [_]struct { []const []const u8, ?anyerror }{
+        .{ &.{ "--profile", "12", "--width", "600" }, null },
+        .{ &.{ "--width", "600" }, error.WidthRequiresProfile },
+        .{ &.{ "--profile", "12", "--width", "600", "--width", "601" }, error.InvalidArgument },
+        .{ &.{ "--profile", "12", "--width", "0" }, error.InvalidWidth },
+        .{ &.{ "--profile", "12", "--width", "5120" }, null },
+        .{ &.{ "--profile", "12", "--width", "8193" }, error.InvalidWidth },
+        .{ &.{ "--profile", "12", "--width", "-1" }, error.InvalidWidth },
+        .{ &.{ "--profile", "12", "--width", "70000" }, error.InvalidWidth },
+    };
+    for (cases) |c| {
+        var args: Args = .{ .list = c[0] };
+        if (c[1]) |want| try std.testing.expectError(want, Options.parse(&args)) else _ = try Options.parse(&args);
+    }
+}
+
+const Screen = struct { width_dp: f32, width_px: u32, height_px: u32, width_override: ?u16, actions: usize, semantics_sha256: []const u8 };
+
+fn screenAt(tmp: std.Io.Dir, out: []const u8, width: u16) !std.json.Parsed([]const Screen) {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try run(io, gpa, tmp, .{ .profile = 12, .width = width, .output = out });
+    var path: [64]u8 = undefined;
+    const json = try tmp.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/report.json", .{out}), gpa, .unlimited);
+    defer gpa.free(json);
+    return std.json.parseFromSlice([]const Screen, gpa, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+}
+
+test "visibility controls change at the app's 600 dp breakpoint" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Profile 12 is 397x320 at scale 1 without insets; the sidebar needs 600.
+    const below = try screenAt(tmp.dir, "w599", 599);
+    defer below.deinit();
+    const at = try screenAt(tmp.dir, "w600", 600);
+    defer at.deinit();
+    const above = try screenAt(tmp.dir, "w601", 601);
+    defer above.deinit();
+    for ([_][]const Screen{ below.value, at.value, above.value }, [_]u16{ 599, 600, 601 }) |r, w| {
+        try std.testing.expectEqual(1, r.len);
+        try std.testing.expectEqual(@as(f32, @floatFromInt(w)), r[0].width_dp);
+        try std.testing.expectEqual(w, r[0].width_px);
+        try std.testing.expectEqual(320, r[0].height_px);
+        try std.testing.expectEqual(w, r[0].width_override.?);
+    }
+    // Commands, Draft and Save, then Sidebar and Compact from 600.
+    try std.testing.expectEqual(3, below.value[0].actions);
+    try std.testing.expectEqual(5, at.value[0].actions);
+    try std.testing.expectEqual(5, above.value[0].actions);
+    try std.testing.expect(!std.mem.eql(u8, below.value[0].semantics_sha256, at.value[0].semantics_sha256));
+    const io = std.testing.io;
+    for ([_][]const u8{ "w599/screen-12.png", "w600/screen-12.png", "w601/screen-12.png" }) |png| try tmp.dir.access(io, png, .{});
+}
+
+test "--width sizes references and rejects oversized frames before output" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try run(io, gpa, tmp.dir, .{ .profile = 12, .width = 600, .capture = "w600.png" });
+    try run(io, gpa, tmp.dir, .{ .profile = 12, .width = 600, .expect = "w600.png", .output = "same" });
+    // The unmodified preset is 397 wide, so the 600 dp capture cannot match it.
+    try std.testing.expectError(error.InvalidReference, run(io, gpa, tmp.dir, .{ .profile = 12, .expect = "w600.png", .output = "preset" }));
+    try expectMissing(tmp.dir, "preset");
+    // Profile 0 renders at scale 3, so 3000 dp would exceed the framebuffer limit.
+    try std.testing.expectError(error.InvalidViewport, run(io, gpa, tmp.dir, .{ .profile = 0, .width = 3000, .output = "huge" }));
+    try expectMissing(tmp.dir, "huge");
+    // Insets stay with the preset: landscape keeps 59 dp on each side.
+    try std.testing.expectError(error.InvalidInsets, run(io, gpa, tmp.dir, .{ .profile = 3, .width = 100, .output = "inset" }));
+    try expectMissing(tmp.dir, "inset");
 }
 
 fn expectMissing(dir: std.Io.Dir, path: []const u8) !void {

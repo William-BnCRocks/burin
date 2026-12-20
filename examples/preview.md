@@ -46,8 +46,22 @@ zig build test-screens-control -Dsluice=false
 * `--route PATH` picks a page (the first page by default). An unknown route
   fails and lists the app's routes. `--profile N` picks one of the matrix
   viewports. Without it every profile is drawn.
+* `--width DP` (1 to 8192 at 1×) replaces only the selected profile's logical
+  width, keeping its height, scale, type size and insets. Use it on each side
+  of a `visible_from` or `visible_below` breakpoint, because the named
+  profiles may all fall on the same side. The sidebar in `visibility.zig`
+  appears at 600 dp. The action count changes from 3 to 5.
+
+  ```sh
+  zig build test-screens -Dsluice=false -Dcomponent-app=examples/visibility.zig -- --profile 12 --width 599
+  zig build test-screens -Dsluice=false -Dcomponent-app=examples/visibility.zig -- --profile 12 --width 600
+  ```
+
+  Widths that break the profile's insets or exceed the 8192 px framebuffer
+  at its scale fail before any output is written.
 * Each screen prints one `[component-screens] {json}` line with the source,
-  route, title, viewport, scale, action count, and SHA-256 digests of the
+  route, title, profile, any `width_override`, viewport, pixel size, scale,
+  action count, and SHA-256 digests of the
   pixels and of the published actions. `--out NEW_DIR` also writes
   `screen-N.png` and `report.json`, plus `expected-N.png` and `diff-N.png`
   for a mismatch.
