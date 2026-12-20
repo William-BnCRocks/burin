@@ -534,7 +534,9 @@ pub fn build(b: *std.Build) void {
     const mail_dir: std.Build.InstallDir = .{ .custom = output };
     const base = b.option([]const u8, "base-path", "Component site base (/ or ./)") orelse "/";
     const widths = b.option([]const u8, "widths", "Preview widths, comma-separated") orelse "1280,390";
-    const app_source = b.path(b.option([]const u8, "component-app", "Zig source exporting a ui.App") orelse "examples/navigation.zig");
+    // test-screens renders an explicitly selected app instead of its sample matrix.
+    const component_app = b.option([]const u8, "component-app", "Zig source exporting a ui.App");
+    const app_source = b.path(component_app orelse "examples/navigation.zig");
     const views = b.addExecutable(.{ .name = "views", .root_module = componentModule(b, app_source, "src/component_wasm.zig", b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }), .ReleaseSmall) });
     views.entry = .disabled;
     views.rdynamic = true;
@@ -770,9 +772,42 @@ pub fn build(b: *std.Build) void {
     run_screens.setCwd(b.path("."));
     run_screens.addPassthruArgs();
     const screen_tests = b.addRunArtifact(b.addTest(.{ .root_module = screen_module }));
-    const screen_step = b.step("test-screens", "Check responsive layouts and optionally export native-size PNGs (-- --out NEW_DIR)");
-    screen_step.dependOn(&screen_tests.step);
-    screen_step.dependOn(&run_screens.step);
+    const screen_step = b.step("test-screens", "Check responsive layouts, or -Dcomponent-app screens, and optionally export native-size PNGs (-- --out NEW_DIR)");
+    if (component_app) |source| {
+        // Only the selected app is drawn. The sample matrix runs without -Dcomponent-app.
+        const run_app = b.addRunArtifact(componentScreens(b, b.path(source), source, optimize));
+        run_app.setCwd(b.path("."));
+        run_app.addPassthruArgs();
+        screen_step.dependOn(&run_app.step);
+    } else {
+        screen_step.dependOn(&screen_tests.step);
+        screen_step.dependOn(&run_screens.step);
+    }
+    // Two different apps through the same tool: a capture must match itself
+    // in a fresh process, and must not match another app, route or digest.
+    const control_step = b.step("test-screens-control", "Check app screen references with positive and negative controls");
+    const control_a = componentScreens(b, b.path("examples/visibility.zig"), "examples/visibility.zig", optimize);
+    const control_b = componentScreens(b, b.path("examples/departures.zig"), "examples/departures.zig", optimize);
+    control_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = control_a.root_module })).step);
+    const capture = b.addRunArtifact(control_a);
+    capture.addArgs(&.{ "--profile", "12", "--capture" });
+    const captured = capture.addOutputFileArg("visibility.png");
+    capture.addCheck(.{ .expect_stderr_match = "capture only, no references" });
+    capture.expectExitCode(0);
+    for ([_]struct { *std.Build.Step.Compile, []const []const u8, u8, []const u8 }{
+        .{ control_a, &.{}, 0, "\"image\":\"match\"" },
+        .{ control_b, &.{}, 1, "\"image\":\"mismatch\"" },
+        .{ control_a, &.{ "--route", "/missing" }, 1, "has no route /missing" },
+        .{ control_a, &.{ "--expect-semantics", "0000000000000000000000000000000000000000000000000000000000000000" }, 1, "\"semantics\":\"mismatch\"" },
+    }) |c| {
+        const run = b.addRunArtifact(c[0]);
+        run.addArgs(&.{ "--profile", "12", "--expect" });
+        run.addFileArg(captured);
+        run.addArgs(c[1]);
+        run.addCheck(.{ .expect_stderr_match = c[3] });
+        run.expectExitCode(c[2]);
+        control_step.dependOn(&run.step);
+    }
 
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
@@ -2042,6 +2077,14 @@ pub fn installHeaders(artifact: *std.Build.Step.Compile, burin_dep: *std.Build.D
 /// Installs only the standalone `burin_instance.h` wire-record header alongside a downstream artifact.
 pub fn installInstanceHeader(artifact: *std.Build.Step.Compile, burin_dep: *std.Build.Dependency) void {
     artifact.installHeader(burin_dep.path("include/burin_instance.h"), "burin_instance.h");
+}
+
+fn componentScreens(b: *std.Build, source: std.Build.LazyPath, name: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const m = componentModule(b, source, "examples/component_screens.zig", b.graph.host, optimize);
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "source", name);
+    m.addOptions("screen_app", opts);
+    return b.addExecutable(.{ .name = "burin-component-screens", .root_module = m });
 }
 
 fn componentModule(b: *std.Build, source: std.Build.LazyPath, entry: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
