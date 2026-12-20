@@ -216,12 +216,13 @@ class Element {
     get clientTop() { return this.border ?? 0; }
     // Each element sits at its box offset within its parent's scrolled
     // content, relative to the pane's viewport.
+    // A parent form's named controls cannot hide its geometry here.
     getBoundingClientRect() {
         const parent = this.parentNode, {left, top} = this.box ?? {left: 0, top: 0};
         if (!parent) return {left, top};
-        const origin = parent.getBoundingClientRect();
-        return {left: origin.left + parent.clientLeft + left - parent.scrollLeft,
-            top: origin.top + parent.clientTop + top - parent.scrollTop};
+        const origin = Element.prototype.getBoundingClientRect.call(parent), at = key => Reflect.get(Element.prototype, key, parent);
+        return {left: origin.left + at("clientLeft") + left - at("scrollLeft"),
+            top: origin.top + at("clientTop") + top - at("scrollTop")};
     }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     setAttribute(name, value) { this.attributes.set(name, value); }
@@ -274,7 +275,8 @@ const field = (localName, name, id) => new Element(localName, {name, "data-burin
 // Named controls shadow the form's own properties, as in a browser.
 function form(attributes, controls) {
     const node = new Element("form", attributes, controls);
-    for (const control of controls) if (control.attributes.has("name")) node[control.attributes.get("name")] = control;
+    for (const control of controls) if (control.attributes.has("name"))
+        Object.defineProperty(node, control.attributes.get("name"), {value: control, configurable: true});
     return node;
 }
 const page = () => new Element("html", {class: "burin"}, [new Element("body", {}, [
@@ -372,7 +374,7 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
     if (tag !== "iframe") return node;
     frames.push(node);
     // Records the pane's last scroll. The tester window itself has none.
-    node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, scrolled: null,
+    node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, Element, scrolled: null,
         // Options carry the behavior. Mounting scrolls with plain coordinates.
         scrollTo(x, y) { this.scrolled = ["to", ...offsets(x, y)]; }, scrollBy(x, y) { this.scrolled = ["by", ...offsets(x, y)]; }};
     // Removing the focused control blurs it while the replacement mounts.
@@ -1089,6 +1091,37 @@ for (const [href, [scrollLeft, scrollTop], scrolled, scrolledPane = 0] of [
     shown("note", "draft");
 }
 delete marked[1].box;
+// A target inside a scrollable form still aligns there: controls named after
+// the members a jump uses hide only the form's own properties. The form
+// itself, whose parent is the body, is a target too.
+const named = ["scrollTo", "scrollLeft", "scrollTop", "clientLeft", "clientTop", "getBoundingClientRect", "parentElement"]
+    .map(name => new Element("input", {name}));
+const wanted = new Element("input", {id: "pick", name: "pick"});
+const order = form({id: "order"}, [...named, wanted]);
+Object.assign(order, {parentNode: body, box: {left: 0, top: 200}, room: {left: 20, top: 500}, border: 1, smooth: true});
+wanted.box = {left: 30, top: 900};
+body.children.push(order);
+assert.equal(order.scrollTo, named[0]);
+// At (31, 1101), #pick needs (30, 900) of the form's room, gets (20, 500)
+// and leaves (11, 601).
+for (const [href, [scrollLeft, scrollTop], scrolled, scrolls] of [
+    ["#pick", [20, 500], ["by", 11, 601, "instant"], 1],
+    ["#order", [0, 0], ["by", 0, 200, "instant"], 0],
+]) {
+    Element.prototype.scrollTo.call(order, {left: 0, top: 0, behavior: "instant"});
+    order.scrolls = 0;
+    frames.slice(-3).forEach(frame => { frame.contentWindow.scrolled = null; });
+    anchor(href)(marked[1]);
+    assert.deepEqual(["scrollLeft", "scrollTop"].map(key => Reflect.get(Element.prototype, key, order)), [scrollLeft, scrollTop], href);
+    assert.equal(order.scrolls, scrolls, href);
+    assert.deepEqual([body.scrollLeft, body.scrollTop], [0, 0], href);
+    assert.deepEqual(frames.slice(-3).map(frame => frame.contentWindow.scrolled), [null, scrolled, null], href);
+    assert.equal(frames.at(-2).contentDocument.activeElement, focusedNote, href);
+    assert.equal(requests.length, fetchedBefore, href);
+    assert.equal(status.textContent, statusFocused, href);
+    panes().forEach((root, i) => assert.equal(root, marked[i]));
+    shown("note", "draft");
+}
 // The same fragment on another document is an ordinary visit, made once.
 anchor("page.html#intro")(marked[1]);
 await loaded(fetchedBefore + 1);
