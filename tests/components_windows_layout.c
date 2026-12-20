@@ -139,6 +139,10 @@ int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) 
     return 1;
 }
 // This layout fixture has no choices.
+int burin_ui_disclosure_state(uint32_t id) {
+    return id == 2 && !commands_enabled ? changed % 2 : -1;
+}
+
 int burin_ui_choice(uint32_t id, BurinChoice *out) {
     (void)id;
     if (out) *out = (BurinChoice){0};
@@ -380,6 +384,9 @@ static void test_commands(HWND parent) {
     HWND launcher = FindWindowExW(view, NULL, L"BUTTON", L"Commands");
     HWND other = FindWindowExW(view, launcher, L"BUTTON", L"Commands");
     assert(editor && change_button && launcher && shown(launcher) && other);
+#ifdef BURIN_TEST_OOM
+    assert(!button_disclosure((Item *)GetWindowLongPtrW(change_button, GWLP_USERDATA)));
+#endif
     // No host launcher or reserved bar. The app's first control starts at the top.
     assert(buttons(view, L"Commands") == 2 && bounds(view, launcher).top == 0);
     SetFocus(editor);
@@ -1023,7 +1030,24 @@ int main(void) {
     assert(bounds(view, inner).top == -DP(48) && bounds(view, change).top == b.top);
     wheel(view, view, DP(300), DP(200));
     assert(bounds(view, edit).top == c.top-DP(48));
+#ifdef BURIN_TEST_OOM
+    // The standalone fixture includes the adapter, so we can query its UIA
+    // pattern directly without running a UIA client on the window thread.
+    Disclosure *provider = button_disclosure((Item *)GetWindowLongPtrW(change, GWLP_USERDATA));
+    IUnknown *pattern = NULL;
+    assert(provider && SUCCEEDED(provider->simple.lpVtbl->GetPatternProvider(
+        &provider->simple, UIA_ExpandCollapsePatternId, &pattern)) && pattern);
+    IExpandCollapseProvider *toggle = (IExpandCollapseProvider *)pattern;
+    enum ExpandCollapseState state;
+    assert(SUCCEEDED(toggle->lpVtbl->get_ExpandCollapseState(toggle, &state)));
+    assert(state == ExpandCollapseState_Collapsed);
+#endif
     SendMessageW(change, BM_CLICK, 0, 0);
+#ifdef BURIN_TEST_OOM
+    assert(SUCCEEDED(toggle->lpVtbl->get_ExpandCollapseState(toggle, &state)));
+    assert(state == ExpandCollapseState_Expanded);
+    assert(SUCCEEDED(toggle->lpVtbl->Expand(toggle))); // Already expanded.
+#endif
     assert(changed == 1 && FindWindowExW(view, NULL, L"BUTTON", L"Updated") == change);
     assert(GetFocus() == edit && FindWindowExW(view, NULL, L"EDIT", NULL) == edit);
     assert(bounds(view, inner).top == -DP(48) && bounds(view, edit).top == c.top-DP(48));
@@ -1052,6 +1076,8 @@ int main(void) {
 #ifdef BURIN_TEST_OOM
     fail_sizes = 1;
     SendMessageW(change, BM_CLICK, 0, 0);
+    assert(toggle->lpVtbl->get_ExpandCollapseState(toggle, &state) == (HRESULT)UIA_E_ELEMENTNOTAVAILABLE);
+    toggle->lpVtbl->Release(toggle);
     assert(failed_sizes == 1 && reported == 1);
     View *failed = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
     assert(failed && !failed->items && !failed->tracks && !failed->sizes && !failed->page && !failed->count);

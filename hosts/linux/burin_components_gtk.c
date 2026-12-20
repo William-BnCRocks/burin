@@ -1,5 +1,6 @@
 // Optional GTK3 adapter. All model calls and widget updates run on the UI thread.
 #include <gtk/gtk.h>
+#include <gtk/gtk-a11y.h>
 #include <string.h>
 #include "burin_components.h"
 
@@ -172,6 +173,41 @@ static gboolean burin_gtk_withheld(BurinGtkView *view, guint id) {
     while (g_hash_table_iter_next(&it, &editor, NULL))
         if (burin_ui_submits_editor(id, GPOINTER_TO_UINT(editor))) return TRUE;
     return FALSE;
+}
+
+// Keep GtkButton's name, role and action. ATK clients query the state set
+// independently of change notifications, including on first focus.
+typedef struct {
+    GtkButton parent;
+    gboolean expanded;
+} BurinDisclosure;
+typedef GtkButtonClass BurinDisclosureClass;
+
+typedef GtkButtonAccessible BurinDisclosureAccessible;
+typedef GtkButtonAccessibleClass BurinDisclosureAccessibleClass;
+G_DEFINE_TYPE(BurinDisclosureAccessible, burin_disclosure_accessible, GTK_TYPE_BUTTON_ACCESSIBLE)
+
+static AtkStateSet *disclosure_states(AtkObject *object) {
+    AtkStateSet *states = ATK_OBJECT_CLASS(burin_disclosure_accessible_parent_class)->ref_state_set(object);
+    GtkWidget *button = gtk_accessible_get_widget(GTK_ACCESSIBLE(object));
+    if (button) {
+        atk_state_set_add_state(states, ATK_STATE_EXPANDABLE);
+        if (((BurinDisclosure *)button)->expanded)
+            atk_state_set_add_state(states, ATK_STATE_EXPANDED);
+    }
+    return states;
+}
+
+static void burin_disclosure_accessible_init(BurinDisclosureAccessible *self) { (void)self; }
+static void burin_disclosure_accessible_class_init(BurinDisclosureAccessibleClass *klass) {
+    ATK_OBJECT_CLASS(klass)->ref_state_set = disclosure_states;
+}
+
+G_DEFINE_TYPE(BurinDisclosure, burin_disclosure, GTK_TYPE_BUTTON)
+
+static void burin_disclosure_init(BurinDisclosure *self) { (void)self; }
+static void burin_disclosure_class_init(BurinDisclosureClass *klass) {
+    gtk_widget_class_set_accessible_type(GTK_WIDGET_CLASS(klass), burin_disclosure_accessible_get_type());
 }
 
 static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
@@ -595,7 +631,8 @@ static void burin_gtk_remember(GtkWidget *widget, const BurinElement *e, BurinLa
     g_object_set_data_full(G_OBJECT(widget), "burin-key", record, burin_gtk_free_key);
 }
 
-static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, const char *font_family) {
+static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, const char *font_family,
+                                  int disclosure) {
     if (!widget) return FALSE;
     const BurinKey *record = g_object_get_data(G_OBJECT(widget), "burin-key");
     if (!record) return FALSE;
@@ -609,6 +646,9 @@ static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, cons
         key->padding != e->padding || key->gap != e->gap || key->radius != e->radius ||
         key->border_width != e->border_width || key->min_height != e->min_height ||
         key->align != e->align) return FALSE;
+    // Toggling changes the projected value. Keep the focused button and
+    // notify its existing accessible object instead of replacing it.
+    if (disclosure >= 0) return TRUE;
     if (e->role != BURIN_TEXTAREA)
         return !g_strcmp0(key->value, e->value);
     GtkEntry *entry = g_object_get_data(G_OBJECT(widget), "burin-password");
@@ -1202,7 +1242,8 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
     const char *font_family = burin_ui_font_family(e);
     BurinLayout layout = *layouts ? *(*layouts)++ : (BurinLayout){0};
     BurinLayout *previous = old ? burin_gtk_layout(old) : NULL;
-    gboolean reuse = burin_gtk_matches(old, e, font_family) &&
+    int state = e->role == BURIN_SUBMIT && e->id ? burin_ui_disclosure_state(e->id) : -1;
+    gboolean reuse = burin_gtk_matches(old, e, font_family, state) &&
         previous->arranged == layout.arranged && previous->scroll == layout.scroll &&
         previous->scroll_id == layout.scroll_id;
     if (reuse && memcmp(previous, &layout, sizeof layout)) {
@@ -1315,8 +1356,21 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
             choice_widget = control(widget, e->id);
             break;
         }
-        if (reuse) return old;
-        widget = gtk_button_new_with_label(e->text);
+        if (reuse) {
+            widget = layout.scroll ? burin_pane_content(old) : old;
+            if (G_TYPE_CHECK_INSTANCE_TYPE(widget, burin_disclosure_get_type()) == (state >= 0)) {
+                if (state >= 0 && ((BurinDisclosure *)widget)->expanded != state) {
+                    ((BurinDisclosure *)widget)->expanded = state;
+                    atk_object_notify_state_change(gtk_widget_get_accessible(widget), ATK_STATE_EXPANDED, state);
+                }
+                return old;
+            }
+            reuse = FALSE;
+        }
+        if (state >= 0) {
+            widget = g_object_new(burin_disclosure_get_type(), "label", e->text, NULL);
+            ((BurinDisclosure *)widget)->expanded = state;
+        } else widget = gtk_button_new_with_label(e->text);
         // Within a maximum width, a long label wraps like the text around it.
         if (burin_ui_max_width()) {
             GtkLabel *label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(widget)));

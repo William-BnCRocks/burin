@@ -15,7 +15,7 @@ static BurinElement elements[] = {
     { .role = BURIN_TEXT, .text = "Left", .min_height = 900 },
     {0},
     { .role = BURIN_COLUMN },
-    { .role = BURIN_LINK, .text = "Update", .id = 2 },
+    { .role = BURIN_SUBMIT, .text = "Update", .id = 2 },
     { .role = BURIN_TEXT, .text = "Right", .min_height = 900 },
     {0},
     { .role = BURIN_COLUMN, .gap = 4 },
@@ -191,6 +191,25 @@ const BurinLayout *burin_ui_layouts(void) {
     return journaling || crowding ? journal_layouts : crossing ? reflow_layouts : layouts;
 }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
+int burin_ui_disclosure_state(uint32_t id) {
+    return id == 2 ? (int)(activations % 2) : -1;
+}
+
+static void expanded_changed(AtkObject *object, const char *state, gboolean value, int *observed) {
+    (void)object;
+    g_assert_cmpstr(state, ==, "expanded");
+    *observed = value;
+}
+
+static void check_disclosure(GtkWidget *button, const char *name, int state) {
+    AtkObject *object = gtk_widget_get_accessible(button);
+    AtkStateSet *states = atk_object_ref_state_set(object);
+    g_assert_cmpstr(atk_object_get_name(object), ==, name);
+    g_assert_cmpint(atk_state_set_contains_state(states, ATK_STATE_EXPANDABLE), ==, state >= 0);
+    g_assert_cmpint(atk_state_set_contains_state(states, ATK_STATE_EXPANDED), ==, state == 1);
+    g_object_unref(states);
+}
+
 int burin_ui_choice(uint32_t id, BurinChoice *out) {
     *out = (BurinChoice){0};
     if (!choosing || id != 4) return 0;
@@ -242,9 +261,11 @@ int burin_ui_activate(uint32_t id) {
     g_assert_cmpuint(id, ==, 2);
     activations++;
     if (swapped) {
+        elements[3].value = "";
         elements[4].text = "Updated again";
         return 1;
     }
+    elements[7].value = "changed";
     elements[8].text = "Updated";
     for (int i = 2; i < 6; i++) {
         BurinElement temp = elements[i];
@@ -409,6 +430,7 @@ static void test_commands(void) {
     GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(left, 0), 1)));
     GtkWidget *palette = child(left, 1);
     g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(palette)), ==, "Commands");
+    check_disclosure(palette, "Commands", -1);
     g_assert_cmpuint(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(palette), "burin-id")), ==, 3);
     gtk_widget_grab_focus(editor);
     GdkEventKey event = { .type = GDK_KEY_PRESS, .keyval = GDK_KEY_k,
@@ -1441,7 +1463,15 @@ int main(int argc, char **argv) {
     gtk_widget_grab_focus(editor);
     gtk_adjustment_set_value(a, 100);
     gtk_adjustment_set_value(b, 200);
-    gtk_button_clicked(GTK_BUTTON(child(content(right), 0)));
+    GtkWidget *summary = child(content(right), 0);
+    check_disclosure(summary, "Update", 0);
+    int observed = -1;
+    g_signal_connect(gtk_widget_get_accessible(summary), "state-change::expanded",
+                     G_CALLBACK(expanded_changed), &observed);
+    gtk_button_clicked(GTK_BUTTON(summary));
+    g_assert_cmpint(observed, ==, 1);
+    g_assert_true(summary == child(content(right), 0));
+    check_disclosure(summary, "Update", 1);
     resize(window, 900);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
     g_assert_cmpfloat(gtk_adjustment_get_value(a), ==, 100);
@@ -1456,7 +1486,9 @@ int main(int argc, char **argv) {
     g_assert_cmpint(gtk_widget_get_allocated_height(row), >, 1800);
     GtkAdjustment *page = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(outer));
     gtk_adjustment_set_value(page, 300);
-    gtk_button_clicked(GTK_BUTTON(child(content(right), 0)));
+    gtk_button_clicked(GTK_BUTTON(summary));
+    g_assert_cmpint(observed, ==, 0);
+    check_disclosure(summary, "Update", 0);
     resize(window, 599);
     g_assert_cmpfloat(gtk_adjustment_get_value(page), ==, 300);
     resize(window, 600);

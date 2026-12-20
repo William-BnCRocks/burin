@@ -13,6 +13,7 @@
 #include <limits.h>
 #include <wchar.h>
 #include "burin_components.h"
+#include "burin_disclosure.h"
 
 typedef void (*BurinEffect)(void *context, int action, const char *path, const char *body);
 
@@ -37,6 +38,8 @@ typedef struct {
     BOOL composing, dirty;
     uint32_t choice, selected, options;
     int option_width;
+    int disclosure_state;
+    Disclosure *disclosure;
 } Item;
 
 enum { Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
@@ -212,9 +215,30 @@ static BOOL save_edit(Item *it) {
 static BOOL route(View *v, unsigned index, UINT msg, WPARAM wp, LPARAM lp);
 static Item *current_item(View *, HWND);
 
+static Disclosure *button_disclosure(Item *it) {
+    if (it->s.role != BURIN_SUBMIT || it->disclosure_state < 0) return NULL;
+    if (!it->disclosure) it->disclosure = new_disclosure(it->control, it->disclosure_state);
+    return it->disclosure;
+}
+
 static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Item *it = (Item *)GetWindowLongPtrW(h, GWLP_USERDATA);
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
+    if (msg == WM_GETOBJECT && (LONG)lp == UiaRootObjectId) {
+        Disclosure *d = button_disclosure(it);
+        if (d) return UIA_PROC(d, UiaReturnRawElementProvider)(h, wp, lp, &d->simple);
+    }
+    if (msg == SET_DISCLOSURE) {
+        if (view && !view->building && it->disclosure && (LPARAM)it->disclosure == lp &&
+            it->disclosure_state != (int)wp && IsWindowEnabled(h))
+            SendMessageW(h, BM_CLICK, 0, 0);
+        return 0;
+    }
+    if (msg == WM_NCDESTROY && it->disclosure) {
+        Disclosure *d = it->disclosure;
+        it->disclosure = NULL;
+        update_disclosure(d, -1);
+    }
     BOOL editor = it->s.role == BURIN_TEXTAREA;
     if (view && !view->building) {
         if (command_press(view, msg)) return 0;
@@ -409,6 +433,12 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
         if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
         it->control = h;
         it->control_proc = old->control_proc;
+        it->disclosure = old->disclosure;
+        old->disclosure = NULL;
+        if (it->disclosure) {
+            update_disclosure(it->disclosure, it->disclosure_state);
+            if (it->disclosure_state < 0) it->disclosure = NULL;
+        }
         it->font = old->font;
         // WM_SETTEXT synchronously re-enters control_proc through the new item.
         if (!value && it->choice != BURIN_SELECT && wcscmp(old->text, it->text)) SetWindowTextW(h, it->text);
@@ -490,6 +520,8 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
     if (!it->text) return FALSE;
     copy_font_family(burin_ui_font_family(&tree[index]), it->font_family);
     if (s.role == BURIN_LINK || s.role == BURIN_SUBMIT) {
+        it->disclosure_state = s.role == BURIN_SUBMIT && s.id && !it->choice ?
+            burin_ui_disclosure_state(s.id) : -1;
         DWORD style = WS_TABSTOP;
         LPCWSTR kind = L"BUTTON";
         if (it->choice) {
