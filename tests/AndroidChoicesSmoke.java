@@ -31,10 +31,10 @@ public final class AndroidChoicesSmoke extends Activity {
     }
 
     private void runPending() {
-        // A cold launch can replace the activity before its first focused frame.
-        // Leave the step pending on focus loss, and consume it before any input.
-        if (pending == null || isFinishing() || isDestroyed()
-                || !root.isAttachedToWindow() || !root.hasWindowFocus()) return;
+        // Wait for initial focus. Android can keep a focused window across
+        // recreation without sending its replacement another focus callback.
+        if (pending == null || isFinishing() || isDestroyed() || isChangingConfigurations()
+                || !root.isAttachedToWindow() || (stage == Stage.INITIAL && !root.hasWindowFocus())) return;
         Runnable step = pending;
         pending = null;
         step.run();
@@ -130,6 +130,7 @@ public final class AndroidChoicesSmoke extends Activity {
                     || find(root, "Empty") != null)
                 throw new AssertionError("pending selection lost on reflow");
         };
+        root.post(this::runPending);
     }
 
     private int scrollRange() {
