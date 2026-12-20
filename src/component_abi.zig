@@ -363,30 +363,7 @@ export fn burin_ui_disclosure_state(id: u32) c_int {
 }
 
 fn disclosureState(application: ui.App, id: u32) c_int {
-    if (id == 0 or state.page >= application.pages.len) return -1;
-    const open = projectedDisclosure(application.pages[state.page].children, id) orelse
-        projectedDisclosure(application.panel, id) orelse return -1;
-    return @intFromBool(open);
-}
-
-// Consult the typed tree even between activation and the next element build.
-// A legacy submit may have exactly the same text and value as a summary.
-fn projectedDisclosure(nodes: []const ui.Node, id: u32) ?bool {
-    for (nodes) |raw| {
-        const node = raw.viewportContent(state.viewport_width) orelse continue;
-        const children = switch (node) {
-            .column, .row, .card, .list, .list_row => |group| group,
-            inline .fragment, .form => |f| f.children,
-            .disclosure => |d| blk: {
-                if (d.id == id) return state.isOpen(d);
-                if (d.id != 0 and !state.isOpen(d)) continue;
-                break :blk d.children;
-            },
-            else => continue,
-        };
-        if (projectedDisclosure(children, id)) |open| return open;
-    }
-    return null;
+    return @intFromBool(state.disclosureOpen(application, id) orelse return -1);
 }
 
 export fn burin_ui_choice(id: u32, output: ?*Choice) c_int {
@@ -543,7 +520,7 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
         try changeField(application, id, null);
         return 1;
     }
-    if (state.isDisclosure(application, id)) {
+    if (state.disclosureOpen(application, id) != null) {
         try changeField(application, id, null);
         choice_count = 0;
         // Commands read identified disclosure state, never host reports.

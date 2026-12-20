@@ -975,9 +975,10 @@ pub const State = struct {
     pub fn isOpen(self: *const State, d: Disclosure) bool {
         return if (self.edited(d.id)) |v| v.len != 0 else d.open;
     }
-    pub fn isDisclosure(self: *const State, app: App, id: u32) bool {
-        const hit = self.visible(app, id) orelse return false;
-        return hit.node == .disclosure;
+    /// Null unless the current projection contains this disclosure toggle.
+    pub fn disclosureOpen(self: *const State, app: App, id: u32) ?bool {
+        const hit = self.visible(app, id) orelse return null;
+        return if (hit.node == .disclosure) self.isOpen(hit.node.disclosure) else null;
     }
     /// Null unless an identified disclosure encloses the control at the
     /// current width. Otherwise whether every such disclosure is open.
@@ -1994,7 +1995,7 @@ test "identified disclosures own their open state and gate their controls" {
     const app: App = .{ .name = "Disclose", .pages = &.{.{ .path = "/", .title = "Home", .children = &page }} };
     try validate(app);
     var state: State = .{};
-    try t.expect(state.isDisclosure(app, 10) and !state.isOpen(page[0].form.children[0].disclosure));
+    try t.expectEqual(false, state.disclosureOpen(app, 10).?);
     // Closed children are absent, so stale activations and edits fail.
     for ([_]u32{ 11, 12, 13 }) |id| try t.expect(!state.hasControl(app, id));
     try t.expectError(error.UnknownControl, state.activate(app, 13));
