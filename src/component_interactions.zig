@@ -69,6 +69,9 @@ pub const State = struct {
     mode: u32 = 0,
     page: usize = 0,
     selected: u32 = 0,
+    // A projection can temporarily remove the row. Keep its identity while
+    // exposing the result count as the no-selection index.
+    selected_id: u32 = 0,
     opener: u32 = 0,
     popup: u32 = 0,
     activation: u32 = 0,
@@ -157,14 +160,9 @@ pub const State = struct {
         if (page_changed) self.visibility_count = 0 else self.keepProjectedReports(app, old_width);
         if (self.activation != 0 and !state.hasControl(app, self.activation)) self.activation = 0;
         if (self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
-        if (self.mode == 1) {
-            const selected = if (self.selected < self.count) self.ids[self.selected] else 0;
-            _ = self.filter(app, self.query[0..self.query_len]);
-            self.selected = self.count;
-            if (std.mem.findScalar(u32, self.ids[0..self.count], selected)) |i| {
-                if (self.get(app, 4, @intCast(i)) != 0) self.selected = @intCast(i);
-            }
-        } else self.invalidateSelection(app);
+        if (page_changed) self.selected_id = 0;
+        if (self.mode == 1) _ = self.rebuild(app, self.query[0..self.query_len]);
+        self.restoreSelection(app);
     }
 
     /// A width-only change keeps host reports for targets projected at both
@@ -181,15 +179,18 @@ pub const State = struct {
         self.visibility_count = kept;
     }
 
-    /// Apply identified disclosure state after the component state changes
-    /// outside an event. The result count means no selection. Never move
-    /// Enter to another command without a new user selection.
+    /// Apply identified disclosure state after the component state changes.
     pub fn sync(self: *State, app: ui.App, state: *const ui.State) void {
         self.disclose(app, state);
-        self.invalidateSelection(app);
+        self.restoreSelection(app);
     }
-    fn invalidateSelection(self: *State, app: ui.App) void {
-        if (self.mode != 0 and self.get(app, 4, self.selected) == 0) self.selected = self.get(app, 2, 0);
+    fn restoreSelection(self: *State, app: ui.App) void {
+        if (self.mode == 0) return;
+        const ids = self.results(app);
+        self.selected = @intCast(ids.len);
+        if (self.selected_id == 0) return;
+        const index = std.mem.findScalar(u32, ids, self.selected_id) orelse return;
+        if (self.get(app, 4, @intCast(index)) != 0) self.selected = @intCast(index);
     }
     fn disclose(self: *State, app: ui.App, state: *const ui.State) void {
         self.closed_count = 0;
@@ -241,16 +242,23 @@ pub const State = struct {
     fn selectNext(self: *State, app: ui.App, first: u32, reverse: bool) void {
         const n = self.get(app, 2, 0);
         self.selected = n;
+        self.selected_id = 0;
         for (0..n) |step| {
             const delta: u32 = @intCast(step);
             const i = (first + if (reverse) n - delta else delta) % n;
             if (self.get(app, 4, i) != 0) {
                 self.selected = i;
+                self.selected_id = self.results(app)[i];
                 return;
             }
         }
     }
     fn filter(self: *State, app: ui.App, query: Text) u32 {
+        if (self.rebuild(app, query) == 0) return 0;
+        self.selectNext(app, 0, false);
+        return 1;
+    }
+    fn rebuild(self: *State, app: ui.App, query: Text) u32 {
         if (!valid(query, self.query.len) or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
         if (query.len == 0) {
             self.query_len = 0;
@@ -260,7 +268,6 @@ pub const State = struct {
                 self.ids[self.count] = c.id;
                 self.count += 1;
             }
-            self.selectNext(app, 0, false);
             return 1;
         }
         var descriptors: [fuzzy.MAX_COMMANDS]commands.Command = undefined;
@@ -280,7 +287,6 @@ pub const State = struct {
             self.ids[self.count] = m.id;
             self.count += 1;
         }
-        self.selectNext(app, 0, false);
         return 1;
     }
     fn close(self: *State, state: *ui.State) void {
@@ -288,6 +294,7 @@ pub const State = struct {
         self.mode = 0;
         self.popup = 0;
         self.selected = 0;
+        self.selected_id = 0;
         self.query_len = 0;
     }
     fn syncToast(self: *State) void {
@@ -324,10 +331,13 @@ pub const State = struct {
     }
     pub fn event(self: *State, app: ui.App, state: *ui.State, kind: u32, arg: u32, data: Text) u32 {
         if (app.commands.len == 0) return 0;
-        if (self.viewport_width != state.viewport_width) self.resize(app, state, state.viewport_width);
-        if (self.page != state.page) self.visibility_count = 0;
-        self.page = state.page;
-        self.sync(app, state);
+        // An Enter that itself discovers a projection change must not invoke
+        // a row that was absent from the previously presented results.
+        const presented = self.get(app, 15, self.selected);
+        if (self.viewport_width != state.viewport_width or self.page != state.page)
+            self.resize(app, state, state.viewport_width)
+        else
+            self.sync(app, state);
         self.activation = 0;
         switch (kind) {
             1 => {
@@ -352,7 +362,10 @@ pub const State = struct {
                     const n = self.get(app, 2, 0);
                     switch (k) {
                         27 => self.close(state),
-                        13 => return self.event(app, state, 3, self.selected, ""),
+                        13 => {
+                            if (presented == 0 or presented != self.selected_id) return 0;
+                            return self.execute(app, state, self.item(app, self.selected) orelse return 0);
+                        },
                         38, 40 => if (n != 0) {
                             const first = if (k == 38) self.selected + n - 1 else if (self.selected < n) self.selected + 1 else 0;
                             self.selectNext(app, first, k == 38);
@@ -381,6 +394,7 @@ pub const State = struct {
             8 => {
                 if (self.get(app, 4, arg) == 0) return 0;
                 self.selected = arg;
+                self.selected_id = self.results(app)[arg];
             },
             // Hosts can report native focus before a shortcut, including no control.
             9 => {
@@ -392,7 +406,7 @@ pub const State = struct {
             10, 11 => {
                 if (app.commands.len > fuzzy.MAX_COMMANDS) return 0;
                 self.reportVisibility(app, arg, kind == 11);
-                if (kind == 10) self.invalidateSelection(app);
+                self.restoreSelection(app);
             },
             else => return 0,
         }
@@ -602,12 +616,11 @@ test "hidden matches cannot crowd out visible commands or restore stale focus" {
     for (0..3) |_| {
         c.resize(app, &state, 600);
         try t.expectEqual(fuzzy.MAX_MATCHES, c.count);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
         c.resize(app, &state, 599);
         try t.expectEqual(1, c.count);
         try t.expectEqualStrings("Find more", c.text(app, 2, 0));
     }
-    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
-    try t.expectEqual(1, c.event(app, &state, 8, 0, ""));
     try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
     try t.expectEqual(8, c.activation);
     try t.expectEqual(0, state.focus);
@@ -741,14 +754,97 @@ test "stale Enter cannot choose a replacement after visibility reports or respon
         try t.expectEqual(0, c.activation);
         try t.expectEqual(@as(u32, if (variant == 4) 2 else 1), c.mode);
         try t.expectEqual(c.get(app, 2, 0), c.selected);
-        c.resize(app, &state, 700);
+        c.resize(app, &state, if (variant < 2) 700 else 499);
         try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
         if (variant == 0) {
             try t.expectEqual(1, c.event(app, &state, 8, 0, ""));
         } else {
             try t.expectEqual(1, c.event(app, &state, 5, 40, ""));
         }
+        if (variant < 2) try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+        c.resize(app, &state, 700);
+        try t.expectEqual(10, c.get(app, 15, c.selected));
         try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
         try t.expectEqual(1, c.activation);
+    }
+}
+
+test "popover restores only its selected command across viewport bands" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Compact", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Compact", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Menu", .action = .{ .popover = .{ .title = "Menu", .items = &.{10} } } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 600);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 3, 1, ""));
+    c.resize(app, &state, 899);
+    try t.expectEqual(0, c.get(app, 3, 0));
+    for ([_]f32{ 599, 900 }) |width| {
+        c.resize(app, &state, width);
+        try t.expectEqual(1, c.get(app, 3, 0));
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(2, c.mode);
+        try t.expectEqual(0, c.activation);
+    }
+    c.resize(app, &state, 600);
+    try t.expectEqual(0, c.get(app, 3, 0));
+    try t.expectEqual(10, c.get(app, 15, c.selected));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
+}
+
+test "same-index replacement cannot inherit Enter or a selection from another context" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{
+            ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Wide", .path = "/" } }} }),
+            ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Narrow", .path = "/" } }} }),
+        } },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 2 } },
+    } };
+    try ui.validate(app);
+    for (0..4) |variant| {
+        var state: ui.State = .{};
+        var c: State = .{};
+        c.resize(app, &state, 600);
+        try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+        try t.expectEqual(10, c.get(app, 15, c.selected));
+        try t.expectEqual(1, c.event(app, &state, 10, 1, ""));
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        c.resize(app, &state, 599);
+        try t.expectEqual(11, c.get(app, 15, 0));
+        try t.expectEqual(1, c.get(app, 4, 0));
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        switch (variant) {
+            0 => {
+                c.resize(app, &state, 600);
+                try t.expectEqual(10, c.get(app, 15, c.selected));
+                try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+                try t.expectEqual(1, c.activation);
+                continue;
+            },
+            1 => {
+                try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+                try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+            },
+            2 => try t.expectEqual(1, c.event(app, &state, 2, 0, "Open")),
+            else => {
+                state.page = 1;
+                c.resize(app, &state, 599);
+                state.page = 0;
+            },
+        }
+        c.resize(app, &state, 600);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(0, c.activation);
     }
 }
