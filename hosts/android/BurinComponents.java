@@ -7,6 +7,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
@@ -19,6 +20,7 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -1032,6 +1034,24 @@ public final class BurinComponents extends ScrollView {
         if (commands != null) commands.refresh();
     }
 
+    private static final View.AccessibilityDelegate DISCLOSURE = new View.AccessibilityDelegate() {
+        @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(host, info);
+            boolean open = ((Slot)host.getTag()).style[STATE] == 1;
+            info.setCheckable(true);
+            info.setChecked(open);
+            info.addAction(open ? AccessibilityNodeInfo.ACTION_COLLAPSE : AccessibilityNodeInfo.ACTION_EXPAND);
+        }
+
+        @Override public boolean performAccessibilityAction(View host, int action, Bundle args) {
+            if (action != AccessibilityNodeInfo.ACTION_EXPAND && action != AccessibilityNodeInfo.ACTION_COLLAPSE)
+                return super.performAccessibilityAction(host, action, args);
+            boolean open = ((Slot)host.getTag()).style[STATE] == 1;
+            return host.isEnabled() && open == (action == AccessibilityNodeInfo.ACTION_COLLAPSE)
+                    && host.performClick();
+        }
+    };
+
     private void perform(View target) {
         if (!live(target) || !mounted(target) || renderedGeneration != generation) return;
         // A select's caption and spinner share the slot on their container.
@@ -1055,6 +1075,9 @@ public final class BurinComponents extends ScrollView {
                     Toast.LENGTH_LONG).show();
             return;
         }
+        // Spinner can expose its next position before notifying its listener.
+        // Both clicks and command targets must see that edit before activation.
+        if (!commitSelections(this)) return;
         // The mounted page may have refused the width that fits the destination.
         // Keep the mounted width while the IME is composing, just as fitViewport does.
         float width = slot.role == LINK && !composing() ? logicalWidth() : 0;
@@ -1224,6 +1247,7 @@ public final class BurinComponents extends ScrollView {
     private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
         return old.role == role && old.id == id && old.compatible(s)
                 && old.style[CHOICE] == s[CHOICE] && old.style[OPTIONS] == s[OPTIONS]
+                && (role != SUBMIT || s[CHOICE] != 0 || old.style[STATE] == s[STATE])
                 && (old.label.equals(label) || (role == SUBMIT && id != 0 && s[CHOICE] == 0))
                 && (old.editor == null ? value.equals(old.value)
                         : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
@@ -1256,6 +1280,32 @@ public final class BurinComponents extends ScrollView {
         int selected = slot.style[STATE];
         if (slot.spinner.getSelectedItemPosition() != selected)
             slot.spinner.setSelection(selected);
+    }
+
+    private boolean commitSelection(Slot slot) {
+        int index = slot.spinner.getSelectedItemPosition();
+        if (index == slot.style[STATE]) return true;
+        if (!selectOption(slot.id, index)) {
+            restoreSelection(slot);
+            return false;
+        }
+        slot.style[STATE] = index;
+        boolean retry = !Float.isNaN(refusedWidth);
+        advance(false);
+        // A shorter label can now fit the previously refused projection.
+        if (retry) invalidate();
+        return true;
+    }
+
+    private boolean commitSelections(ViewGroup parent) {
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            Object tag = parent.getChildAt(i).getTag();
+            if (!(tag instanceof Slot)) continue;
+            Slot child = (Slot)tag;
+            if (child.spinner != null && !commitSelection(child)) return false;
+            if (child.box != null && !commitSelections(child.box)) return false;
+        }
+        return true;
     }
 
     private void attachSelect(Slot slot) {
@@ -1307,15 +1357,7 @@ public final class BurinComponents extends ScrollView {
                 // Layout can deliver initial or superseded selections after render returns.
                 if (index == s[STATE] || index != spinner.getSelectedItemPosition()
                         || !live(spinner) || !mounted(spinner) || renderedGeneration != generation) return;
-                if (selectOption(slot.id, index)) {
-                    s[STATE] = index;
-                    boolean retry = !Float.isNaN(refusedWidth);
-                    advance(false);
-                    // A shorter label can now fit the previously refused projection.
-                    if (retry) invalidate();
-                } else {
-                    restoreSelection(slot);
-                }
+                commitSelection(slot);
             }
         });
         attach(group, slot);
@@ -1487,6 +1529,7 @@ public final class BurinComponents extends ScrollView {
                         check.setChecked(slot.style[STATE] != 0);
                     });
                 } else {
+                    if (role == SUBMIT && s[STATE] >= 0) button.setAccessibilityDelegate(DISCLOSURE);
                     button.setOnClickListener(this::perform);
                 }
                 attach(button, slot);

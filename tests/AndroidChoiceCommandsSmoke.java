@@ -5,6 +5,7 @@ import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.EditText;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -73,6 +74,17 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
             throw new AssertionError("editor replaced or selection lost");
     }
 
+    private void checkDisclosure(boolean open) {
+        AccessibilityNodeInfo details = find(root, "Details").createAccessibilityNodeInfo();
+        AccessibilityNodeInfo save = find(root, "Save").createAccessibilityNodeInfo();
+        int expand = AccessibilityNodeInfo.ACTION_EXPAND;
+        int collapse = AccessibilityNodeInfo.ACTION_COLLAPSE;
+        if (!details.isCheckable() || details.isChecked() != open
+                || (details.getActions() & (expand | collapse)) != (open ? collapse : expand)
+                || save.isCheckable() || (save.getActions() & (expand | collapse)) != 0)
+            throw new AssertionError("disclosure accessibility open=" + open);
+    }
+
     private void toggle(EditText note, boolean open) {
         // The editor owns shortcuts. Activate the first palette result instead.
         find(root, "Commands").performClick();
@@ -81,6 +93,7 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         settle(800);
         if ((find(root, "Expanded content") != null) != open)
             throw new AssertionError("expected details open=" + open);
+        checkDisclosure(open);
         checkDraft(note);
     }
 
@@ -103,6 +116,20 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         Spinner sort = (Spinner)field("Sort");
         if (sort.getSelectedItemPosition() != 0 || find(root, "Wide") != null)
             throw new AssertionError("initial selection or viewport");
+        save("sort=a&note=&action=save");
+        // Save in the same dispatch, before Spinner delivers onItemSelected.
+        sort.setSelection(1);
+        save("sort=b&note=&action=save");
+        sort.setSelection(0);
+        save("sort=a&note=&action=save");
+        // The shortcut must cycle from the pending B, landing back on A.
+        sort.setSelection(1);
+        if (!root.dispatchKeyEvent(new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_J, 0, KeyEvent.META_CTRL_ON)))
+            throw new AssertionError("pending Ctrl+J");
+        root.dispatchKeyEvent(new KeyEvent(0, 0, KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_J, 0, KeyEvent.META_CTRL_ON));
+        if (sort.getSelectedItemPosition() != 0) throw new AssertionError("command used stale row");
         save("sort=a&note=&action=save");
         root.scrollTo(0, 40);
         if (root.getScrollY() != 40) throw new AssertionError("short fixture");
@@ -132,9 +159,37 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         checkDraft(note);
         save("sort=a&note=draft&action=save");
 
+        // B cannot fit the now-mounted wide tree. Refuse this Save and restore A.
+        submitted = null;
+        sort.setSelection(1);
+        find(root, "Save").performClick();
+        if (submitted != null || sort.getSelectedItemPosition() != 0)
+            throw new AssertionError("refused selection submitted or not restored");
+        save("sort=a&note=draft&action=save");
+        checkDisclosure(false);
         if (find(root, "Expanded content") != null) throw new AssertionError("initially open");
+        // A refused pending row must also stop a command targeting another control.
+        find(root, "Commands").performClick();
+        sort.setSelection(1);
+        if (!root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)))
+            throw new AssertionError("palette activation with pending row");
+        settle(800);
+        if (sort.getSelectedItemPosition() != 0 || find(root, "Expanded content") != null)
+            throw new AssertionError("refused selection allowed command");
+        checkDisclosure(false);
+        checkDraft(note);
         toggle(note, true);
         toggle(note, false);
+        for (int action : new int[]{AccessibilityNodeInfo.ACTION_EXPAND, AccessibilityNodeInfo.ACTION_COLLAPSE}) {
+            if (!find(root, "Details").performAccessibilityAction(action, null))
+                throw new AssertionError("disclosure action");
+            settle(800);
+            boolean open = action == AccessibilityNodeInfo.ACTION_EXPAND;
+            checkDisclosure(open);
+            if ((find(root, "Expanded content") != null) != open)
+                throw new AssertionError("accessibility toggle");
+            checkDraft(note);
+        }
         save("sort=a&note=draft&action=save");
         android.util.Log.i("BurinSmoke", "Android choice commands and disclosure passed");
         finish();

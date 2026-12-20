@@ -97,7 +97,7 @@ static void append(JNIEnv *env, jobject view, jmethodID method_id, ...) {
         break;
     case 5:
         expect(label, "Save");
-        assert(!fields[22]);
+        assert(!fields[22] && fields[23] == -1);
         break;
     default: assert(0);
     }

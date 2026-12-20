@@ -51,6 +51,8 @@ static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, cons
         (jint)l->scroll_id, l->arranged, l->scroll, l->collapse_below, l->viewport,
         l->height, l->tracked, l->fixed, l->weight, l->min_size, l->max_size,
         (jint)choice.kind,
+        // STATE on an untyped submit distinguishes disclosures from ordinary intents.
+        !typed ? (e->role == BURIN_SUBMIT ? burin_ui_disclosure_state(e->id) : -1) :
         choice.kind == BURIN_CHECKBOX ? (jint)choice.checked :
             (choice.selected == UINT32_MAX ? -1 : (jint)choice.selected),
         (jint)choice.count
