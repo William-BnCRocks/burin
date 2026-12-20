@@ -119,6 +119,17 @@ done <"$tmp/commits"
 # conversion or export rules apply, and the user's worktree, index and refs stay untouched.
 # A persistent cache in the git directory keeps repeat pushes incremental.
 cache="$(git rev-parse --path-format=absolute --git-common-dir)/burin-pre-push-cache"
+node_script() {
+  if [ -L tests ] || [ -L "$1" ] || [ ! -f "$1" ]; then
+    echo "pre-push: skipping $1 (missing or not a regular file)" >&2
+  elif ! command -v node >/dev/null 2>&1; then
+    echo "pre-push: skipping $1 (node not found)" >&2
+  else
+    return 0
+  fi
+  return 1
+}
+
 verify() (
   cd "$1"
   GIT_CEILING_DIRECTORIES="$(dirname "$1")"
@@ -129,17 +140,20 @@ verify() (
     echo "pre-push: audit requires a regular build.zig" >&2
     exit 1
   fi
-  "$zig_bin" build audit -j2 --summary all --cache-dir "$cache"
-  "$zig_bin" build wasm -j2 --cache-dir "$cache"
-  for script in tests/web_parity.mjs tests/web_adversary.mjs; do
-    if [ -L tests ] || [ -L "$script" ] || [ ! -f "$script" ]; then
-      echo "pre-push: skipping $script (missing or not a regular file)" >&2
-    elif ! command -v node >/dev/null 2>&1; then
-      echo "pre-push: skipping $script (node not found)" >&2
+  # Audit already runs parity against its Wasm artifact. Check the script
+  # before handing it to the build graph and never run it a second time.
+  set --
+  if ! node_script tests/web_parity.mjs; then
+    if [ -L tests ] || ! command -v node >/dev/null 2>&1; then
+      set -- -Dweb-tests=false
     else
-      node "$script"
+      # Keep the other Node checks when just the parity script is absent.
+      set -- -Dweb-parity=false
     fi
-  done
+  fi
+  "$zig_bin" build audit -j2 --summary all --cache-dir "$cache" "$@"
+  "$zig_bin" build wasm -j2 --cache-dir "$cache"
+  if node_script tests/web_adversary.mjs; then node tests/web_adversary.mjs; fi
 )
 
 require_empty_leaf() {

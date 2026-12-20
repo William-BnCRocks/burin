@@ -72,7 +72,9 @@ zig build test-screens-control -Dsluice=false
   action state as well. Either mismatch fails the command. References must
   already exist. Capture files and output directories must be new.
   When both outputs are requested, `png` in the report names the file inside
-  the output directory. Create references on the machine that checks them.
+  the output directory. The capture must leave the report and the selected
+  profile's screen, expected image and diff filenames free in that directory.
+  Create references on the machine that checks them.
   `-Doptimize=ReleaseFast` speeds up a full sweep.
 * Every published action must lie inside a usable pane and have a unique
   ID and a label. Only enabled actions must own the hit at their center.

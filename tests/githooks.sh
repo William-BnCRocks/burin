@@ -93,10 +93,12 @@ build_order() {
   check "build order: $*" [ "$(awk -F'|' '{ split($2, a, " "); printf "%s%s", sep, a[2]; sep=" " }' "$log")" = "$*" ]
 }
 private_builds() {
+  # These minimal snapshots have no parity script.
+  if command -v node >/dev/null 2>&1; then web=-Dweb-parity=false; else web=-Dweb-tests=false; fi
   n=0
   while IFS= read -r line; do
     case "$line" in
-      "$TMPDIR"/burin-pre-push.*/checkout"|build audit -j2 --summary all --cache-dir $repo/.git/burin-pre-push-cache|GIT_DIR=|none|"*)
+      "$TMPDIR"/burin-pre-push.*/checkout"|build audit -j2 --summary all --cache-dir $repo/.git/burin-pre-push-cache $web|GIT_DIR=|none|"*)
         n=$((n + 1)) ;;
     esac
   done <"$log"
@@ -359,6 +361,7 @@ mkdir -p "only links/nested"
 ln -s ../../build.zig "only links/nested/a${tab}link"
 ln -s missing "only links/dangling"
 ln -s "dir with space/a.zig" "linked file.zig"
+ln -s missing "dangling.zig"
 ln -s build.zig.zon linked.zon
 git add -A
 rm linked.zon
@@ -430,6 +433,31 @@ expect pass "optional scripts without node" env PATH="$tmp/no-node" git push -q 
 says "skipping tests/web_parity.mjs (node not found)"
 says "skipping tests/web_adversary.mjs (node not found)"
 builds 1
+check "missing Node disables the audit's Node steps" grep -Fq -- ' -Dweb-tests=false|' "$log"
+
+# The audit owns parity. Only the standalone adversary should reach this stub.
+cat >"$tmp/bin/node" <<'NODE'
+#!/bin/sh
+echo "node $1"
+test "$1" = tests/web_adversary.mjs
+NODE
+chmod +x "$tmp/bin/node"
+expect pass "regular parity runs through the audit only" env PATH="$tmp/bin:$PATH" git push -q origin main:refs/heads/regular
+check "default audit keeps every web test" grep -Eq '\|build audit .*burin-pre-push-cache\|GIT_DIR=' "$log"
+says "node tests/web_adversary.mjs"
+rm tests/web_parity.mjs
+ln -s web_adversary.mjs tests/web_parity.mjs
+git add tests/web_parity.mjs
+git commit -q --no-verify -m linked-parity
+expect pass "linked parity is excluded before the audit" env PATH="$tmp/bin:$PATH" git push -q origin main
+says "skipping tests/web_parity.mjs (missing or not a regular file)"
+check "other Node checks stay enabled" grep -Fq -- ' -Dweb-parity=false|' "$log"
+says "node tests/web_adversary.mjs"
+git rm -q tests/web_parity.mjs
+git commit -q --no-verify -m missing-parity
+expect pass "missing parity is excluded before the audit" env PATH="$tmp/bin:$PATH" git push -q origin main
+check "missing script skips only parity" grep -Fq -- ' -Dweb-parity=false|' "$log"
+says "node tests/web_adversary.mjs"
 
 # pre-push
 fixture push

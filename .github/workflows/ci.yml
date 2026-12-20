@@ -76,12 +76,15 @@ jobs:
         run: bash tests/ios_runtime_cleanup.sh
       - name: Check Android image runtime device selection and cleanup
         run: python3 -I -B tests/android_image_runtime/test_offline.py
-      - name: Check tracked and untracked Zig/ZON files, including hidden directories
-        run: git ls-files -z --cached --others --exclude-standard -- '*.zig' '*.zon' | xargs -0 zig fmt --check
-      - name: Run the installed pre-commit hook over every tracked file
+      - name: Check indexed Zig/ZON blobs and regular untracked sources, including hidden directories
+        shell: bash
         run: |
           git config core.hooksPath .githooks
           git hook run pre-commit -- --tracked
+          git ls-files -z --others --exclude-standard -- '*.zig' '*.zon' |
+            while IFS= read -r -d '' path; do
+              if [[ -f "$path" && ! -L "$path" ]]; then zig fmt --check "./$path"; fi
+            done
       - name: Run full audit suite (hook fixtures, component contract, consumer smoke)
         run: zig build audit -j2 --summary all
       - name: Verify app selection and reject wrong screens, routes and action digests

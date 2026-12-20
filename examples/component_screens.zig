@@ -172,6 +172,37 @@ pub fn main(init: std.process.Init) !void {
     return run(io, alloc, std.Io.Dir.cwd(), opt);
 }
 
+// Resolve the parent after creating the output directory, while it is
+// still empty. This catches aliases through "." or a linked parent and
+// reserves comparison names even when this particular image will match.
+fn checkCapture(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !void {
+    const capture = opt.capture orelse return;
+    if (root.access(io, capture, .{})) |_| {
+        note("[component-screens] capture {s} already exists\n", .{capture});
+        return error.PathAlreadyExists;
+    } else |err| if (err != error.FileNotFound) return err;
+    const output = opt.output orelse return;
+    const leaf = std.fs.path.basename(capture);
+    var reserved = std.ascii.eqlIgnoreCase(leaf, "report.json");
+    var buf: [32]u8 = undefined;
+    for ([_][]const u8{ "screen", "expected", "diff" }) |kind| {
+        const name = try std.fmt.bufPrint(&buf, "{s}-{d}.png", .{ kind, opt.profile.? });
+        if (std.ascii.eqlIgnoreCase(leaf, name)) reserved = true;
+    }
+    if (!reserved) return;
+    const parent = root.realPathFileAlloc(io, std.fs.path.dirname(capture) orelse ".", alloc) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer alloc.free(parent);
+    const target = try root.realPathFileAlloc(io, output, alloc);
+    defer alloc.free(target);
+    if (std.mem.eql(u8, parent, target)) {
+        note("[component-screens] capture {s} conflicts with a generated report artifact\n", .{capture});
+        return error.PathAlreadyExists;
+    }
+}
+
 /// Every path is relative to root.
 fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !void {
     const started = std.Io.Timestamp.now(io, .awake);
@@ -220,11 +251,15 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
             return err;
         };
     }
-    if (opt.capture) |path| {
-        if (root.access(io, path, .{})) |_| {
-            note("[component-screens] capture {s} already exists\n", .{path});
-            return error.PathAlreadyExists;
-        } else |err| if (err != error.FileNotFound) return err;
+    {
+        if (opt.output) |path| {
+            root.createDir(io, path, .default_dir) catch |err| {
+                note("[component-screens] --out {s} must be a new directory: {s}\n", .{ path, @errorName(err) });
+                return err;
+            };
+        }
+        errdefer if (opt.output) |path| root.deleteDir(io, path) catch {};
+        try checkCapture(io, alloc, root, opt);
     }
     var dir: ?std.Io.Dir = null;
     defer if (dir) |d| d.close(io);
@@ -233,10 +268,6 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
     var log: [4096]u8 = undefined;
     var file_writer: std.Io.File.Writer = undefined;
     if (opt.output) |path| {
-        root.createDir(io, path, .default_dir) catch |err| {
-            note("[component-screens] --out {s} must be a new directory: {s}\n", .{ path, @errorName(err) });
-            return err;
-        };
         dir = try root.openDir(io, path, .{});
         report_file = try dir.?.createFile(io, "report.json", .{ .exclusive = true });
         file_writer = report_file.?.writer(io, &log);
@@ -565,6 +596,22 @@ test "a missing reference fails before any output is written" {
     try std.testing.expectEqualSlices(u8, before, after);
 }
 
+test "a separate capture cannot occupy a report artifact" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "out", "out/diff-12.png", "out/./screen-12.png", "./out/expected-12.png", "out/report.json" }) |path| {
+        try std.testing.expectError(error.PathAlreadyExists, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "out", .capture = path }));
+        try expectMissing(tmp.dir, "out");
+    }
+    // A matching basename in another directory is a distinct destination.
+    try run(io, gpa, tmp.dir, .{ .profile = 12, .output = "out", .capture = "diff-12.png" });
+    try tmp.dir.access(io, "diff-12.png", .{});
+    try tmp.dir.access(io, "out/report.json", .{});
+    try expectMissing(tmp.dir, "out/diff-12.png");
+}
+
 test "capture failure preserves the error and leaves a valid empty report" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -598,6 +645,8 @@ test "a mismatch report names the files it wrote" {
     const out = try gpa.alloc(u8, cpu.pngBufferSize(397, 320));
     defer gpa.free(out);
     try tmp.dir.writeFile(io, .{ .sub_path = "changed.png", .data = try cpu.encodePng(&fb, out) });
+    try std.testing.expectError(error.PathAlreadyExists, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "o", .capture = "o/diff-12.png", .expect = "changed.png" }));
+    try expectMissing(tmp.dir, "o");
     try std.testing.expectError(error.VisualRegression, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "o", .capture = "copy.png", .expect = "changed.png" }));
     try tmp.dir.access(io, "copy.png", .{});
     const json = try tmp.dir.readFileAlloc(io, "o/report.json", gpa, .unlimited);

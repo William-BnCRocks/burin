@@ -1711,7 +1711,9 @@ pub fn build(b: *std.Build) void {
     run_web_parity.addFileArg(b.path("tests/web_parity.mjs"));
     run_web_parity.addArtifactArg(wasm);
     run_web_parity.setCwd(b.path("."));
-    test_web_step.dependOn(&run_web_parity.step);
+    if (b.option(bool, "web-parity", "Include the Node parity script in test-web (default: true)") orelse true) {
+        test_web_step.dependOn(&run_web_parity.step);
+    }
 
     const run_dom_bounds = b.addSystemCommand(&.{"node"});
     run_dom_bounds.addFileArg(b.path("tests/web_dom_bounds.mjs"));
