@@ -97,6 +97,24 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         checkDraft(note);
     }
 
+    private void checkFocusedDisclosure(TextView details, EditText note, boolean open, String draft) {
+        if (find(root, "Details") != details || root.findFocus() != details
+                || !details.isAttachedToWindow() || !details.hasFocus())
+            throw new AssertionError("focused disclosure replaced or blurred");
+        if ((find(root, "Expanded content") != null) != open)
+            throw new AssertionError("keyboard disclosure open=" + open);
+        checkDisclosure(open);
+        if (field("Note") != note || !draft.contentEquals(note.getText()))
+            throw new AssertionError("following editor replaced or edit lost");
+    }
+
+    private void pressEnter() {
+        if (!root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                || !root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER)))
+            throw new AssertionError("disclosure Enter");
+        settle(800);
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         root = new BurinComponents(this, (kind, path, body) -> {
@@ -191,6 +209,20 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
             checkDraft(note);
         }
         save("sort=a&note=draft&action=save");
+        // Leave touch mode so Enter reaches the native focused button.
+        TextView details = find(root, "Details");
+        if (!details.requestFocusFromTouch()) throw new AssertionError("Details focus");
+        checkFocusedDisclosure(details, note, false, "draft");
+        pressEnter();
+        checkFocusedDisclosure(details, note, true, "draft");
+        note.setText("expanded");
+        checkFocusedDisclosure(details, note, true, "expanded");
+        pressEnter();
+        checkFocusedDisclosure(details, note, false, "expanded");
+        save("sort=a&note=expanded&action=save");
+        if (!note.requestFocus()) throw new AssertionError("following editor focus");
+        note.setText("collapsed");
+        save("sort=a&note=collapsed&action=save");
         android.util.Log.i("BurinSmoke", "Android choice commands and disclosure passed");
         finish();
     }

@@ -20,6 +20,7 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -380,8 +381,7 @@ public final class BurinComponents extends ScrollView {
     // sibling keeps its native identity, selection and InputConnection.
     private static final class Slot {
         final int role, id;
-        final String value;
-        String label, fontFamily;
+        String label, value, fontFamily;
         Typeface registeredFont;
         final int[] style;
         ViewGroup box;
@@ -1243,9 +1243,17 @@ public final class BurinComponents extends ScrollView {
         parent.box.addView(child, index, params);
     }
 
+    // A disclosure projects its open state as both STATE and value. Neither
+    // is identity, and an ordinary submit must never inherit its delegate.
+    private static boolean disclosure(int role, int id, int[] s) {
+        return role == SUBMIT && id != 0 && s[CHOICE] == 0 && s[STATE] >= 0;
+    }
+
     // A refused edit stays in its editor until the user changes it.
     private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
-        return old.role == role && old.id == id && old.compatible(s)
+        if (old.role != role || old.id != id) return false;
+        if (disclosure(role, id, s)) return disclosure(old.role, old.id, old.style);
+        return old.compatible(s)
                 && old.style[CHOICE] == s[CHOICE] && old.style[OPTIONS] == s[OPTIONS]
                 && (role != SUBMIT || s[CHOICE] != 0 || old.style[STATE] == s[STATE])
                 && (old.label.equals(label) || (role == SUBMIT && id != 0 && s[CHOICE] == 0))
@@ -1253,9 +1261,18 @@ public final class BurinComponents extends ScrollView {
                         : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
     }
 
-    private void reuse(Slot old, String label, int[] s, String family, Typeface registered) {
+    private void reuse(Slot old, String label, String value, int[] s, String family, Typeface registered) {
         View view = old.view;
-        old.updateFont(family, registered);
+        boolean summary = disclosure(old.role, old.id, s);
+        boolean toggled = summary && old.style[STATE] != s[STATE];
+        if (summary) old.value = value;
+        if (summary && !old.compatible(s)) {
+            old.fontFamily = family;
+            old.registeredFont = registered;
+            style(view, s, family, registered);
+        } else {
+            old.updateFont(family, registered);
+        }
         if (!old.label.equals(label)) {
             old.label = label;
             ((Button)view).setText(label);
@@ -1271,6 +1288,7 @@ public final class BurinComponents extends ScrollView {
             view.requestLayout();
             if (old.box != null) old.box.requestLayout();
         }
+        if (toggled) view.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         if (old.spinner != null && !pendingSelection) restoreSelection(old);
         if (view instanceof CheckBox) ((CheckBox)view).setChecked(s[STATE] != 0);
         if (old.box != null) enter(old);
@@ -1392,18 +1410,19 @@ public final class BurinComponents extends ScrollView {
             boolean match = old != null && same(old, role, id, label, data, s);
             // Siblings that left the viewport go; the next identical subtree
             // stays mounted with its focus and input connection.
-            for (int j = index + 1; resizing && parent != null && !(match && Arrays.equals(old.style, s))
-                    && j < container.getChildCount(); j++) {
+            boolean summary = disclosure(role, id, s);
+            boolean keep = match && (summary || Arrays.equals(old.style, s));
+            for (int j = index + 1; resizing && parent != null && !keep && j < container.getChildCount(); j++) {
                 Object tag = container.getChildAt(j).getTag();
-                if (tag instanceof Slot && Arrays.equals(((Slot)tag).style, s)
+                if (tag instanceof Slot && (summary || Arrays.equals(((Slot)tag).style, s))
                         && same((Slot)tag, role, id, label, data, s)) {
                     container.removeViews(index, j - index);
-                    reuse((Slot)tag, label, s, family, registered);
+                    reuse((Slot)tag, label, data, s, family, registered);
                     return;
                 }
             }
             if (match) {
-                reuse(old, label, s, family, registered);
+                reuse(old, label, data, s, family, registered);
                 return;
             }
             // While resizing, a returning subtree is inserted before the
@@ -1529,7 +1548,7 @@ public final class BurinComponents extends ScrollView {
                         check.setChecked(slot.style[STATE] != 0);
                     });
                 } else {
-                    if (role == SUBMIT && s[STATE] >= 0) button.setAccessibilityDelegate(DISCLOSURE);
+                    if (disclosure(role, id, s)) button.setAccessibilityDelegate(DISCLOSURE);
                     button.setOnClickListener(this::perform);
                 }
                 attach(button, slot);
