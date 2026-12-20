@@ -124,7 +124,9 @@ snapshot() ( # commit dir
         [ "$mode" = 100644 ] || chmod 755 "$dest"
         ;;
       120000)
-        if ! ln -s "$(git cat-file blob "$oid")" "$dest"; then
+        # Command substitution normally strips trailing newlines from a target.
+        target="$(git cat-file blob "$oid" && printf .)"
+        if ! ln -s -- "${target%.}" "$dest"; then
           echo "pre-push: cannot create symlink $path in the snapshot" >&2
           exit 1
         fi

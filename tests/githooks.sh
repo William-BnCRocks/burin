@@ -102,7 +102,11 @@ same_tree() ( # commit dir: raw committed bytes, modes and symlinks, nothing els
     mode=${meta%% *} oid=${meta##* } f="$2/$path"
     n=$((n + 1))
     case $mode in
-      120000) [ -L "$f" ] && [ "$(readlink "$f")" = "$(git cat-file blob "$oid")" ] || exit 1 ;;
+      120000)
+        [ -L "$f" ] || exit 1
+        # readlink adds one line terminator. Retain any others in both values.
+        [ "$(readlink "$f" && printf .)" = "$(git cat-file blob "$oid" && printf '\n.')" ] || exit 1
+        ;;
       100755) [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] || exit 1 ;;
       100644) [ -f "$f" ] && [ ! -L "$f" ] && [ ! -x "$f" ] || exit 1 ;;
       *) exit 1 ;;
@@ -415,6 +419,8 @@ fixture raw
 printf '#!/bin/sh\necho tool\n' >tool.sh
 chmod +x tool.sh
 ln -s "dir with space/a.zig" link
+ln -s -- "-ends-with-a-newline
+" odd-link
 printf '// $Id$\n%s\n' "$good" >"dir with space/ident.zig"
 printf 'subst $Format:%%H$\nline two\n' >notes.txt
 printf 'dropped by export\n' >export-ignored.txt
