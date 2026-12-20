@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.Spinner;
@@ -69,9 +70,27 @@ public final class AndroidChoicesSmoke extends Activity {
                 throw new AssertionError(submitted);
             flag.performClick();
             if (flag.isChecked()) throw new AssertionError("toggle");
+            // A posted runnable can overtake Spinner's deferred selection notifier.
+            // Continue only after the real listener has received the valid edit.
+            AdapterView.OnItemSelectedListener listener = sort.getOnItemSelectedListener();
+            sort.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onNothingSelected(AdapterView<?> parent) {
+                    listener.onNothingSelected(parent);
+                }
+
+                @Override public void onItemSelected(AdapterView<?> parent, View view, int index, long id) {
+                    listener.onItemSelected(parent, view, index, id);
+                    if (index != 0 || sort.getSelectedItemPosition() != 0) return;
+                    sort.setOnItemSelectedListener(listener);
+                    root.post(() -> verify(sort));
+                }
+            });
             sort.setSelection(0);
-            settle(400);
-            root.post(() -> verify(sort));
+            // Reconcile while the framework notification can still be pending.
+            settle(800);
+            if (field("Sort: α") != sort || sort.getSelectedItemPosition() != 0
+                    || find(root, "Empty") != null)
+                throw new AssertionError("pending selection lost on reflow");
         });
     }
 
@@ -99,9 +118,17 @@ public final class AndroidChoicesSmoke extends Activity {
     }
 
     private void verify(Spinner sort) {
+        if (!sort.isAttachedToWindow() || field("Sort: α") != sort
+                || sort.getSelectedItemPosition() != 0)
+            throw new AssertionError("valid selection no longer mounted");
+        find(root, "Save").performClick();
+        if (!"sort=a%26b&note=&action=save".equals(submitted))
+            throw new AssertionError("valid selection not accepted: " + submitted);
+
         // Exercise rejection before the next layout can consume the invalid index.
         int invalid = sort.getCount();
         sort.setSelection(invalid);
+        if (sort.getSelectedItemPosition() != invalid) throw new AssertionError("invalid setup");
         sort.getOnItemSelectedListener().onItemSelected(sort, null, invalid, invalid);
         if (sort.getSelectedItemPosition() != 0) throw new AssertionError("refused selection");
         // The posted callback can follow a full-window traversal. Reapply the

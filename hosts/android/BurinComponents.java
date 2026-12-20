@@ -1230,12 +1230,18 @@ public final class BurinComponents extends ScrollView {
             old.label = label;
             ((Button)view).setText(label);
         }
+        // Spinner reports the next position before Android delivers onItemSelected.
+        // Reprojecting the same current choice must not cancel that pending edit.
+        int position = old.spinner == null ? -1 : old.spinner.getSelectedItemPosition();
+        boolean pendingSelection = position >= 0 && position < old.spinner.getCount()
+                && position != s[STATE] && old.style[STATE] == s[STATE]
+                && renderedGeneration == generation;
         if (!Arrays.equals(old.style, s)) {
             System.arraycopy(s, 0, old.style, 0, s.length);
             view.requestLayout();
             if (old.box != null) old.box.requestLayout();
         }
-        if (old.spinner != null) restoreSelection(old);
+        if (old.spinner != null && !pendingSelection) restoreSelection(old);
         if (view instanceof CheckBox) ((CheckBox)view).setChecked(s[STATE] != 0);
         if (old.box != null) enter(old);
     }
