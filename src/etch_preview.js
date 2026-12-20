@@ -238,7 +238,35 @@
             if (!current(event.target)) return;
             const dot = event.target.closest("input[data-burin-slide]");
             if (dot) requirePeer(etch.select(id, revision, token, Number(dot.value) >> 1, performance.now()));
-            else if (link) visit(link.getAttribute("href"), undefined, 0, [id, revision, token]);
+            else if (link && !fragment(link.getAttribute("href"))) visit(link.getAttribute("href"), undefined, 0, [id, revision, token], page);
+        };
+        // A link to a fragment of this document scrolls only this pane, as in
+        // a browser: an id or anchor name, or the top for "#" and "#top". It
+        // sends no request and leaves the draft and history alone.
+        const fragment = href => {
+            let url;
+            try { url = new URL(href, page); } catch { return false; }
+            const rest = new URL(url);
+            rest.hash = "";
+            if (rest.href !== page.href || url.href === page.href) return false;
+            const win = frame.contentWindow, name = url.hash.slice(1);
+            let decoded = name;
+            try { decoded = decodeURIComponent(name); } catch {}
+            // The document's id lookup also finds the root element itself.
+            const named = n => doc.getElementById(n) ?? root.querySelector('a[name="' + CSS.escape(n) + '"]');
+            const target = name && (named(name) ?? (decoded !== name ? named(decoded) : null));
+            if (target) {
+                // Align the target in each scrollable ancestor, then in the pane.
+                // Unlike scrollIntoView, this cannot move the tester or a sibling.
+                for (let box = target.parentElement; box && box !== root; box = box.parentElement) {
+                    const outer = box.getBoundingClientRect(), inner = target.getBoundingClientRect();
+                    box.scrollLeft += inner.left - outer.left - box.clientLeft;
+                    box.scrollTop += inner.top - outer.top - box.clientTop;
+                }
+                const inner = target.getBoundingClientRect();
+                win.scrollBy(inner.left, inner.top);
+            } else if (!name || decoded.toLowerCase() === "top") win.scrollTo(0, 0);
+            return true;
         };
         // Replacing the document drops native focus. Return it to the control
         // whose ring this view owns while the view still has focus, or clear
@@ -254,8 +282,8 @@
             if (!current(form)) return;
             const data = new URLSearchParams(new FormData(form, event.submitter));
             const action = authored(form, "action") || page.pathname + page.search;
-            if (authored(form, "method")?.toLowerCase() === "post") visit(action, data.toString(), 0, [id, revision, token]);
-            else visit(action.split("?")[0] + "?" + data, undefined, 0, [id, revision, token]);
+            if (authored(form, "method")?.toLowerCase() === "post") visit(action, data.toString(), 0, [id, revision, token], page);
+            else visit(action.replace(/[?#].*/s, "") + "?" + data, undefined, 0, [id, revision, token], page);
         };
         frame.contentWindow.scrollTo(0,0);
     }
@@ -302,9 +330,10 @@
     const refusals = ["This view is out of date. Use a current view or the toolbar.",
         "The route is too long or is not a local app path.", "There is no earlier page.", "Etch rejected this navigation."];
     // A view passes its own ID, revision and mount token; Etch refuses it unless it is current.
-    function visit(value, body, intent = 0, view) {
+    // Its links and forms resolve against its committed page, the toolbar against the app root.
+    function visit(value, body, intent = 0, view, base = appRoot) {
         try {
-            const url = intent ? null : local(value);
+            const url = intent ? null : local(value, base);
             const sent = send(url ? url.pathname + url.search : "", body), post = body !== undefined;
             const refused = view ? etch.follow(...view, ...sent, post) : etch.visit(intent, ...sent, post);
             if (refused) throw Error(refused === 1 ? "Still loading " + pending + "…" : refusals[refused - 2] ?? refusals[3]);

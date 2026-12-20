@@ -194,6 +194,25 @@ class Element {
         return width >= from && width < below ? [{}] : [];
     }
     getAnimations() { return []; }
+    get parentElement() { return this.parentNode ?? null; }
+    // Only an element given room, like overflow:auto content taller than
+    // its box, scrolls, and never past that room.
+    #scroll = {left: 0, top: 0};
+    get scrollLeft() { return this.#scroll.left; }
+    set scrollLeft(value) { this.#scroll.left = Math.max(0, Math.min(value, this.room?.left ?? 0)); }
+    get scrollTop() { return this.#scroll.top; }
+    set scrollTop(value) { this.#scroll.top = Math.max(0, Math.min(value, this.room?.top ?? 0)); }
+    get clientLeft() { return this.border ?? 0; }
+    get clientTop() { return this.border ?? 0; }
+    // Each element sits at its box offset within its parent's scrolled
+    // content, relative to the pane's viewport.
+    getBoundingClientRect() {
+        const parent = this.parentNode, {left, top} = this.box ?? {left: 0, top: 0};
+        if (!parent) return {left, top};
+        const origin = parent.getBoundingClientRect();
+        return {left: origin.left + parent.clientLeft + left - parent.scrollLeft,
+            top: origin.top + parent.clientTop + top - parent.scrollTop};
+    }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     setAttribute(name, value) { this.attributes.set(name, value); }
     removeAttribute(name) { this.attributes.delete(name); }
@@ -341,7 +360,9 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
     const node = {style: {setProperty() {}}, append() {}};
     if (tag !== "iframe") return node;
     frames.push(node);
-    node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, scrollTo() {}};
+    // Records the pane's last scroll. The tester window itself has none.
+    node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, scrolled: null,
+        scrollTo(x, y) { this.scrolled = ["to", x, y]; }, scrollBy(x, y) { this.scrolled = ["by", x, y]; }};
     // Removing the focused control blurs it while the replacement mounts.
     node.contentDocument = {open() {}, write() {}, close() {}, importNode: root => root, activeElement: null, focused: true,
         hasFocus() { return this.focused; },
@@ -352,6 +373,11 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
             if (lost) fire(lost, "focusout");
         },
         querySelector(selector) { return this.documentElement.querySelector(selector); },
+        // Unlike an element's querySelector, this includes the root element.
+        getElementById(id) {
+            const root = this.documentElement;
+            return root.getAttribute("id") === id ? root : root.querySelector(`[id="${id}"]`);
+        },
         querySelectorAll(selector) { return this.documentElement.querySelectorAll(selector); },
         // The generated stylesheet shows the slide that the clock's properties select.
         defaultView: {getComputedStyle(node) {
@@ -903,6 +929,159 @@ await broken(1, exchange(layer(1, 3), 1, layer(1, 5), 1), "Mismatch at 860px · 
 sizes.value = "859×900, 860×900, 861×900";
 sizes.onchange();
 await verified();
+// A view's links and form actions resolve against its committed page, here
+// the nested final URL of a redirect, and never send a fragment. GET data
+// replaces the action's query and POST keeps it. The toolbar resolves from the root.
+async function fromRedirected(act) {
+    let before = requests.length;
+    path.value = "/start.html";
+    path.onkeydown({key: "Enter"});
+    await loaded(before + 1);
+    assert.equal(path.value, "/gallery/page.html?x=1");
+    before = requests.length;
+    act(panes()[1]);
+    return before;
+}
+const anchor = href => root => {
+    const link = root.querySelector("a");
+    link.setAttribute("href", href);
+    assert(fire(link, "click").defaultPrevented);
+};
+const search = attributes => root => {
+    const node = root.querySelectorAll("form")[1];
+    for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    type(root, "q", "tea");
+    fire(node, "submit");
+};
+for (const [act, expected] of [
+    [anchor("next?y=2#top"), ["GET", "/gallery/next?y=2", undefined]],
+    [anchor("../up"), ["GET", "/up", undefined]],
+    [anchor("?y=3"), ["GET", "/gallery/page.html?y=3", undefined]],
+    [anchor("/next"), ["GET", "/next", undefined]],
+    [search({action: "search?old=1#top"}), ["GET", "/gallery/search?q=tea", undefined]],
+    [search({action: "search#top"}), ["GET", "/gallery/search?q=tea", undefined]],
+    [search({action: "#top"}), ["GET", "/gallery/page.html?q=tea", undefined]],
+    [search({}), ["GET", "/gallery/page.html?q=tea", undefined]],
+    [search({action: ""}), ["GET", "/gallery/page.html?q=tea", undefined]],
+    [search({action: "http://127.0.0.1/abs?z=1#top"}), ["GET", "/abs?q=tea", undefined]],
+    [search({action: "/save?x=1"}), ["GET", "/save?q=tea", undefined]],
+    [search({method: "post", action: "save?keep=1#top"}), ["POST", "/gallery/save?keep=1", "q=tea"]],
+    [search({method: "post", action: "#top"}), ["POST", "/gallery/page.html?x=1", "q=tea"]],
+    [search({method: "post"}), ["POST", "/gallery/page.html?x=1", "q=tea"]],
+    [search({method: "post", action: ""}), ["POST", "/gallery/page.html?x=1", "q=tea"]],
+    [search({method: "post", action: "/save?x=1"}), ["POST", "/save?x=1", "q=tea"]],
+]) {
+    const before = await fromRedirected(act);
+    await loaded(before + 1);
+    assert.deepEqual(requests.at(-1), expected);
+}
+// Fields named action and method cannot replace a relative authored action.
+await loaded(1 + await fromRedirected(root => {
+    const node = root.querySelector("form");
+    node.setAttribute("action", "save#top");
+    type(root, "method", "get");
+    type(root, "action", "/elsewhere");
+    fire(node, "submit", {submitter: control(root, "go")});
+}));
+assert.deepEqual(requests.at(-1).slice(0, 2), ["POST", "/gallery/save"]);
+assert.match(requests.at(-1)[2], /^method=get&getAttribute=[^&]*&action=%2Felsewhere&note=[^&]*&go=1$/);
+// The local checks still apply after resolution.
+for (const act of [anchor("../_burin/tester.wasm"), anchor("http://elsewhere.invalid/page"),
+    search({action: "../_burin/tester.wasm"}), search({method: "post", action: "//elsewhere.invalid/save"})]) {
+    const before = await fromRedirected(act);
+    assert.equal(status.textContent, "Choose a local app path.");
+    assert.equal(requests.length, before);
+}
+await loaded(1 + await fromRedirected(() => {
+    path.value = "next";
+    path.onkeydown({key: "Enter"});
+}));
+assert.deepEqual(requests.at(-1), ["GET", "/next", undefined]);
+// A fragment of the same document scrolls only the clicked pane: to an id or
+// anchor name, raw or decoded, or to the top. A missing or malformed target
+// does nothing. None sends a request or disturbs the draft.
+await loaded(1 + await fromRedirected(() => toolbar["#refresh"].onclick()));
+const marked = panes();
+type(marked[1], "note", "draft");
+marked[1].querySelectorAll("details")[0].setAttribute("id", "intro");
+marked[1].querySelectorAll("details")[0].box = {left: 0, top: 300};
+marked[1].querySelectorAll("details")[1].setAttribute("id", "café");
+marked[1].querySelectorAll("details")[1].box = {left: 5, top: 600};
+const legacy = marked[1].querySelector("a");
+legacy.setAttribute("name", "legacy");
+legacy.box = {left: 0, top: -20};
+const fetchedBefore = requests.length, statusBefore = status.textContent;
+for (const [href, scrolled] of [
+    ["#intro", ["by", 0, 300]],
+    ["#café", ["by", 5, 600]],
+    ["#caf%C3%A9", ["by", 5, 600]],
+    ["#legacy", ["by", 0, -20]],
+    ["?x=1#intro", ["by", 0, 300]],
+    ["page.html?x=1#intro", ["by", 0, 300]],
+    ["/gallery/page.html?x=1#intro", ["by", 0, 300]],
+    ["http://127.0.0.1/gallery/page.html?x=1#top", ["to", 0, 0]],
+    ["#top", ["to", 0, 0]],
+    ["#TOP", ["to", 0, 0]],
+    ["#", ["to", 0, 0]],
+    ["#missing", null],
+    ["#%E0%A4%A", null],
+    ["#%", null],
+]) {
+    frames.slice(-3).forEach(frame => { frame.contentWindow.scrolled = null; });
+    anchor(href)(marked[1]);
+    assert.deepEqual(frames.slice(-3).map(frame => frame.contentWindow.scrolled), [null, scrolled, null], href);
+    assert.equal(requests.length, fetchedBefore, href);
+    assert.equal(status.textContent, statusBefore, href);
+    panes().forEach((root, i) => assert.equal(root, marked[i]));
+    shown("note", "draft");
+}
+// A target outside a nested scroller's view scrolls that scroller to its
+// inner edge, within its room, then the pane by what remains on each axis,
+// keeping keyboard focus. The article's 2px border offsets both axes. The
+// document root itself is also a target, and returns a scrolled pane to its origin.
+const body = marked[1].querySelector("body"), deep = new Element("p", {id: "deep"}), below = new Element("p", {id: "late"});
+const side = new Element("p", {id: "side"});
+const article = new Element("article", {}, [deep, below, side]);
+Object.assign(article, {parentNode: body, box: {left: 0, top: 200}, room: {left: 400, top: 1151}, border: 2});
+deep.box = {left: 0, top: 1045};
+below.box = {left: 0, top: 1300};
+side.box = {left: 700, top: 50};
+body.children.push(article);
+marked[1].setAttribute("id", "whole");
+control(marked[1], "note").focus();
+const focusedNote = control(marked[1], "note"), statusFocused = status.textContent;
+// At (2, 1247), #deep needs 1045 of the article's room and leaves (2, 202).
+// At (2, 1502), #late is held at 1151 and leaves (2, 351). At (702, 252),
+// #side needs 700 across but gets 400, and 50 down, leaving (302, 202).
+for (const [href, [scrollLeft, scrollTop], scrolled, scrolledPane = 0] of [
+    ["#deep", [0, 1045], ["by", 2, 202]],
+    ["?x=1#late", [0, 1151], ["by", 2, 351]],
+    ["#side", [400, 50], ["by", 302, 202]],
+    ["#whole", [0, 0], ["by", 0, -500], 500],
+]) {
+    article.scrollLeft = article.scrollTop = 0;
+    marked[1].box = {left: 0, top: -scrolledPane};
+    frames.slice(-3).forEach(frame => { frame.contentWindow.scrolled = null; });
+    anchor(href)(marked[1]);
+    assert.equal(article.scrollTop, scrollTop, href);
+    assert.equal(article.scrollLeft, scrollLeft, href);
+    assert.deepEqual([body.scrollLeft, body.scrollTop], [0, 0], href);
+    assert.deepEqual(frames.slice(-3).map(frame => frame.contentWindow.scrolled), [null, scrolled, null], href);
+    assert.equal(frames.at(-2).contentDocument.activeElement, focusedNote, href);
+    assert.equal(requests.length, fetchedBefore, href);
+    assert.equal(status.textContent, statusFocused, href);
+    shown("note", "draft");
+}
+delete marked[1].box;
+// The same fragment on another document is an ordinary visit, made once.
+anchor("page.html#intro")(marked[1]);
+await loaded(fetchedBefore + 1);
+assert.deepEqual(requests.at(-1), ["GET", "/gallery/page.html", undefined]);
+// A retired pane's fragment neither scrolls nor fetches.
+frames.slice(-3).forEach(frame => { frame.contentWindow.scrolled = null; });
+anchor("#intro")(marked[1]);
+assert.equal(frames.at(-2).contentWindow.scrolled, null);
+assert.equal(requests.length, fetchedBefore + 1);
 // An unconfigured toolbar falls back to the root for startup and Home.
 path.defaultValue = "";
 const before = requests.length;
