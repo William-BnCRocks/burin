@@ -16,7 +16,8 @@ const profiles = matrix.profiles;
 
 const max_instances = 16384;
 const usage = "usage: zig build test-screens -Dcomponent-app=APP.zig -- [--route PATH] [--profile N] [--out NEW_DIRECTORY] " ++
-    "[--capture NEW_FILE.png] [--expect FILE.png] [--expect-semantics SHA256]\n";
+    "[--capture NEW_FILE.png] [--expect FILE.png] [--expect-semantics SHA256]\n" ++
+    std.fmt.comptimePrint("PROFILE is 0 to {d}. --capture, --expect and --expect-semantics require --profile.\n", .{profiles.len - 1});
 
 const Options = struct {
     route: ?[]const u8 = null,
@@ -74,7 +75,10 @@ const Report = struct {
     font_faces: usize,
     semantics_sha256: [64]u8,
     pixels_sha256: [64]u8,
+    /// Paths relative to the --out directory, or the --capture path.
     png: ?[]const u8 = null,
+    expected_png: ?[]const u8 = null,
+    diff_png: ?[]const u8 = null,
     /// "capture_only" when no reference was supplied, otherwise "match" or "mismatch".
     image: []const u8 = "capture_only",
     reference: ?[]const u8 = null,
@@ -114,7 +118,7 @@ const Studio = struct {
         const color = rgba(ui.resolve(app, .app, .{}).background);
         const instances = builder.slice();
         checkStructure(vp, instances, &self.surface) catch |err| {
-            for (self.surface.slice()) |*a| std.debug.print("[component-screens] action {d} \"{s}\" at {any}\n", .{ a.action_id, a.labelSlice(), a.rect });
+            for (self.surface.slice()) |*a| note("[component-screens] action {d} \"{s}\" at {any}\n", .{ a.action_id, a.labelSlice(), a.rect });
             return err;
         };
         var fb = cpu.Framebuffer.initScaled(w, h, vp.scale_factor, pixels[0 .. pixel_count * 4]);
@@ -154,12 +158,18 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage, .{});
         return err;
     };
+    return run(io, alloc, std.Io.Dir.cwd(), opt);
+}
+
+/// Every path is relative to root.
+fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !void {
     const started = std.Io.Timestamp.now(io, .awake);
     const route = opt.route orelse app.pages[0].path;
     const page = ui.pageFor(app, route) orelse {
-        std.debug.print("[component-screens] {s} has no route {s}; routes:", .{ options.source, route });
-        for (app.pages) |p| std.debug.print(" {s}", .{p.path});
-        std.debug.print("\n", .{});
+        note("[component-screens] {s} has no route {s}; routes:", .{ options.source, route });
+        for (app.pages[0..@min(app.pages.len, 16)]) |p| note(" {s}", .{p.path});
+        if (app.pages.len > 16) note(" and {d} more", .{app.pages.len - 16});
+        note("\n", .{});
         return error.UnknownRoute;
     };
     const first = opt.profile orelse 0;
@@ -181,15 +191,45 @@ pub fn main(init: std.process.Init) !void {
     defer alloc.destroy(studio);
     studio.atlas.initInPlace();
 
+    // Inputs are read and outputs claimed before anything is written, so a
+    // capture can never stand in for a missing or aliased reference.
+    var png: []u8 = &.{};
+    defer alloc.free(png);
+    var expected: []u8 = &.{};
+    defer alloc.free(expected);
+    if (opt.expect) |path| {
+        const w, const h = try physical(profiles[first].input.viewport);
+        png = root.readFileAlloc(io, path, alloc, .limited(64 << 20)) catch |err| {
+            note("[component-screens] cannot read reference {s}: {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        expected = reference.read(alloc, png, w, h) catch |err| {
+            note("[component-screens] reference {s} is not a {d}x{d} capture from this tool: {s}\n", .{ path, w, h, @errorName(err) });
+            return err;
+        };
+    }
+    if (opt.capture) |path| {
+        if (root.access(io, path, .{})) |_| {
+            note("[component-screens] capture {s} already exists\n", .{path});
+            return error.PathAlreadyExists;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
     var dir: ?std.Io.Dir = null;
     defer if (dir) |d| d.close(io);
+    var report_file: ?std.Io.File = null;
+    defer if (report_file) |f| f.close(io);
+    var log: [4096]u8 = undefined;
+    var file_writer: std.Io.File.Writer = undefined;
     if (opt.output) |path| {
-        try std.Io.Dir.cwd().createDir(io, path, .default_dir);
-        dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+        root.createDir(io, path, .default_dir) catch |err| {
+            note("[component-screens] --out {s} must be a new directory: {s}\n", .{ path, @errorName(err) });
+            return err;
+        };
+        dir = try root.openDir(io, path, .{});
+        report_file = try dir.?.createFile(io, "report.json", .{ .exclusive = true });
+        file_writer = report_file.?.writer(io, &log);
+        try file_writer.interface.writeAll("[\n");
     }
-    var log: [32768]u8 = undefined;
-    var json = std.Io.Writer.fixed(&log);
-    try json.writeAll("[\n");
 
     var failures: usize = 0;
     var references: usize = 0;
@@ -199,14 +239,16 @@ pub fn main(init: std.process.Init) !void {
         const w = report.width_px;
         const h = report.height_px;
         const fb = cpu.Framebuffer.initScaled(w, h, vp.scale_factor, pixels[0 .. @as(usize, w) * h * 4]);
-        var name: [32]u8 = undefined;
-        const file = try std.fmt.bufPrint(&name, "screen-{d}.png", .{i});
+        var screen_name: [32]u8 = undefined;
+        var expected_name: [32]u8 = undefined;
+        var diff_name: [32]u8 = undefined;
+        const file = try std.fmt.bufPrint(&screen_name, "screen-{d}.png", .{i});
         if (dir) |d| {
             try d.writeFile(io, .{ .sub_path = file, .data = try cpu.encodePng(&fb, encoded), .flags = .{ .exclusive = true } });
             report.png = file;
         }
         if (opt.capture) |path| {
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = try cpu.encodePng(&fb, encoded), .flags = .{ .exclusive = true } });
+            try root.writeFile(io, .{ .sub_path = path, .data = try cpu.encodePng(&fb, encoded), .flags = .{ .exclusive = true } });
             report.png = path;
         }
         if (opt.semantics) |want| {
@@ -218,13 +260,6 @@ pub fn main(init: std.process.Init) !void {
         if (opt.expect) |path| {
             references += 1;
             report.reference = path;
-            const png = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 << 20));
-            defer alloc.free(png);
-            const expected = reference.read(alloc, png, w, h) catch |err| {
-                std.debug.print("[component-screens] reference {s} is not a {d}x{d} capture from this tool: {s}\n", .{ path, w, h, @errorName(err) });
-                return err;
-            };
-            defer alloc.free(expected);
             const diff = try alloc.alloc(u8, expected.len);
             defer alloc.free(diff);
             const result = try burin.screen_test.compare(&fb, expected, &studio.surface, diff);
@@ -235,24 +270,33 @@ pub fn main(init: std.process.Init) !void {
             if (result.changed != 0) {
                 failures += 1;
                 if (dir) |d| {
-                    try d.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "expected-{d}.png", .{i}), .data = png, .flags = .{ .exclusive = true } });
+                    report.expected_png = try std.fmt.bufPrint(&expected_name, "expected-{d}.png", .{i});
+                    try d.writeFile(io, .{ .sub_path = report.expected_png.?, .data = png, .flags = .{ .exclusive = true } });
                     const heatmap = cpu.Framebuffer.initScaled(w, h, vp.scale_factor, diff);
                     const rgb = try alloc.alloc(u8, try cpu.pngRgb24BufferSize(w, h));
                     defer alloc.free(rgb);
-                    try d.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "diff-{d}.png", .{i}), .data = try cpu.encodePngRgb24(&heatmap, rgb), .flags = .{ .exclusive = true } });
+                    report.diff_png = try std.fmt.bufPrint(&diff_name, "diff-{d}.png", .{i});
+                    try d.writeFile(io, .{ .sub_path = report.diff_png.?, .data = try cpu.encodePngRgb24(&heatmap, rgb), .flags = .{ .exclusive = true } });
                 }
             }
         }
-        std.debug.print("[component-screens] {f}\n", .{std.json.fmt(report, .{})});
-        try json.print("{s}{f}\n", .{ if (i == first) "" else ",", std.json.fmt(report, .{}) });
+        note("[component-screens] {f}\n", .{std.json.fmt(report, .{})});
+        if (report_file != null) try file_writer.interface.print("{s}{f}\n", .{ if (i == first) "" else ",", std.json.fmt(report, .{}) });
     }
-    try json.writeAll("]\n");
-    if (dir) |d| try d.writeFile(io, .{ .sub_path = "report.json", .data = json.buffered(), .flags = .{ .exclusive = true } });
+    if (report_file != null) {
+        try file_writer.interface.writeAll("]\n");
+        try file_writer.interface.flush();
+    }
     const mode = if (references == 0) "capture only, no references" else if (failures == 0) "verified" else "FAILED";
-    std.debug.print("[component-screens] {s}: {d} screens, {d} references, {d} differences, {d} ms\n", .{
+    note("[component-screens] {s}: {d} screens, {d} references, {d} differences, {d} ms\n", .{
         mode, last - first, references, failures, elapsed(started, io),
     });
     if (failures != 0) return error.VisualRegression;
+}
+
+/// Unit tests check results instead of reading the log.
+fn note(comptime fmt: []const u8, args: anytype) void {
+    if (!@import("builtin").is_test) std.debug.print(fmt, args);
 }
 
 fn physical(vp: burin.ViewportMetrics) !struct { u32, u32 } {
@@ -367,6 +411,64 @@ test "structure rejects actions that do not own their center hit" {
     try std.testing.expectError(error.WrongHit, checkStructure(vp, b.slice(), &surface));
     surface.publish(&.{burin.a11y.ActionItem.init(7, "Open", true, .{ 150, 10, 100, 44 })});
     try std.testing.expectError(error.UnsafeTarget, checkStructure(vp, b.slice(), &surface));
+}
+
+fn expectMissing(dir: std.Io.Dir, path: []const u8) !void {
+    try std.testing.expectError(error.FileNotFound, dir.access(std.testing.io, path, .{}));
+}
+
+test "a missing reference fails before any output is written" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.FileNotFound, run(io, gpa, tmp.dir, .{ .profile = 12, .capture = "fresh.png", .expect = "fresh.png" }));
+    try expectMissing(tmp.dir, "fresh.png");
+    try std.testing.expectError(error.FileNotFound, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "new", .expect = "new/screen-12.png" }));
+    try expectMissing(tmp.dir, "new");
+    // An existing reference is never overwritten by a capture of itself.
+    try run(io, gpa, tmp.dir, .{ .profile = 12, .capture = "ref.png" });
+    const before = try tmp.dir.readFileAlloc(io, "ref.png", gpa, .unlimited);
+    defer gpa.free(before);
+    try std.testing.expectError(error.PathAlreadyExists, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "out", .capture = "ref.png", .expect = "ref.png" }));
+    try expectMissing(tmp.dir, "out");
+    const after = try tmp.dir.readFileAlloc(io, "ref.png", gpa, .unlimited);
+    defer gpa.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+}
+
+test "a mismatch report names the files it wrote" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try run(io, gpa, tmp.dir, .{ .profile = 12, .capture = "ref.png" });
+    // Re-encode the capture with one changed pixel.
+    const png = try tmp.dir.readFileAlloc(io, "ref.png", gpa, .unlimited);
+    defer gpa.free(png);
+    const pixels = try reference.read(gpa, png, 397, 320);
+    defer gpa.free(pixels);
+    pixels[0] ^= 0xff;
+    const fb = cpu.Framebuffer.init(397, 320, pixels);
+    const out = try gpa.alloc(u8, cpu.pngBufferSize(397, 320));
+    defer gpa.free(out);
+    try tmp.dir.writeFile(io, .{ .sub_path = "changed.png", .data = try cpu.encodePng(&fb, out) });
+    try std.testing.expectError(error.VisualRegression, run(io, gpa, tmp.dir, .{ .profile = 12, .output = "o", .expect = "changed.png" }));
+    const json = try tmp.dir.readFileAlloc(io, "o/report.json", gpa, .unlimited);
+    defer gpa.free(json);
+    const Entry = struct { png: ?[]const u8, expected_png: ?[]const u8, diff_png: ?[]const u8, image: []const u8, changed_pixels: usize };
+    const parsed = try std.json.parseFromSlice([]const Entry, gpa, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqual(1, parsed.value.len);
+    const entry = parsed.value[0];
+    try std.testing.expectEqualStrings("mismatch", entry.image);
+    try std.testing.expectEqual(1, entry.changed_pixels);
+    try std.testing.expectEqualStrings("screen-12.png", entry.png.?);
+    try std.testing.expectEqualStrings("expected-12.png", entry.expected_png.?);
+    try std.testing.expectEqualStrings("diff-12.png", entry.diff_png.?);
+    const o = try tmp.dir.openDir(io, "o", .{});
+    defer o.close(io);
+    for ([_][]const u8{ entry.png.?, entry.expected_png.?, entry.diff_png.? }) |name| try o.access(io, name, .{});
 }
 
 test {

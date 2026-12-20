@@ -808,6 +808,15 @@ pub fn build(b: *std.Build) void {
         run.expectExitCode(c[2]);
         control_step.dependOn(&run.step);
     }
+    // The reference is read before outputs are claimed, so it cannot be its own capture.
+    const alias = b.addRunArtifact(control_a);
+    alias.addArgs(&.{ "--profile", "12", "--capture" });
+    alias.addFileArg(captured);
+    alias.addArg("--expect");
+    alias.addFileArg(captured);
+    alias.addCheck(.{ .expect_stderr_match = "already exists" });
+    alias.expectExitCode(1);
+    control_step.dependOn(&alias.step);
 
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
