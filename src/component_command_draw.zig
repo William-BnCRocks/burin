@@ -1243,3 +1243,53 @@ test "launcher focus survives failed and zero-area frames but not an intentional
     try c.draw(&in, vp, &b, slot);
     try t.expect(!c.launcher_focused);
 }
+
+test "canvas commands follow identified disclosure state for shortcuts, palette and resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Narrow", .path = "/" } }} }),
+        ui.arrange(.{ .visible_from = 500 }, .{ .column = &.{.{ .disclosure = .{ .id = 5, .summary = "More", .children = &.{
+            .{ .link = .{ .id = 2, .label = "Hidden", .path = "/" } },
+            .{ .disclosure = .{ .id = 6, .summary = "Nested", .children = &.{} } },
+        } } }} }),
+        .{ .link = .{ .id = 3, .label = "Always", .path = "/" } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Narrow", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Hidden", .binding = .{ .key = 'a' }, .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Always", .action = .{ .activate = 3 } },
+        .{ .id = 13, .title = "Nested", .binding = .{ .key = 'b' }, .action = .{ .activate = 6 } },
+    } };
+    try ui.validate(app);
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = app, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    // Open at narrow width with the first command selected, then widen.
+    surface.component_width = 400;
+    _ = try c.event(&in, 1, 0, "");
+    try t.expectEqual(0, c.commands.selected);
+    surface.component_width = 800;
+    _ = try c.event(&in, 99, 0, "");
+    try t.expectEqualStrings("Hidden", c.commands.text(app, 2, 0));
+    try t.expectEqual(0, c.commands.get(app, 4, 0));
+    try t.expectEqualStrings("Always", c.commands.text(app, 2, c.commands.selected));
+    try t.expect((try c.event(&in, 5, 13, "")).? == .navigate);
+    try t.expectEqual(3, c.commands.activation);
+    try t.expectEqual(0, c.mode(app));
+
+    // Shortcuts to hidden descendants and summaries are ignored, not errors.
+    for ([_]u32{ 'a', 'b' }) |key| try t.expect(try c.event(&in, 5, 512 | key, "") == null);
+    _ = try in.state.activate(app, 5);
+    try t.expect((try c.event(&in, 5, 512 | 'a', "")).? == .navigate);
+    // A focused summary still lets shortcuts through.
+    state.focus = 5;
+    try t.expect((try c.event(&in, 5, 512 | 'b', "")).? == .none);
+    try t.expect(state.isOpen(.{ .id = 6, .summary = "Nested", .children = &.{} }));
+    // Reclosing disables both again, including in the palette.
+    _ = try in.state.activate(app, 5);
+    for ([_]u32{ 'a', 'b' }) |key| try t.expect(try c.event(&in, 5, 512 | key, "") == null);
+    _ = try c.event(&in, 1, 0, "");
+    try t.expectEqual(0, c.commands.get(app, 4, 0));
+    try t.expectEqual(1, c.commands.selected);
+    _ = try c.event(&in, 4, 0, "");
+}

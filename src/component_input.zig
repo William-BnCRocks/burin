@@ -9,6 +9,7 @@ const mobile = @import("mobile.zig");
 const Kind = enum { field, command };
 
 const Controls = struct {
+    state: *const ui.State,
     width: ?f32 = null,
     id: u32,
     kind: ?Kind = null,
@@ -36,7 +37,12 @@ const Controls = struct {
             .form => |form| self.walk(form.children),
             inline .textarea, .input => |field| self.add(field.id, .field),
             inline .select, .checkbox => |field| self.add(field.id, .command),
-            .disclosure => |d| self.walk(d.children),
+            // An identified summary is a command whose children exist only
+            // while it is open. Anonymous children are always reachable.
+            .disclosure => |d| {
+                if (d.id != 0) self.add(d.id, .command);
+                if (d.id == 0 or self.state.isOpen(d)) self.walk(d.children);
+            },
             .link => |link| self.add(link.id, .command),
             inline .submit, .palette_button => |button| self.add(button.id, .command),
             else => {},
@@ -73,7 +79,7 @@ pub const Input = struct {
     touch_y: f32 = 0,
 
     fn controls(self: Input, id: u32) Controls {
-        var order: Controls = .{ .id = id, .width = self.surface.component_width orelse self.state.viewport_width };
+        var order: Controls = .{ .state = self.state, .id = id, .width = self.surface.component_width orelse self.state.viewport_width };
         if (self.state.page >= self.app.pages.len) return order;
         for (self.app.navigation) |link| order.add(link.id, .command);
         order.walk(self.app.pages[self.state.page].children);
@@ -504,4 +510,69 @@ test "a wheel naming a dormant scrollport scrolls the pane under the pointer" {
             else => unreachable,
         }
     }
+}
+
+test "identified disclosures operate through Tab, pointer, Enter and touch" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+            .{ .link = .{ .id = 2, .label = "Inner", .path = "/" } },
+            .{ .disclosure = .{ .id = 4, .summary = "Nested", .children = &.{.{ .link = .{ .id = 5, .label = "Deep", .path = "/" } }} } },
+        } } },
+        .{ .link = .{ .id = 3, .label = "After", .path = "/" } },
+        .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .link = .{ .id = 6, .label = "Old", .path = "/" } }} } },
+    } }} };
+    try ui.validate(app);
+    const caps = a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS;
+    // A stale frame can still publish hidden descendants.
+    const frame = [_]a11y.ActionItem{
+        .initWithCaps(1, "More", caps, true, .{ 0, 0, 10, 10 }),
+        .init(2, "Inner", true, .{ 0, 20, 10, 10 }),
+        .initWithCaps(4, "Nested", caps, true, .{ 0, 40, 10, 10 }),
+        .init(5, "Deep", true, .{ 0, 60, 10, 10 }),
+        .init(3, "After", true, .{ 0, 80, 10, 10 }),
+        .init(6, "Old", true, .{ 0, 100, 10, 10 }),
+    };
+    var state: ui.State = .{};
+    var surface = a11y.ActionSurface.init(1);
+    surface.publish(&frame);
+    var input: Input = .{ .app = app, .state = &state, .surface = &surface };
+    const More: ui.Disclosure = .{ .id = 1, .summary = "More", .children = &.{} };
+    const Nested: ui.Disclosure = .{ .id = 4, .summary = "Nested", .children = &.{} };
+    const tab: shell.DesktopEvent = .{ .tab_key = .{ .shift = false } };
+    // Closed: the summary, then the next visible control. The anonymous
+    // disclosure keeps its always-reachable children.
+    for ([_]u32{ 1, 3, 6, 1 }) |id| {
+        _ = try input.desktop(tab);
+        try t.expectEqual(id, state.focus);
+    }
+    // Hidden descendants neither take a click nor a press.
+    _ = try input.desktop(.{ .pointer_down = .{ .x = 5, .y = 25, .button = 0 } });
+    try t.expect(try input.desktop(.{ .pointer_up = .{ .x = 5, .y = 25, .button = 0 } }) == .none);
+    try t.expectEqual(1, state.focus);
+    // Enter opens the focused summary and Tab enters it, past a closed child.
+    try t.expect(try input.activateFocused() == .none);
+    try t.expect(state.isOpen(More) and surface.focused_action_id == 1);
+    for ([_]u32{ 2, 4, 3 }) |id| {
+        _ = try input.desktop(tab);
+        try t.expectEqual(id, state.focus);
+    }
+    // A pointer click on the summary closes it.
+    _ = try input.desktop(.{ .pointer_down = .{ .x = 5, .y = 5, .button = 0 } });
+    _ = try input.desktop(.{ .pointer_up = .{ .x = 5, .y = 5, .button = 0 } });
+    try t.expect(!state.isOpen(More) and state.focus == 1);
+    // A touch tap reopens it, and a nested summary is reachable again.
+    var device: mobile.MobileState = .{};
+    var touch: mobile.TouchPoint = .{ .logical_x = 5, .logical_y = 5 };
+    _ = try input.touch(&device, touch);
+    touch.phase = @backingInt(mobile.TouchPhase.ended);
+    _ = try input.touch(&device, touch);
+    try t.expect(state.isOpen(More));
+    touch = .{ .logical_x = 5, .logical_y = 45, .touch_id = 2 };
+    _ = try input.touch(&device, touch);
+    touch.phase = @backingInt(mobile.TouchPhase.ended);
+    _ = try input.touch(&device, touch);
+    try t.expect(state.isOpen(Nested) and state.focus == 4);
+    _ = try input.desktop(tab);
+    try t.expectEqual(5, state.focus);
 }

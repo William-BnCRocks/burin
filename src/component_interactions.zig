@@ -76,8 +76,13 @@ pub const State = struct {
     query_len: usize = 0,
     ids: [fuzzy.MAX_COMMANDS]u32 = undefined,
     count: u32 = 0,
-    // Canvas and native widgets always render disclosure children.
+    // Canvas and native widgets always render anonymous disclosure children.
     native_projection: bool = false,
+    // Native projections own identified disclosure state, so their closed
+    // targets are disabled regardless of host reports. Refreshed from the
+    // component state on every event and resize.
+    closed: [fuzzy.MAX_COMMANDS]u32 = undefined,
+    closed_count: usize = 0,
     viewport_width: ?f32 = null,
     visibility: [fuzzy.MAX_COMMANDS]struct { target: u32, visible: bool } = undefined,
     visibility_count: usize = 0,
@@ -144,7 +149,8 @@ pub const State = struct {
         if (width) |w| if (!std.math.isFinite(w) or w <= 0) return;
         state.setViewportWidth(app, width);
         const page_changed = self.page != state.page;
-        if (self.viewport_width == width and !page_changed) return;
+        if (self.viewport_width == width and !page_changed) return self.sync(app, state);
+        self.disclose(app, state);
         const old_width = self.viewport_width;
         self.viewport_width = width;
         self.page = state.page;
@@ -176,9 +182,27 @@ pub const State = struct {
         self.visibility_count = kept;
     }
 
+    /// Apply identified disclosure state after the component state changes
+    /// outside an event, keeping the selection on an enabled result.
+    pub fn sync(self: *State, app: ui.App, state: *const ui.State) void {
+        self.disclose(app, state);
+        if (self.mode != 0 and self.get(app, 4, self.selected) == 0) self.selectNext(app, self.selected, false);
+    }
+    fn disclose(self: *State, app: ui.App, state: *const ui.State) void {
+        self.closed_count = 0;
+        if (!self.native_projection or app.commands.len > fuzzy.MAX_COMMANDS) return;
+        for (app.commands) |c| if (c.action == .activate) {
+            const id = c.action.activate;
+            if (state.disclosedVisibility(app, id) != false) continue;
+            if (std.mem.findScalar(u32, self.closed[0..self.closed_count], id) != null) continue;
+            self.closed[self.closed_count] = id;
+            self.closed_count += 1;
+        };
+    }
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
         if (!c.enabled or c.action != .activate) return c.enabled;
         const visible = ui.State.activationVisibilityAt(app, self.page, c.action.activate, self.viewport_width) orelse return false;
+        if (std.mem.findScalar(u32, self.closed[0..self.closed_count], c.action.activate) != null) return false;
         for (self.visibility[0..self.visibility_count]) |report| {
             if (report.target == c.action.activate) return report.visible;
         }
@@ -300,6 +324,7 @@ pub const State = struct {
         if (self.viewport_width != state.viewport_width) self.resize(app, state, state.viewport_width);
         if (self.page != state.page) self.visibility_count = 0;
         self.page = state.page;
+        self.sync(app, state);
         self.activation = 0;
         switch (kind) {
             1 => {
@@ -636,4 +661,42 @@ test "width-only resizes keep host visibility reports for targets that stay proj
     try t.expectEqual(1, c.get(app, 4, 1));
     try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
     try t.expectEqual(2, c.activation);
+}
+
+test "identified disclosure state gates native commands without touching host reports" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .disclosure = .{ .id = 5, .summary = "More", .children = &.{.{ .link = .{ .id = 2, .label = "Inner", .path = "/" } }} } },
+        .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .link = .{ .id = 3, .label = "Old", .path = "/" } }} } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Inner", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Old", .action = .{ .activate = 3 } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    // A host collapses the anonymous disclosure and reports its target.
+    try t.expectEqual(1, c.event(app, &state, 10, 3, ""));
+    // A show report cannot revive a target the closed summary hides.
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+    _ = try state.activate(app, 5);
+    c.sync(app, &state);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.get(app, 4, 0));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(0, c.selected);
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
+    try t.expectEqual(2, c.visibility_count);
+
+    // Browsers own <details>, so web commands still follow host reports.
+    state = .{};
+    var web: State = .{};
+    try t.expectEqual(1, web.event(app, &state, 11, 2, ""));
+    try t.expectEqual(1, web.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, web.get(app, 4, 0));
 }

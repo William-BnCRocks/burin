@@ -233,18 +233,6 @@ fn build(application: ui.App) !void {
     try ui.validate(application);
     try project(application);
     projection_fit = .{ .page = state.page, .bytes = pos };
-    disclose(application);
-}
-// Report command targets that identified disclosures hide or show, through
-// the same events a host uses for its own disclosure state.
-fn disclose(application: ui.App) void {
-    // Reports never consume a pending activation that remains reachable.
-    const pending = command_host.current.activation;
-    defer command_host.current.activation = if (state.hasControl(application, pending)) pending else 0;
-    for (application.commands) |c| if (c.action == .activate) {
-        const shown = state.disclosedVisibility(application, c.action.activate) orelse continue;
-        _ = command_host.current.event(application, &state, if (shown) 11 else 10, c.action.activate, "");
-    };
 }
 fn project(application: ui.App) error{Capacity}!void {
     used = 0;
@@ -312,7 +300,6 @@ fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     if (dirty or old == null or fittedBytes() == null) try fits(application, width);
     command_host.current.resize(application, &state, width);
     if (dirty) choice_count = 0;
-    disclose(application);
     return @intFromBool(dirty);
 }
 fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
@@ -528,7 +515,8 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
     if (state.isDisclosure(application, id)) {
         try changeField(application, id, null);
         choice_count = 0;
-        disclose(application);
+        // Commands read identified disclosure state, never host reports.
+        command_host.current.sync(application, &state);
         return 1;
     }
     // A page that cannot project at the current width is refused like a
@@ -582,7 +570,6 @@ fn activationAt(application: ui.App, id: u32, width: ?f32) c_int {
     const old_page = state.page;
     defer if (state.page != old_page) {
         command_host.reset();
-        disclose(application);
     };
     return activateAt(application, id, width) catch |err| {
         body[0] = 0;
