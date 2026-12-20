@@ -186,6 +186,22 @@ const BurinLayout *burin_ui_layouts(void) {
     return journaling || crowding ? journal_layouts : crossing ? reflow_layouts : layouts;
 }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
+int burin_ui_choice(uint32_t id, BurinChoice *out) {
+    (void)id;
+    if (out) *out = (BurinChoice){0};
+    return 0;
+}
+const char *burin_ui_option_label(uint32_t id, uint32_t index, size_t *length) {
+    (void)id;
+    (void)index;
+    if (length) *length = 0;
+    return NULL;
+}
+int burin_ui_select(uint32_t id, uint32_t index) {
+    (void)id;
+    (void)index;
+    return 0;
+}
 int burin_ui_password(uint32_t id) { return id != 1 && id != 5; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
     if ((id != 1 && !(room && id == 3)) || strlen(text) != length || length > 4096) return 0;

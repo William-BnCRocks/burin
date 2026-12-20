@@ -1,6 +1,10 @@
 #!/bin/bash
-# Run from the repository root with an already booted iOS simulator.
+# Run from the repository root with --mac-only or the UDID of a booted iOS simulator.
 set -eu
+if [[ $# != 1 || -z ${1:-} ]]; then
+    echo "Usage: $0 --mac-only | SIMULATOR_UDID" >&2
+    exit 2
+fi
 test "$(zig version)" = 0.17.1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -16,6 +20,8 @@ xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Iinclude \
     -o "$work/choices-mac"
 "$work/choices-mac"
 
+if [[ $1 == --mac-only ]]; then exit 0; fi
+
 arch=$(uname -m)
 case "$arch" in
     arm64) target=aarch64-ios-simulator ;;
@@ -28,4 +34,4 @@ xcrun --sdk iphonesimulator clang -target "$arch-apple-ios15.0-simulator" \
     -fobjc-arc -Wall -Wextra -Iinclude hosts/ios/BurinComponents.m tests/components_apple_choices.m \
     "$work/ios/lib/libburin-components.a" -framework UIKit -framework CoreGraphics \
     -framework Foundation -framework CoreText -framework QuartzCore -o "$work/choices-ios"
-xcrun simctl spawn "${1:-booted}" "$work/choices-ios"
+xcrun simctl spawn "$1" "$work/choices-ios"
