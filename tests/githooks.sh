@@ -48,6 +48,8 @@ chmod +x "$tmp/bin/zig"
 # Keep the caller's configuration, templates and hooks out of the fixtures.
 export HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null ZIG_BIN="$tmp/bin/zig" TMPDIR="$tmp/hook-tmp"
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
+# A parent git -c invocation can override the hook path of every fixture.
+unset GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG GIT_COMMON_DIR GIT_PREFIX GIT_TEMPLATE_DIR
 
 failures=0
 case_no=0

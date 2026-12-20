@@ -1576,6 +1576,11 @@ pub fn build(b: *std.Build) void {
         const run_githooks = b.addSystemCommand(&.{"sh"});
         run_githooks.addFileArg(b.path("tests/githooks.sh"));
         run_githooks.setEnvironmentVariable("ZIG_BIN", b.graph.zig_exe);
+        // Model a caller passing git -c core.hooksPath=.githooks through the build.
+        // The throwaway repositories must still exercise their own installed hooks.
+        run_githooks.setEnvironmentVariable("GIT_CONFIG_COUNT", "1");
+        run_githooks.setEnvironmentVariable("GIT_CONFIG_KEY_0", "core.hooksPath");
+        run_githooks.setEnvironmentVariable("GIT_CONFIG_VALUE_0", ".githooks");
         run_githooks.setCwd(b.path("."));
         audit_boundaries_step.dependOn(&run_githooks.step);
     }
