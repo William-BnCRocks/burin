@@ -1,4 +1,6 @@
 #!/bin/sh
+# `pre-commit --tracked` (for CI: `git hook run pre-commit -- --tracked`) applies the
+# path and formatter checks to every file in the index instead of only staged changes.
 set -eu
 
 repo_root="$(git rev-parse --show-toplevel)"
@@ -13,7 +15,11 @@ git diff --cached --check
 
 # 2. Block secrets and local build caches
 # Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
-git -c core.quotePath=false diff --cached --name-only -z --diff-filter=ACMR >"$tmp/staged"
+if [ "${1:-}" = --tracked ]; then
+  git -c core.quotePath=false ls-files -z --cached >"$tmp/staged"
+else
+  git -c core.quotePath=false diff --cached --name-only -z --diff-filter=ACMR >"$tmp/staged"
+fi
 [ -s "$tmp/staged" ] || exit 0
 tr '\n\001\000' '\001\001\n' <"$tmp/staged" >"$tmp/names"
 if grep -q "$(printf '\001')" "$tmp/names"; then

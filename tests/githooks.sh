@@ -37,7 +37,8 @@ case "\${1:-}" in
   version) echo 9.9.9 ;;
   build)
     if [ -e .git ]; then repo=repo; else repo=none; fi
-    printf '%s|%s|GIT_DIR=%s|%s\n' "\$PWD" "\$*" "\${GIT_DIR:-}" "\$repo" >>"$log"
+    tree=\$(find . -type f -exec cksum {} + | LC_ALL=C sort | cksum)
+    printf '%s|%s|GIT_DIR=%s|%s|%s\n' "\$PWD" "\$*" "\${GIT_DIR:-}" "\$repo" "\$tree" >>"$log"
     [ ! -e fail-build ] ;;
   *) exec "$real_zig" "\$@" ;;
 esac
@@ -75,17 +76,24 @@ expect() { # expect pass|fail "name" command...
 }
 says() { check "output names $1" grep -qF -- "$1" "$tmp/out"; }
 builds() { check "$1 audit runs" [ "$(grep -c '|build audit ' "$log")" -eq "$1" ]; }
-built_in_place() { check "built in the checkout" grep -qxF "$repo|build audit -j2 --summary all|GIT_DIR=|repo" "$log"; }
 private_builds() {
   n=0
   while IFS= read -r line; do
     case "$line" in
-      "$TMPDIR"/burin-pre-push.*/checkout"|build audit -j2 --summary all|GIT_DIR=|none") n=$((n + 1)) ;;
+      "$TMPDIR"/burin-pre-push.*/checkout"|build audit -j2 --summary all --cache-dir $repo/.git/burin-pre-push-cache|GIT_DIR=|none|"*)
+        n=$((n + 1)) ;;
     esac
   done <"$log"
   echo "$n"
 }
 built_privately() { check "built $1 private checkouts" [ "$(private_builds)" -eq "$1" ]; }
+built_commit() { # the audited tree is exactly the files of this commit
+  rm -rf "$tmp/expect"
+  mkdir "$tmp/expect"
+  git archive "$1" | tar -x -C "$tmp/expect"
+  tree=$(cd "$tmp/expect" && find . -type f -exec cksum {} + | LC_ALL=C sort | cksum)
+  check "audited exactly the files of $1" grep -qF "|build audit -j2 --summary all --cache-dir $repo/.git/burin-pre-push-cache|GIT_DIR=|none|$tree" "$log"
+}
 state() { # everything a push must leave alone
   git rev-parse HEAD
   git symbolic-ref -q HEAD || true
@@ -205,11 +213,52 @@ git add -A
 expect fail "trailing whitespace" commit space
 git reset -q --hard
 
+# pre-commit --tracked, as CI runs the installed hook over every tracked file
+fixture tracked
+tracked() { git hook run pre-commit -- --tracked; }
+expect pass "every tracked file of a clean repository" tracked
+expect pass "staged-only run with an empty index diff" git hook run pre-commit
+git config core.quotePath true
+git config status.showUntrackedFiles no
+for artifact in "examples/a b/zig-out/x.bin" "examples/ü pkg/zig-pkg/dep/x.zig" ".config dir/.zig-cache/o/x" zig-out/y; do
+  mkdir -p "$(dirname "$artifact")"
+  printf 'x\n' >"$artifact"
+  git add -A
+  git commit -q --no-verify -m artifact
+  expect fail "tracked artifact $artifact" tracked
+  says "blocked path: $artifact"
+  git reset -q --hard HEAD~1
+done
+mkdir -p ".hidden dir"
+printf '%s\n' "$bad" >".hidden dir/bad.zig"
+printf '.{.a=1}\n' >".hidden dir/bad.zon"
+git add -A
+git commit -q --no-verify -m hidden
+expect fail "tracked malformed Zig and ZON in a hidden directory" tracked
+says ".hidden dir/bad.zig"
+says ".hidden dir/bad.zon"
+git reset -q --hard HEAD~1
+mkdir -p docs/zig-outs x.zig-cache
+printf 'x\n' >docs/zig-out
+printf 'x\n' >docs/zig-outs/a
+printf 'x\n' >x.zig-cache/b
+printf 'x\n' >docs/zig-pkg.md
+git add -A
+git commit -q --no-verify -m lookalike
+mkdir -p "ignored/zig-out" .zig-cache
+printf '%s\n' "$bad" >ignored/zig-out/x.zig
+printf '%s\n' "$bad" >.zig-cache/y.zig
+printf '%s\n' "$bad" >"ignored/scratch.zig"
+mkdir -p .git/info
+printf 'ignored/\n.zig-cache/\n' >.git/info/exclude
+expect pass "exact cache names only, ignored files untouched" tracked
+
 # pre-push
 fixture push
 expect pass "clean current revision" push main
 builds 1
-built_in_place
+built_privately 1
+built_commit main
 
 side_branch other "dir with space/other.zig" "$good"
 expect pass "push --all with a ref whose tip is not HEAD" git push -q --all origin
@@ -220,8 +269,9 @@ git commit -q --no-verify --allow-empty -m next
 git branch -q again2 main
 expect pass "several refs and commits in one push" push again again2 main
 builds 2
-built_in_place
-built_privately 1
+built_privately 2
+built_commit main
+built_commit other
 
 printf '%s\n' "$bad" >"dir with space/a.zig"
 printf '%s\npub const z = 3;\n' "$good" >"dir with space/other.zig"
@@ -237,6 +287,52 @@ git clean -qfd
 
 expect pass "valid tip that is not HEAD" push other:refs/heads/elsewhere
 built_privately 1
+
+# A clean-looking checkout must still not leak into the audited source.
+git config status.showUntrackedFiles no
+printf '%s\n' "$bad" >scratch.zig
+expect pass "untracked malformed Zig hidden by status.showUntrackedFiles=no" push main:refs/heads/untracked
+built_privately 1
+built_commit main
+rm scratch.zig
+git config --unset status.showUntrackedFiles
+
+mkdir -p "ignored dir/.hidden"
+printf '%s\n' "$bad" >"ignored dir/.hidden/x.zig"
+printf '.{.a=1}\n' >ignored.zon
+mkdir -p .git/info
+printf 'ignored dir/\nignored.zon\n' >.git/info/exclude
+expect pass "ignored malformed Zig and ZON" push main:refs/heads/ignored
+built_privately 1
+built_commit main
+rm -rf "ignored dir" ignored.zon .git/info/exclude
+
+printf '%s\n' "$bad" >"dir with space/a.zig"
+git update-index --assume-unchanged "dir with space/a.zig"
+printf '%s\npub const w = 4;\n' "$good" >build.zig.zon
+git update-index --skip-worktree build.zig.zon
+before=$(state)
+expect pass "assume-unchanged and skip-worktree edits" push main:refs/heads/hidden
+built_privately 1
+built_commit main
+check "worktree, index and refs unchanged" [ "$(state)" = "$before" ]
+git update-index --no-assume-unchanged "dir with space/a.zig"
+git update-index --no-skip-worktree build.zig.zon
+git checkout -q -- .
+
+mkdir "outside cone"
+printf '%s\n' "$good" >"outside cone/x.zig"
+git add -A
+git commit -q --no-verify -m outside
+git config index.sparse true
+git sparse-checkout set --cone "dir with space"
+check "sparse checkout hides a directory" [ ! -e "outside cone/x.zig" ]
+check "index is sparse" sh -c 'git ls-files --sparse | grep -qx "outside cone/"'
+expect pass "sparse checkout" push main:refs/heads/sparse
+built_privately 1
+built_commit main
+git sparse-checkout disable
+git config --unset index.sparse
 
 side_branch broken "dir with space/broken.zig" "$bad"
 expect fail "malformed snapshot among several refs" push main:refs/heads/fresh broken

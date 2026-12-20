@@ -75,9 +75,12 @@ while IFS= read -r commit; do
 done <"$tmp/commits"
 [ "$failed" -eq 0 ] || exit 1
 
-# 3. Build checks for each pushed commit. A clean checkout of HEAD is used in place;
-# any other commit is materialized from a private index into a private directory, so the
-# user's worktree, index and refs stay untouched and no hooks or repository apply there.
+# 3. Build checks for each pushed commit, always on a private snapshot of exactly that commit:
+# untracked, ignored, sparse or assume-unchanged files in the checkout can never leak in.
+# The snapshot comes from a private index, so the user's worktree, index and refs stay
+# untouched and no hooks or repository apply there. A persistent cache in the git directory
+# keeps repeat pushes incremental.
+cache="$(git rev-parse --path-format=absolute --git-common-dir)/burin-pre-push-cache"
 verify() (
   cd "$1"
   GIT_CEILING_DIRECTORIES="$(dirname "$1")"
@@ -85,8 +88,8 @@ verify() (
   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
   if [ -f "build.zig" ]; then
-    "$zig_bin" build audit -j2 --summary all
-    "$zig_bin" build wasm
+    "$zig_bin" build audit -j2 --summary all --cache-dir "$cache"
+    "$zig_bin" build wasm --cache-dir "$cache"
   fi
   # Cross-layer Zig <-> WASM <-> JS contract & parity tests when present.
   if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
@@ -97,14 +100,7 @@ verify() (
   fi
 )
 
-head="$(git rev-parse --verify --quiet HEAD || true)"
-clean=no
-[ -z "$(GIT_OPTIONAL_LOCKS=0 git status --porcelain)" ] && clean=yes
 while IFS= read -r commit; do
-  if [ "$commit" = "$head" ] && [ "$clean" = yes ]; then
-    verify "$repo_root" </dev/null
-    continue
-  fi
   rm -rf "$tmp/checkout" "$tmp/index"
   mkdir "$tmp/checkout"
   GIT_INDEX_FILE="$tmp/index" git read-tree "$commit"
