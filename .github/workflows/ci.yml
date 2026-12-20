@@ -82,6 +82,8 @@ jobs:
           git hook run pre-commit
       - name: Run full audit suite (hook fixtures, component contract, consumer smoke)
         run: zig build audit -j2 --summary all
+      - name: Verify app selection and reject wrong screens, routes and action digests
+        run: zig build test-screens-control -Dsluice=false -j2 --summary all
       - name: Exercise native Wasm replacement with a pinned Wasmtime C API
         run: |
           wheel="$RUNNER_TEMP/wasmtime.whl"
