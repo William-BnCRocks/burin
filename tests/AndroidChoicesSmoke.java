@@ -17,6 +17,13 @@ public final class AndroidChoicesSmoke extends Activity {
     private BurinComponents root;
     private String submitted;
     private Runnable pending;
+    private enum Stage { INITIAL, TOGGLED, SELECTED }
+    private Stage stage = Stage.INITIAL;
+
+    @Override public Object onRetainNonConfigurationInstance() {
+        // The native model survives activity recreation, but the views do not.
+        return stage;
+    }
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
@@ -64,6 +71,8 @@ public final class AndroidChoicesSmoke extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        Object previous = getLastNonConfigurationInstance();
+        if (previous instanceof Stage) stage = (Stage)previous;
         root = new BurinComponents(this, (kind, path, body) -> {
             if (kind != 3 || !"/save".equals(path)) throw new AssertionError(path);
             submitted = body;
@@ -74,18 +83,29 @@ public final class AndroidChoicesSmoke extends Activity {
             CheckBox flag = (CheckBox)find(root, "猫: [ ]");
             Spinner sort = (Spinner)field("Sort: α");
             Spinner empty = (Spinner)field("Empty");
-            if (!flag.isChecked() || empty.isEnabled() || empty.getCount() != 0
-                    || !"Last".equals(sort.getSelectedItem())
+            if (flag.isChecked() != (stage == Stage.INITIAL)
+                    || empty.isEnabled() || empty.getCount() != 0
+                    || !(stage == Stage.SELECTED ? "A: 猫" : "Last").equals(sort.getSelectedItem())
                     || !"A: 猫".equals(sort.getItemAtPosition(0)))
-                throw new AssertionError("choice projection");
+                throw new AssertionError("choice projection at " + stage);
 
-            // A delayed first-row callback must not overwrite the authored default.
-            sort.getOnItemSelectedListener().onItemSelected(sort, null, 0, 0);
-            find(root, "Save").performClick();
-            if (!"flag=yes&sort=z&note=&action=save".equals(submitted))
-                throw new AssertionError(submitted);
-            flag.performClick();
-            if (flag.isChecked()) throw new AssertionError("toggle");
+            if (stage == Stage.INITIAL) {
+                // A delayed first-row callback must not overwrite the authored default.
+                sort.getOnItemSelectedListener().onItemSelected(sort, null, 0, 0);
+                find(root, "Save").performClick();
+                if (!"flag=yes&sort=z&note=&action=save".equals(submitted))
+                    throw new AssertionError(submitted);
+                flag.performClick();
+                if (flag.isChecked()) throw new AssertionError("toggle");
+                stage = Stage.TOGGLED;
+                // Exercise a real remount and require the edited value to survive.
+                recreate();
+                return;
+            }
+            if (stage == Stage.SELECTED) {
+                verify(sort);
+                return;
+            }
             // A posted runnable can overtake Spinner's deferred selection notifier.
             // Continue only after the real listener has received the valid edit.
             AdapterView.OnItemSelectedListener listener = sort.getOnItemSelectedListener();
@@ -98,6 +118,7 @@ public final class AndroidChoicesSmoke extends Activity {
                     listener.onItemSelected(parent, view, index, id);
                     if (index != 0 || sort.getSelectedItemPosition() != 0) return;
                     sort.setOnItemSelectedListener(listener);
+                    stage = Stage.SELECTED;
                     pending = () -> verify(sort);
                     root.post(AndroidChoicesSmoke.this::runPending);
                 }
