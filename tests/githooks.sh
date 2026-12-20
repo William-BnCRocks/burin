@@ -449,13 +449,16 @@ check "refused tip ran no builds" [ ! -s "$log" ]
 says "git -c hooks.trustedCommit=$other push"
 builds 0
 expect fail "mixed tips require approval before any build" push main:refs/heads/mixed other:refs/heads/mixed-other
+says "untrusted commit $other"
 builds 0
 for value in "$(git rev-parse HEAD)" "$(git rev-parse --short other)" other true; do
   expect fail "reject unrelated or inexact approval $value" git -c hooks.trustedCommit="$value" push -q origin "other:refs/heads/inexact-$case_no"
+  says "untrusted commit $other"
   builds 0
 done
 git config hooks.trustedCommit "$other"
 expect fail "ignore persisted approval" push other:refs/heads/persisted
+says "untrusted commit $other"
 builds 0
 git config --unset hooks.trustedCommit
 side_branch extra extra.txt extra
@@ -548,8 +551,8 @@ git config --unset index.sparse
 
 side_branch broken "dir with space/broken.zig" "$bad"
 git replace broken main
-expect fail "a clean replacement cannot hide a malformed pushed tree" push broken:refs/heads/replaced
-says "dir with space/broken.zig"
+expect fail "a clean replacement cannot hide a malformed pushed tree" trusted_push broken broken:refs/heads/replaced
+says "not zig fmt clean in $(git rev-parse broken): dir with space/broken.zig"
 builds 0
 git replace -d broken >/dev/null
 
@@ -559,22 +562,27 @@ git replace -d main >/dev/null
 built_privately 1
 built_commit main
 
-expect fail "malformed snapshot among several refs" push main:refs/heads/fresh broken
-says "dir with space/broken.zig"
+expect fail "malformed snapshot among several refs" trusted_push broken main:refs/heads/fresh broken
+says "not zig fmt clean in $(git rev-parse broken): dir with space/broken.zig"
 builds 0
 
 side_branch zon "dir with space/c.zon" ".{.a=1}"
-expect fail "malformed ZON in a new branch" push zon
-says "dir with space/c.zon"
+expect fail "malformed ZON in a new branch" trusted_push zon zon
+says "not zig fmt clean in $(git rev-parse zon): dir with space/c.zon"
+builds 0
 
 side_branch artifact zig-out/out.txt "x"
-expect fail "tracked build output" push artifact
+expect fail "tracked build output" trusted_push artifact artifact
+says "tracked cache/package artifact in $(git rev-parse artifact): zig-out/out.txt"
+builds 0
 side_branch nested examples/consumer_smoke/zig-out/bad.txt "x"
-expect fail "tracked nested package output" push nested
-says "examples/consumer_smoke/zig-out/bad.txt"
+expect fail "tracked nested package output" trusted_push nested nested
+says "tracked cache/package artifact in $(git rev-parse nested): examples/consumer_smoke/zig-out/bad.txt"
+builds 0
 side_branch nested-pkg "examples/nested pkg/zig-pkg/dep/x.txt" "x"
-expect fail "tracked nested package cache" push nested-pkg
-says "examples/nested pkg/zig-pkg/dep/x.txt"
+expect fail "tracked nested package cache" trusted_push nested-pkg nested-pkg
+says "tracked cache/package artifact in $(git rev-parse nested-pkg): examples/nested pkg/zig-pkg/dep/x.txt"
+builds 0
 side_branch lookalike docs/my-zig-out/a.txt "x"
 expect pass "pushed names that only resemble caches" trusted_push lookalike lookalike
 built_privately 1
