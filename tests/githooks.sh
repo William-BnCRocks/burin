@@ -49,6 +49,7 @@ case "\${1:-}" in
       cp -RPp . "\$copy"
     fi
     printf '%s|%s|GIT_DIR=%s|%s|%s\n' "\$PWD" "\$*" "\${GIT_DIR:-}" "\$repo" "\$copy" >>"$log"
+    if [ "\$2" = wasm ] && [ -e fail-wasm ]; then exit 1; fi
     [ ! -e fail-build ] ;;
   *) exec "$real_zig" "\$@" ;;
 esac
@@ -88,6 +89,9 @@ expect() { # expect pass|fail "name" command...
 }
 says() { check "output names $1" grep -qF -- "$1" "$tmp/out"; }
 builds() { check "$1 audit runs" [ "$(grep -c '|build audit ' "$log")" -eq "$1" ]; }
+build_order() {
+  check "build order: $*" [ "$(awk -F'|' '{ split($2, a, " "); printf "%s%s", sep, a[2]; sep=" " }' "$log")" = "$*" ]
+}
 private_builds() {
   n=0
   while IFS= read -r line; do
@@ -441,6 +445,7 @@ says "skipping tests/web_adversary.mjs (missing or not a regular file)"
 side_branch other "dir with space/other.zig" "$good"
 other=$(git rev-parse other)
 expect fail "foreign tip" push other:refs/heads/foreign
+check "refused tip ran no builds" [ ! -s "$log" ]
 says "git -c hooks.trustedCommit=$other push"
 builds 0
 expect fail "mixed tips require approval before any build" push main:refs/heads/mixed other:refs/heads/mixed-other
@@ -493,6 +498,7 @@ expect pass "repeat approvals for annotated tag and branch" git -c hooks.trusted
 builds 2
 built_commit other
 built_commit extra
+build_order audit wasm audit wasm
 
 # A clean-looking checkout must still not leak into the audited source.
 git config status.showUntrackedFiles no
@@ -576,6 +582,10 @@ built_privately 1
 side_branch failing fail-build "x"
 expect fail "failing build of a private checkout" trusted_push failing failing
 built_privately 1
+
+side_branch wasm-failure fail-wasm "x"
+expect fail "Wasm failure after successful audit blocks push" trusted_push wasm-failure wasm-failure
+build_order audit wasm
 
 expect pass "ref deletion" push :refs/heads/elsewhere
 builds 0
