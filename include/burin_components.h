@@ -31,6 +31,10 @@ int burin_ui_set_viewport_width(float width);
 // compare this with the requested width to tell them apart. Navigation keeps
 // the comparison valid: a page that cannot project at this width is refused.
 float burin_ui_viewport_width(void);
+// The app's optional content width limit in logical units, or zero when the
+// app omits it or sets zero. Hosts center APP children in the width left after
+// APP padding, limited to this value. The root background still fills the view.
+uint16_t burin_ui_max_width(void);
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Parallel to the most recent successful element projection. Copy layout
 // records together with the elements before the next call to burin_ui_elements.

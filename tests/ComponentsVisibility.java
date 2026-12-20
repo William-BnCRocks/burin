@@ -121,6 +121,11 @@ public final class ComponentsVisibility extends Activity {
         DisplayMetrics metrics = getResources().getDisplayMetrics();
         metrics.density = density;
         size(root, px(1200, density));
+        // Without an authored maximum the app content spans the padded width.
+        View app = root.getChildAt(0);
+        check(app.getWidth() == root.getWidth() - root.getPaddingLeft() - root.getPaddingRight()
+                && app.getPaddingLeft() == app.getPaddingTop()
+                && app.getPaddingRight() == app.getPaddingBottom(), "unlimited app width");
         EditText draft = editor("Draft");
         EditText note = editor("Inspector");
         note.setText("note");

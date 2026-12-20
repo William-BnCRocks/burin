@@ -38,6 +38,18 @@ static BurinElement reflow[] = {
     {0}, {0}
 };
 static BurinLayout reflow_layouts[8];
+// A padded app whose content honours an authored maximum width.
+static BurinElement journal[] = {
+    { .role = BURIN_APP, .padding = 16, .gap = 8 },
+    { .role = BURIN_TEXT },
+    { .role = BURIN_COLUMN },
+    { .role = BURIN_LINK, .text = "Open", .id = 2 },
+    {0}, {0}
+};
+static BurinLayout journal_layouts[G_N_ELEMENTS(journal)];
+static gboolean journaling;
+static uint16_t limit;
+uint16_t burin_ui_max_width(void) { return limit; }
 static gboolean crossing;
 static int model_width;
 static guint width_calls;
@@ -75,6 +87,10 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
         *count = e - fitted;
         return fitted;
     }
+    if (journaling) {
+        *count = G_N_ELEMENTS(journal);
+        return journal;
+    }
     if (crossing) {
         *count = G_N_ELEMENTS(reflow);
         reflow[1].role = model_width >= 600 ? BURIN_ROW : BURIN_COLUMN;
@@ -98,7 +114,9 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     }
     return elements;
 }
-const BurinLayout *burin_ui_layouts(void) { return crossing ? reflow_layouts : layouts; }
+const BurinLayout *burin_ui_layouts(void) {
+    return journaling ? journal_layouts : crossing ? reflow_layouts : layouts;
+}
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
@@ -741,6 +759,72 @@ static void test_navigation_width(void) {
     g_clear_pointer(&secret, g_free);
 }
 
+// The app fills and paints the viewport. Only its content, centered within
+// the padding, is limited, and it measures at the width it is allocated.
+static void assert_journal(int width, int x, int inner) {
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, width);
+    GtkWidget *app = content(child(root, 1));
+    GtkWidget *text = child(app, 0), *column = child(app, 1), *link = child(column, 0);
+    GtkAllocation a, t, c, l;
+    gtk_widget_get_allocation(app, &a);
+    gtk_widget_get_allocation(text, &t);
+    gtk_widget_get_allocation(column, &c);
+    gtk_widget_get_allocation(link, &l);
+    g_assert_cmpint(gtk_widget_get_allocated_width(root), ==, width);
+    g_assert_cmpint(a.x, ==, 0);
+    g_assert_cmpint(a.width, ==, width);
+    g_assert_cmpint(t.x, ==, x);
+    g_assert_cmpint(t.width, ==, inner);
+    g_assert_cmpint(c.x, ==, x);
+    g_assert_cmpint(c.width, ==, inner);
+    g_assert_cmpint(l.x, ==, x);
+    int lines, rest, height;
+    gtk_widget_get_preferred_height_for_width(text, inner, NULL, &lines);
+    gtk_widget_get_preferred_height_for_width(column, inner, NULL, &rest);
+    gtk_widget_get_preferred_height_for_width(app, width, NULL, &height);
+    g_assert_cmpint(t.height, ==, lines);
+    g_assert_cmpint(t.y - a.y, ==, 16);
+    g_assert_cmpint(c.y - a.y, ==, 16 + lines + 8);
+    g_assert_cmpint(height, ==, 16 + lines + 8 + rest + 16);
+    g_assert_cmpint(a.height, ==, MAX(400, height));
+    // Pointer input reaches the link where it is drawn.
+    GdkWindow *input = NULL;
+    for (GList *p = gdk_window_peek_children(gtk_widget_get_window(link)); p; p = p->next) {
+        gpointer owner;
+        gdk_window_get_user_data(p->data, &owner);
+        if (owner == link) input = p->data;
+    }
+    g_assert_nonnull(input);
+    int ix, iy;
+    gdk_window_get_position(input, &ix, &iy);
+    g_assert_cmpint(ix, ==, l.x);
+    g_assert_cmpint(iy, ==, l.y);
+    g_assert_cmpint(gdk_window_get_width(input), ==, l.width);
+    gtk_widget_destroy(window);
+    pump();
+}
+
+static void test_max_width(void) {
+    GString *words = g_string_new(NULL);
+    for (int i = 0; i < 120; i++) g_string_append(words, "journal ");
+    journal[1].text = words->str;
+    journaling = TRUE;
+    enabled = FALSE;
+    limit = 1080;
+    assert_journal(1440, 180, 1080);
+    assert_journal(1441, 180, 1080); // Odd slack leaves the extra pixel on the right.
+    assert_journal(1112, 16, 1080);
+    assert_journal(900, 16, 868);
+    limit = 0;
+    assert_journal(1440, 16, 1408);
+    journaling = FALSE;
+    g_string_free(words, TRUE);
+}
+
 int main(int argc, char **argv) {
     // Compose sequences come from the built-in input method.
     g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE);
@@ -814,5 +898,6 @@ int main(int argc, char **argv) {
     test_composition();
     test_capacity();
     test_navigation_width();
+    test_max_width();
     return 0;
 }

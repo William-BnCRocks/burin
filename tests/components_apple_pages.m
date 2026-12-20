@@ -28,6 +28,8 @@ int burin_ui_set_viewport_width(float width) {
     return 0; // The fixture has the same elements at every width.
 }
 float burin_ui_viewport_width(void) { return viewportWidth; }
+static uint16_t maxWidth;
+uint16_t burin_ui_max_width(void) { return maxWidth; }
 // The solver itself is tested in Zig. This fixture checks the geometry passed
 // through the host boundary and the resulting native control frames.
 int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available) {
@@ -620,6 +622,61 @@ static BOOL CheckRefusedDraft(void) {
     return YES;
 }
 
+static BOOL Spans(View *host, NSString *text, CGFloat x, CGFloat width) {
+    View *label = FindLabel(host, text);
+    if (!label) return NO;
+#if TARGET_OS_IOS
+    CGRect frame = [label convertRect:label.bounds toView:host];
+#else
+    // A text field's frame extends past the alignment rectangle it is laid out by.
+    CGRect frame = [label.superview convertRect:[label alignmentRectForFrame:label.frame] toView:host];
+#endif
+    return fabs(frame.origin.x - x) < 0.5 && fabs(frame.size.width - width) < 0.5;
+}
+
+// The app's maximum width centres the shell and page inside the padding,
+// while the root and the offered viewport keep the full window width.
+static BOOL CheckMaxWidth(uint16_t limit) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = limit;
+    Push(BURIN_APP, "Example");
+    tree[0].padding = 16;
+    Push(BURIN_TEXT, "Shell");
+    Push(BURIN_PAGE, "Current");
+    Push(BURIN_TEXT, "Body");
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1440, 400) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 1440, 400);
+    View *root = [host valueForKey:@"root"];
+    View *body = FindLabel(host, @"Body");
+    CGFloat x = limit ? 180 : 16, width = limit ? 1080 : 1408;
+    if (!body || root.frame.size.width != 1440 || viewportWidth != 1440 ||
+        !Spans(host, @"Shell", x, width) || !Spans(host, @"Body", x, width)) return NO;
+    // Narrower than the limit and padding, content fills the padded width.
+    Resize(host, 800, 400);
+    if (root.frame.size.width != 800 || body != FindLabel(host, @"Body") ||
+        !Spans(host, @"Shell", 16, 768) || !Spans(host, @"Body", 16, 768)) return NO;
+    Resize(host, 1440, 400);
+    if (root.frame.size.width != 1440 || body != FindLabel(host, @"Body") ||
+        !Spans(host, @"Shell", x, width) || !Spans(host, @"Body", x, width)) return NO;
+    // A different page replaces only the page under the retained shell.
+    View *shell = FindLabel(host, @"Shell");
+    tree[2].value = "next";
+    tree[3].text = "Next";
+    [(id<Refresh>)host render];
+    Resize(host, 1440, 400);
+    BOOL fits = root == [host valueForKey:@"root"] && shell == FindLabel(host, @"Shell") &&
+        !FindLabel(host, @"Body") && Spans(host, @"Shell", x, width) && Spans(host, @"Next", x, width);
+    maxWidth = 0;
+    return fits;
+}
+
 #if TARGET_OS_IOS
 int BurinCheckComponentPages(UIView *stage) {
     pageStage = stage;
@@ -638,6 +695,8 @@ int main(void) {
         if (!CheckScrollRow(NO)) return 8;
         if (!CheckCommands()) return 9;
         if (!CheckRefusedDraft()) return 10;
+        if (!CheckMaxWidth(1080)) return 11;
+        if (!CheckMaxWidth(0)) return 12;
         return 0;
     }
 }

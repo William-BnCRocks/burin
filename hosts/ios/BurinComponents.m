@@ -57,6 +57,13 @@ static UIStackView *Stack(BurinElement e) {
     return stack;
 }
 
+// Below the app's maximum width, the root centres a child inside its padding.
+static void Cap(UIStackView *root, UIView *view, uint16_t limit) {
+    NSLayoutConstraint *fill = [view.widthAnchor constraintEqualToAnchor:root.layoutMarginsGuide.widthAnchor];
+    fill.priority = UILayoutPriorityRequired - 1;
+    [NSLayoutConstraint activateConstraints:@[fill, [view.widthAnchor constraintLessThanOrEqualToConstant:limit]]];
+}
+
 static UILabel *Label(const BurinElement *element) {
     BurinElement e = *element;
     UILabel *label = [UILabel new];
@@ -512,6 +519,7 @@ static UILabel *Label(const BurinElement *element) {
                 UIStackView *stack = Stack(e);
                 if (e.role == BURIN_APP) {
                     _root = stack;
+                    if (burin_ui_max_width()) stack.alignment = UIStackViewAlignmentCenter;
                     self.backgroundColor = Color(e.background);
                     stack.backgroundColor = UIColor.clearColor;
                 } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
@@ -574,6 +582,9 @@ static UILabel *Label(const BurinElement *element) {
             }
         }
     }
+    uint16_t limit = burin_ui_max_width();
+    if (limit && _root.alignment == UIStackViewAlignmentCenter)
+        for (UIView *view in pageOnly ? (_page ? @[_page] : @[]) : _root.arrangedSubviews) Cap(_root, view, limit);
     if (pageOnly) return;
     _root.translatesAutoresizingMaskIntoConstraints = NO;
     [_scroll addSubview:_root];

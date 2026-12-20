@@ -86,6 +86,14 @@ Java_com_burin_ui_BurinComponents_acceptedViewport(JNIEnv *env, jclass cls) {
     return burin_ui_viewport_width();
 }
 
+// The authored app content limit in dp, or zero for the full width.
+JNIEXPORT jint JNICALL
+Java_com_burin_ui_BurinComponents_maxWidth(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jint)burin_ui_max_width();
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_burin_ui_BurinComponents_password(JNIEnv *env, jclass cls, jint id) {
     (void)env;

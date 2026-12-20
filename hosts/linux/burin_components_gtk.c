@@ -668,6 +668,70 @@ static void burin_pane_class_init(BurinPaneClass *klass) {
     widget->get_preferred_height_and_baseline_for_width = NULL;
 }
 
+// The app keeps the whole viewport and paints all of it. Its content is
+// limited to the authored maximum width, centered within the padding.
+typedef struct {
+    GtkBox parent;
+    gboolean capped;
+} BurinApp;
+typedef GtkBoxClass BurinAppClass;
+G_DEFINE_TYPE(BurinApp, burin_app, GTK_TYPE_BOX)
+
+// The outer width that lays out the content, never below the minimum.
+static int burin_app_width(GtkWidget *widget, int width) {
+    int limit = burin_ui_max_width();
+    if (!limit) return width;
+    GtkStyleContext *style = gtk_widget_get_style_context(widget);
+    GtkStateFlags state = gtk_style_context_get_state(style);
+    GtkBorder margin, border, padding;
+    gtk_style_context_get_margin(style, state, &margin);
+    gtk_style_context_get_border(style, state, &border);
+    gtk_style_context_get_padding(style, state, &padding);
+    int capped = limit + margin.left + margin.right + border.left + border.right +
+                 padding.left + padding.right;
+    if (capped >= width) return width;
+    int minimum;
+    gtk_widget_get_preferred_width(widget, &minimum, NULL);
+    return MAX(capped, minimum);
+}
+
+static void burin_app_height_for_width(GtkWidget *widget, int width, int *minimum, int *natural,
+                                       int *minimum_baseline, int *natural_baseline) {
+    GTK_WIDGET_CLASS(burin_app_parent_class)->get_preferred_height_and_baseline_for_width(
+        widget, burin_app_width(widget, width), minimum, natural, minimum_baseline, natural_baseline);
+}
+
+static void burin_app_allocate(GtkWidget *widget, GtkAllocation *allocation) {
+    BurinApp *app = (BurinApp *)widget;
+    GtkAllocation content = *allocation;
+    content.width = burin_app_width(widget, allocation->width);
+    content.x += (allocation->width - content.width) / 2;
+    app->capped = content.width != allocation->width;
+    GTK_WIDGET_CLASS(burin_app_parent_class)->size_allocate(widget, &content);
+    if (!app->capped) return;
+    GtkAllocation clip;
+    gtk_widget_get_clip(widget, &clip);
+    gdk_rectangle_union(&clip, allocation, &clip);
+    gtk_widget_set_allocation(widget, allocation);
+    gtk_widget_set_clip(widget, &clip);
+}
+
+static gboolean burin_app_draw(GtkWidget *widget, cairo_t *cr) {
+    if (((BurinApp *)widget)->capped) return burin_group_draw(widget, cr);
+    return GTK_WIDGET_CLASS(burin_app_parent_class)->draw(widget, cr);
+}
+
+static void burin_app_init(BurinApp *app) {
+    (void)app;
+}
+
+static void burin_app_class_init(BurinAppClass *klass) {
+    GtkWidgetClass *widget = GTK_WIDGET_CLASS(klass);
+    widget->get_preferred_height_and_baseline_for_width = burin_app_height_for_width;
+    widget->size_allocate = burin_app_allocate;
+    widget->draw = burin_app_draw;
+}
+
 // Keep only numeric IDs between projections. Translate once to positions in
 // the new tree, ignoring IDs that aren't unique in both snapshots.
 static void burin_gtk_index_ids(const BurinGtkView *view, BurinProjection *projection) {
@@ -779,8 +843,13 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
             }
             group->layout = layout;
             widget = GTK_WIDGET(group);
+        } else if (reuse) {
+            widget = old;
+        } else if (e->role == BURIN_APP) {
+            widget = g_object_new(burin_app_get_type(), "orientation", GTK_ORIENTATION_VERTICAL,
+                                  "spacing", e->gap, NULL);
         } else {
-            widget = reuse ? old : gtk_box_new(row ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL, e->gap);
+            widget = gtk_box_new(row ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL, e->gap);
         }
         GList *children = reuse ? gtk_container_get_children(GTK_CONTAINER(widget)) : NULL;
         GList *slot = children;

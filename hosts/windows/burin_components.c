@@ -613,12 +613,17 @@ static void measure(View *v, HDC dc, unsigned index) {
         used = it->label_height = max(tm.tmHeight, r.bottom);
         if (it->s.role == BURIN_TEXTAREA) used += gap + 3*tm.tmHeight;
     } else if (it->children) {
+        // The app's optional maximum centres its children in the padded width.
+        int x = pad, limit = index ? 0 : px(v, burin_ui_max_width());
+        if (limit && limit < inner) {
+            x += (inner - limit)/2;
+            inner = limit;
+        }
         int cell = (inner + gap)/(int)it->children - gap;
         if (!it->spec.arranged && cell < px(v, 80)) it->row = FALSE;
         int extent = it->row && it->tracked ? distribute(v, index, TRUE, inner) : inner;
         it->x_limit = it->spec.scroll ? max(0, extent - inner) : 0;
         if (it->x_limit) it->x_offset = min(it->x_offset, it->x_limit);
-        int x = pad;
         CHILDREN(j) {
             Item *child = &v->items[j];
             if (!it->row) child->width = inner;
