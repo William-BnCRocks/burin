@@ -53,10 +53,15 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = used;
     return tree;
 }
+static BOOL Projected(uint32_t id);
+static BOOL checked;
 int burin_ui_choice(uint32_t id, BurinChoice *out) {
-    (void)id;
-    if (out) *out = (BurinChoice){0};
-    return 0;
+    if (!out) return 0;
+    *out = (BurinChoice){0};
+    if (id != 93 || !Projected(id)) return 0;
+    *out = (BurinChoice){.kind = BURIN_CHECKBOX, .checked = checked, .selected = UINT32_MAX,
+        .label = "Notify", .label_len = sizeof("Notify") - 1};
+    return 1;
 }
 const char *burin_ui_option_label(uint32_t id, uint32_t index, size_t *length) {
     (void)id;
@@ -103,6 +108,7 @@ int burin_ui_activate(uint32_t id) {
     if (!Projected(id)) return -1;
     if (id == paletteButton && enabled) return burin_ui_command_event(1, id, NULL, 0) ? 4 : 0;
     if (id == 91) expanded = !expanded;
+    if (id == 93) checked = !checked;
     activated = id;
     return 1;
 }
@@ -464,9 +470,12 @@ static BOOL CheckDisclosure(void) {
     tree[4].id = 3;
     memcpy(noteValue, "draft", sizeof("draft"));
     tree[4].value = noteValue;
+    Push(BURIN_SUBMIT, "Notify");
+    tree[5].id = 93;
     Push(BURIN_END, "");
     Push(BURIN_END, "");
     expanded = NO;
+    checked = NO;
     View *host = BurinCreateComponentView(nil);
 #if !TARGET_OS_IOS
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
@@ -475,7 +484,8 @@ static BOOL CheckDisclosure(void) {
 #endif
     Resize(host, 540, 520);
     NSRange selection = NSMakeRange(1, 3);
-    for (int step = 0; step < 3; ++step) {
+    // Open, close, toggle the sibling checkbox, then use the ordinary submit.
+    for (int step = 0; step < 4; ++step) {
         TestButton *button = (TestButton *)[host viewWithTag:91];
         TestButton *submit = (TestButton *)[host viewWithTag:92];
         TestEditor *editor = (TestEditor *)[host viewWithTag:3];
@@ -483,6 +493,8 @@ static BOOL CheckDisclosure(void) {
         if (!button || !submit || expanded != (step == 1) ||
             ![button.accessibilityLabel isEqual:@"詳細"] || ![submit.accessibilityLabel isEqual:@"詳細"]) return NO;
 #if TARGET_OS_IOS
+        UISwitch *toggle = (UISwitch *)[host viewWithTag:93];
+        if (![toggle isKindOfClass:UISwitch.class] || toggle.on != (step == 3)) return NO;
         if (!step && ![editor becomeFirstResponder]) return NO;
         if (!editor.isFirstResponder) return NO;
         NSString *value = expanded ? NSLocalizedString(@"Expanded", @"Disclosure state") :
@@ -491,6 +503,8 @@ static BOOL CheckDisclosure(void) {
             ![submit.configuration.attributedTitle.string isEqual:@"詳細"] ||
             ![button.accessibilityValue isEqual:value] || submit.accessibilityValue.length) return NO;
 #else
+        NSButton *toggle = (NSButton *)[host viewWithTag:93];
+        if (![toggle isKindOfClass:NSButton.class] || (toggle.state == NSControlStateValueOn) != (step == 3)) return NO;
         if (!step && ![window makeFirstResponder:editor]) return NO;
         if (window.firstResponder != editor) return NO;
         if (![button.title isEqual:@"詳細"] || ![submit.title isEqual:@"詳細"] ||
@@ -501,9 +515,16 @@ static BOOL CheckDisclosure(void) {
 #endif
         if (!step) editor.selectedRange = selection;
         if (!NSEqualRanges(editor.selectedRange, selection)) return NO;
-        Click(step < 2 ? button : submit);
+        if (step == 2) {
+#if TARGET_OS_IOS
+            toggle.on = YES;
+            [toggle sendActionsForControlEvents:UIControlEventValueChanged];
+#else
+            Click(toggle);
+#endif
+        } else Click(step < 2 ? button : submit);
     }
-    return activated == 92 && !expanded;
+    return activated == 92 && !expanded && checked;
 }
 
 #if TARGET_OS_IOS

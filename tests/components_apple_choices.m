@@ -86,13 +86,7 @@ static int Check(void) {
         (void)path;
         if (kind == 3) body = data;
     });
-#if TARGET_OS_IOS
-    __attribute__((objc_precise_lifetime)) UIWindow *window =
-        [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 700, 800)];
-    window.rootViewController = [UIViewController new];
-    [window.rootViewController.view addSubview:host];
-    [window makeKeyAndVisible];
-#else
+#if !TARGET_OS_IOS
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 800)
         styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.contentView = host;
@@ -107,27 +101,25 @@ static int Check(void) {
     if (!Matches(host, YES, 1)) return 2;
     Editor *note = Find(host, [Editor class], 4);
     Toggle *toggle = Find(host, [Toggle class], 1);
-    NSRange selection = NSMakeRange(1, 3);
 #if TARGET_OS_IOS
-    if (![note becomeFirstResponder]) return 12;
+    // simctl spawn has no window scene. The live scene in components_apple_pages.m
+    // checks that operating the switch keeps the editor and selection active.
     note.text = @"draft";
-    note.selectedRange = selection;
     toggle.on = NO;
     DispatchControlEvent(toggle, UIControlEventValueChanged);
 #else
+    NSRange selection = NSMakeRange(1, 3);
     if (![window makeFirstResponder:note]) return 12;
     note.string = @"draft";
     note.selectedRange = selection;
     [toggle performClick:nil];
 #endif
     if (!Matches(host, NO, 1)) return 3;
+#if !TARGET_OS_IOS
     note = Find(host, [Editor class], 4);
-#if TARGET_OS_IOS
-    if (!note.isFirstResponder) return 13;
-#else
     if (window.firstResponder != note) return 13;
-#endif
     if (!NSEqualRanges(note.selectedRange, selection)) return 14;
+#endif
     ChooseFirst(Find(host, [Picker class], 2));
     if (!Matches(host, NO, 0)) return 4;
     Resize(host, 400);
