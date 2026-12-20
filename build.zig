@@ -1472,14 +1472,18 @@ pub fn build(b: *std.Build) void {
     const audit_map_step = b.step("audit-map", "Print live file-to-test-target map across src/, hosts/, shaders/, and blueprints/ (informational line counts)");
     audit_map_step.dependOn(&run_audit_map.step);
 
+    // Every first-party Zig/ZON file, including new files and nested packages.
+    // `zig fmt` skips dot-directories (.git, .zig-cache); build outputs and fetched packages are excluded.
     const fmt_check = b.addFmt(.{
-        .paths = &.{
-            b.path("build.zig"),
-            b.path("build.zig.zon"),
-            b.path("src/repo_audit.zig"),
-            b.path("tests/c_abi_archive_audit.zig"),
-            b.path("tests/freestanding_purity.zig"),
-            b.path("tests/sinebar_oracles.zig"),
+        .paths = &.{b.path(".")},
+        .exclude_paths = &.{
+            b.path("zig-out"),
+            b.path("zig-pkg"),
+            b.path("out"),
+            b.path("examples/consumer_smoke/zig-out"),
+            b.path("examples/consumer_smoke/zig-pkg"),
+            b.path("examples/burin_sluice_smoke/zig-out"),
+            b.path("examples/burin_sluice_smoke/zig-pkg"),
         },
         .check = true,
     });
@@ -1520,6 +1524,22 @@ pub fn build(b: *std.Build) void {
     audit_boundaries_step.dependOn(&freestanding_purity_exe.step);
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
+
+    // Tracked hooks run against throwaway repositories with the building compiler.
+    const run_githooks = b.addSystemCommand(&.{"sh"});
+    run_githooks.addFileArg(b.path("tests/githooks.sh"));
+    run_githooks.setEnvironmentVariable("ZIG_BIN", b.graph.zig_exe);
+    run_githooks.setCwd(b.path("."));
+    audit_boundaries_step.dependOn(&run_githooks.step);
+
+    // One-source component contract: no platform UI forks, optional tokens and styles.
+    const run_component_contract = b.addSystemCommand(&.{ "python3", "-I", "-B" });
+    run_component_contract.addFileArg(b.path("tests/component_contract.py"));
+    run_component_contract.setCwd(b.path("."));
+
+    // The public consumer package: hostile inputs on a 1 MiB stack, headers, formatting, and Wasm.
+    const run_consumer_smoke = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "audit", "run", "--summary", "none" });
+    run_consumer_smoke.setCwd(b.path("examples/consumer_smoke"));
 
     // Web host Node test step (resolves `node` lazily at run time; never poisons build config cache).
     const enable_web_tests = b.option(
@@ -1760,6 +1780,8 @@ pub fn build(b: *std.Build) void {
     }
 
     audit_step.dependOn(audit_boundaries_step);
+    audit_step.dependOn(&run_component_contract.step);
+    audit_step.dependOn(&run_consumer_smoke.step);
     if (enable_web_tests) {
         audit_step.dependOn(test_web_step);
     }

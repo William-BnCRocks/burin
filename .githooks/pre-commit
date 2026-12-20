@@ -4,40 +4,67 @@ set -eu
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+
 # 1. Whitespace & conflict-marker hygiene
 git diff --cached --check
 
 # 2. Block secrets and local build caches
-staged_files="$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR)"
-[ -z "$staged_files" ] && exit 0
+# Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
+git -c core.quotePath=false diff --cached --name-only -z --diff-filter=ACMR >"$tmp/staged"
+[ -s "$tmp/staged" ] || exit 0
+tr '\n\001\000' '\001\001\n' <"$tmp/staged" >"$tmp/names"
+if grep -q "$(printf '\001')" "$tmp/names"; then
+  echo "pre-commit: blocked path containing a newline or control byte" >&2
+  exit 1
+fi
 
-zig_list=""
-OLD_IFS="$IFS"
-IFS='
-'
-set -f
-for path in $staged_files; do
+: >"$tmp/zig"
+while IFS= read -r path; do
   case "$path" in
-    .env|.env.*|*.pem|*.key|*.p12|.zig-cache/*|zig-out/*|zig-pkg/*)
+    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|*.p12|.zig-cache/*|*/.zig-cache/*|zig-out/*|*/zig-out/*|zig-pkg/*|*/zig-pkg/*)
       echo "pre-commit: blocked path: $path" >&2
       exit 1
       ;;
     *.zig|*.zon)
-      zig_list="$zig_list
-$path"
+      printf '%s\n' "$path" >>"$tmp/zig"
       ;;
   esac
-done
+done <"$tmp/names"
 
-# 3. Fast formatter check on staged Zig files only
-zig_bin="${ZIG_BIN:-zig}"
-if [ -n "$zig_list" ] && command -v "$zig_bin" >/dev/null 2>&1; then
-  for zf in $zig_list; do
-    [ -n "$zf" ] && "$zig_bin" fmt --check -- "$zf"
-  done
+# 3. Formatter check on the staged blobs of every staged Zig/ZON file
+if [ -s "$tmp/zig" ]; then
+  zig_bin="${ZIG_BIN:-zig}"
+  if ! command -v "$zig_bin" >/dev/null 2>&1; then
+    echo "pre-commit: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
+    exit 1
+  fi
+  want="$(sed -n 's/^[[:space:]]*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)"
+  have="$("$zig_bin" version)"
+  if [ -n "$want" ] && [ "$have" != "$want" ]; then
+    echo "pre-commit: zig fmt requires Zig $want, found $have (set ZIG_BIN)" >&2
+    exit 1
+  fi
+  failed=0
+  while IFS= read -r zf; do
+    if ! git cat-file blob ":$zf" >"$tmp/blob"; then
+      echo "pre-commit: cannot read staged blob: $zf" >&2
+      failed=1
+      continue
+    fi
+    case "$zf" in
+      *.zon) zon_flag=--zon ;;
+      *) zon_flag= ;;
+    esac
+    if ! "$zig_bin" fmt --stdin --check $zon_flag <"$tmp/blob" >/dev/null; then
+      echo "pre-commit: staged file is not zig fmt clean: $zf" >&2
+      failed=1
+    fi
+  done <"$tmp/zig"
+  [ "$failed" -eq 0 ] || exit 1
 fi
-set +f
-IFS="$OLD_IFS"
 
 # 4. Block workaround/rationalization comments in added lines (ignoring double, single, and backtick string literals)
 if git diff --cached -U0 -- ':!.githooks/*' \

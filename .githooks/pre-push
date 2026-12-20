@@ -4,54 +4,96 @@ set -eu
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# 1. Reject tracked build cache or vendored package directories.
-bad_tracked="$(git ls-files -- .zig-cache zig-out zig-pkg | head -n 1 || true)"
-if [ -n "$bad_tracked" ]; then
-  echo "pre-push: tracked cache/package artifact found: $bad_tracked" >&2
-  exit 1
-fi
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
 
-# 2. Verify Zig formatting on committed snapshots being pushed, full audit suite, and freestanding WASM build.
 zig_bin="${ZIG_BIN:-zig}"
 if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
   exit 1
 fi
+want="$(sed -n 's/^[[:space:]]*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)"
+have="$("$zig_bin" version)"
+if [ -n "$want" ] && [ "$have" != "$want" ]; then
+  echo "pre-push: audit requires Zig $want, found $have (set ZIG_BIN)" >&2
+  exit 1
+fi
 
+# 1. Collect the commits being pushed; ref deletions push nothing.
 zero_oid="0000000000000000000000000000000000000000"
-targets=""
+: >"$tmp/tips"
 if [ ! -t 0 ]; then
   while read -r local_ref local_sha remote_ref remote_sha; do
     [ -z "${local_sha:-}" ] && continue
-    [ "$local_sha" = "$zero_oid" ] && continue
-    targets="$targets $local_sha:$remote_sha"
+    case "$local_sha" in
+      *[!0]*) ;;
+      *) continue ;;
+    esac
+    git rev-parse --verify --quiet "$local_sha^{commit}" >>"$tmp/tips" || {
+      echo "pre-push: $local_ref does not name a commit" >&2
+      exit 1
+    }
   done
+else
+  git rev-parse --verify HEAD >"$tmp/tips"
 fi
-if [ -z "$targets" ]; then
-  targets="HEAD:$zero_oid"
-fi
+[ -s "$tmp/tips" ] || exit 0
+sort -u "$tmp/tips" >"$tmp/commits"
 
-for pair in $targets; do
-  local_sha="${pair%%:*}"
-  remote_sha="${pair#*:}"
-  if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_oid" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
-    base_ref="$remote_sha"
-  else
-    base_ref="$(git merge-base "$local_sha" origin/main 2>/dev/null || echo "$local_sha")"
+# 2. Check every pushed snapshot: no tracked caches, and every Zig/ZON blob is zig fmt clean.
+# Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
+failed=0
+while IFS= read -r commit; do
+  git -c core.quotePath=false ls-tree -r -z --name-only "$commit" >"$tmp/tree"
+  tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/names"
+  if grep -q "$(printf '\001')" "$tmp/names"; then
+    echo "pre-push: $commit tracks a path containing a newline or control byte" >&2
+    failed=1
+    continue
   fi
-  git -c core.quotePath=false diff --name-only -z --diff-filter=ACMR "$base_ref" "$local_sha" -- '*.zig' \
-    | while IFS= read -r -d '' zf; do
-        [ -z "$zf" ] && continue
-        git cat-file blob "$local_sha:$zf" | "$zig_bin" fmt --stdin --check >/dev/null
-      done
-done
+  while IFS= read -r path; do
+    case "$path" in
+      .zig-cache/*|*/.zig-cache/*|zig-out/*|*/zig-out/*|zig-pkg/*|*/zig-pkg/*)
+        echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
+        failed=1
+        continue
+        ;;
+      *.zig) zon_flag= ;;
+      *.zon) zon_flag=--zon ;;
+      *) continue ;;
+    esac
+    if ! git cat-file blob "$commit:$path" >"$tmp/blob"; then
+      echo "pre-push: cannot read $commit:$path" >&2
+      failed=1
+      continue
+    fi
+    if ! "$zig_bin" fmt --stdin --check $zon_flag <"$tmp/blob" >/dev/null; then
+      echo "pre-push: not zig fmt clean in $commit: $path" >&2
+      failed=1
+    fi
+  done <"$tmp/names"
+done <"$tmp/commits"
+[ "$failed" -eq 0 ] || exit 1
 
+# 3. The build checks below read the working tree, so it must be the pushed revision.
+head="$(git rev-parse --verify HEAD)"
+if [ "$(wc -l <"$tmp/commits")" -ne 1 ] || [ "$(cat "$tmp/commits")" != "$head" ]; then
+  echo "pre-push: push one revision at a time from a checkout of it (HEAD is $head)" >&2
+  exit 1
+fi
+if ! git diff --quiet HEAD --; then
+  echo "pre-push: tracked changes differ from the pushed revision; commit or stash them" >&2
+  exit 1
+fi
+
+# 4. Full audit suite and freestanding WASM build.
 if [ -f "build.zig" ]; then
   "$zig_bin" build audit -j2 --summary all
   "$zig_bin" build wasm
 fi
 
-# 3. Run cross-layer Zig <-> WASM <-> JS contract & parity test when present.
+# 5. Run cross-layer Zig <-> WASM <-> JS contract & parity test when present.
 if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
   node tests/web_parity.mjs
 fi

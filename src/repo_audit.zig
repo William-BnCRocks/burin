@@ -178,17 +178,41 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, rel_path, "hosts/burin_desktop_image_atlas.h")) return "zig build test-linux-wayland-image + test-win32-image + ci: macos-objc";
     if (std.mem.eql(u8, rel_path, "hosts/linux/burin_wayland_image_test.c")) return "zig build test-linux-wayland-image";
     if (std.mem.eql(u8, rel_path, "hosts/windows/burin_win32_image_test.c")) return "zig build test-win32-image";
-    if (std.mem.startsWith(u8, rel_path, "hosts/windows/")) return "zig build audit (win32-c11)";
+    if (std.mem.startsWith(u8, rel_path, "hosts/windows/") or std.mem.startsWith(u8, rel_path, "hosts/linux/")) return mapDesktopHost(rel_path);
     if (std.mem.eql(u8, rel_path, "hosts/apple_live.h") or std.mem.eql(u8, rel_path, "hosts/apple_live.m")) return "bash tests/apple_live.sh mac pilot";
     if (std.mem.eql(u8, rel_path, "hosts/apple_component_fonts.h") or
         std.mem.eql(u8, rel_path, "hosts/apple_component_snapshot.h") or std.mem.eql(u8, rel_path, "hosts/apple_component_commands.h")) return "ci: macos-objc + ios-simulator-objc";
     if (std.mem.eql(u8, rel_path, "hosts/ios/burin_ios_fb_test.c")) return "zig build audit (ios-fb-test)";
     if (std.mem.startsWith(u8, rel_path, "hosts/ios/")) return "ci: ios-simulator-objc";
     if (std.mem.startsWith(u8, rel_path, "hosts/macos/")) return "ci: macos-objc";
-    if (std.mem.startsWith(u8, rel_path, "hosts/linux/")) return "zig build audit (linux-wayland-c11)";
     if (std.mem.startsWith(u8, rel_path, "hosts/android/")) return "ci: android-jni-kotlin";
     if (std.mem.startsWith(u8, rel_path, "shaders/")) return "zig build shader-parity";
     if (std.mem.startsWith(u8, rel_path, "blueprints/")) return "zig build test-blueprints";
+    return null;
+}
+
+/// Desktop C hosts map to the check that compiles them; a new file stays unmapped until registered.
+fn mapDesktopHost(rel_path: []const u8) ?[]const u8 {
+    const table = [_]struct { []const u8, []const u8 }{
+        .{ "hosts/linux/burin_wayland.c", "zig build audit (linux-wayland-c11 + linux-sep-tu)" },
+        .{ "hosts/linux/burin_linux_host.h", "zig build audit (linux-wayland-c11 + linux-sep-tu) + test-linux-tray" },
+        .{ "hosts/linux/burin_linux_tray.c", "zig build audit (linux-sep-tu) + test-linux-tray" },
+        .{ "hosts/linux/burin_linux_tray_test.c", "zig build test-linux-tray" },
+        .{ "hosts/linux/burin_wayland_test.c", "zig build test-linux-wayland" },
+        .{ "hosts/linux/burin_components_gtk.c", "ci: gtk-components" },
+        .{ "hosts/linux/burin_gtk_fonts.h", "ci: gtk-components" },
+        .{ "hosts/windows/burin_win32.c", "zig build audit (win32-c11)" },
+        .{ "hosts/windows/burin_win32_host.c", "zig build audit (win32-embed + win32-sep-tu)" },
+        .{ "hosts/windows/burin_win32_tray.c", "zig build audit (win32-sep-tu)" },
+        .{ "hosts/windows/burin_win32_internal.h", "zig build audit (win32-embed + win32-sep-tu)" },
+        .{ "hosts/windows/burin_win32_uia.c", "zig build audit (win32-sep-tu + win32-c-self-test)" },
+        .{ "hosts/windows/burin_d3d12_etch_demo.c", "zig build win32-d3d12-etch-demo" },
+        .{ "hosts/windows/burin_components.c", "ci: win32-components" },
+        .{ "hosts/windows/burin_windows_fonts.h", "ci: win32-components" },
+    };
+    for (table) |entry| {
+        if (std.mem.eql(u8, rel_path, entry[0])) return entry[1];
+    }
     return null;
 }
 
@@ -808,7 +832,7 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build audit (ios-fb-test)", mapPathToTarget("hosts/ios/burin_ios_fb_test.c").?);
     try std.testing.expectEqualStrings("ci: ios-simulator-objc", mapPathToTarget("hosts/ios/burin_ios.m").?);
     try std.testing.expectEqualStrings("ci: macos-objc", mapPathToTarget("hosts/macos/burin_macos.m").?);
-    try std.testing.expectEqualStrings("zig build audit (linux-wayland-c11)", mapPathToTarget("hosts/linux/burin_wayland.c").?);
+    try std.testing.expectEqualStrings("zig build audit (linux-wayland-c11 + linux-sep-tu)", mapPathToTarget("hosts/linux/burin_wayland.c").?);
     try std.testing.expectEqualStrings(
         "zig build test-linux-wayland-image + test-win32-image + ci: macos-objc",
         mapPathToTarget("hosts/burin_desktop_image_atlas.h").?,
@@ -817,4 +841,15 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build test-win32-image", mapPathToTarget("hosts/windows/burin_win32_image_test.c").?);
     try std.testing.expectEqualStrings("ci: macos-objc", mapPathToTarget("hosts/macos/burin_macos_image_test.m").?);
     try std.testing.expect(mapPathToTarget("src/unregistered_new_file.zig") == null);
+}
+
+test "desktop component adapters map to the checks that compile them" {
+    try std.testing.expectEqualStrings("ci: gtk-components", mapPathToTarget("hosts/linux/burin_components_gtk.c").?);
+    try std.testing.expectEqualStrings("ci: gtk-components", mapPathToTarget("hosts/linux/burin_gtk_fonts.h").?);
+    try std.testing.expectEqualStrings("ci: win32-components", mapPathToTarget("hosts/windows/burin_components.c").?);
+    try std.testing.expectEqualStrings("ci: win32-components", mapPathToTarget("hosts/windows/burin_windows_fonts.h").?);
+    try std.testing.expectEqualStrings("zig build audit (win32-c11)", mapPathToTarget("hosts/windows/burin_win32.c").?);
+    try std.testing.expectEqualStrings("zig build test-linux-tray", mapPathToTarget("hosts/linux/burin_linux_tray_test.c").?);
+    try std.testing.expect(mapPathToTarget("hosts/linux/burin_new_adapter.c") == null);
+    try std.testing.expect(mapPathToTarget("hosts/windows/burin_new_adapter.c") == null);
 }
