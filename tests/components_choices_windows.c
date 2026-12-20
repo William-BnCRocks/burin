@@ -13,9 +13,19 @@ static int select_option(uint32_t id, uint32_t index) {
     return !reject && burin_ui_select(id, index);
 }
 
+static unsigned saved_notes;
+static int observe_edit(uint32_t id, const char *text, uint32_t length) {
+    assert(id == 4 && length == 5 && !memcmp(text, "draft", 5));
+    int accepted = burin_ui_edit(id, text, length);
+    if (accepted) ++saved_notes;
+    return accepted;
+}
+
+#define burin_ui_edit observe_edit
 #define burin_ui_select select_option
 #include "../hosts/windows/burin_components.c"
 #undef burin_ui_select
+#undef burin_ui_edit
 
 static void effect(void *context, int action, const char *path, const char *body) {
     assert(context == &submissions && action == 3 && !strcmp(path, "/save"));
@@ -60,7 +70,14 @@ int main(void) {
     assert(!IsWindowEnabled(empty) && SendMessageW(empty, CB_GETCOUNT, 0, 0) == 0);
     assert(GetNextDlgTabItem(h, check, FALSE) == combo);
     assert(GetNextDlgTabItem(h, combo, FALSE) == note);
-    assert(SetWindowTextW(note, L"draft"));
+    // WM_SETTEXT skips EN_CHANGE for multiline edits. Exercise the native
+    // edit notification and check the save before any projection changes.
+    SetFocus(note);
+    assert(GetFocus() == note);
+    SendMessageW(note, EM_REPLACESEL, TRUE, (LPARAM)L"draft");
+    caption(note, L"draft");
+    assert(saved_notes == 1 && "note edit did not reach the model");
+    SendMessageW(note, EM_SETSEL, 1, 4);
     SendMessageW(check, BM_CLICK, 0, 0);
     assert(command_target(v, 1) == check && !SendMessageW(check, BM_GETCHECK, 0, 0));
     assert(command_target(v, 2) == combo && !edits);
@@ -79,16 +96,23 @@ int main(void) {
     SetFocus(combo);
     SendMessageW(combo, WM_KEYDOWN, VK_UP, 0);
     assert(edits == 2 && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0);
+    assert(command_target(v, 4) == note);
+    caption(note, L"draft");
     assert(MoveWindow(h, 0, 0, px(v, 760), px(v, 600), TRUE));
     assert(command_target(v, 2) == combo && GetFocus() == combo && edits == 2);
     assert(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0);
+    assert(!command_target(v, 3) && !IsWindow(empty));
+    assert(command_target(v, 4) == note && IsWindowVisible(note));
     caption(command_target(v, 4), L"draft");
+    DWORD start, end;
+    SendMessageW(note, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    assert(start == 1 && end == 4);
     SendMessageW(command_target(v, 5), BM_CLICK, 0, 0);
     assert(submissions == 1);
     SendMessageW(command_target(v, 6), BM_CLICK, 0, 0);
     assert(!IsWindow(combo));
     notify(h, combo, id);
-    assert(edits == 2 && submissions == 1);
+    assert(edits == 2 && submissions == 1 && saved_notes == 1);
     assert(DestroyWindow(parent));
     return 0;
 }
