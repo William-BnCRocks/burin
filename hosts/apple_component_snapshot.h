@@ -160,7 +160,7 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
     __weak BurinScroll *_viewport;
     BurinScroll *_scroll;
     BurinView *_document;
-    NSMutableArray<BurinView *> *_slots;
+    NSMutableArray<BurinView *> *_slots, *_suppressed;
     NSMutableData *_tracks;
     NSMutableDictionary<NSNumber *, NSNumber *> *_fieldInsets;
     uint16_t _lineAlignment;
@@ -261,10 +261,16 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
 #if TARGET_OS_IOS
     // A native stack can contain a wrapping flow with its own height
     // constraint. Update it at this width before measuring the stack.
-    if (width > 0 && slot.bounds.size.width != width) {
-        CGRect frame = slot.frame;
-        frame.size.width = width;
-        slot.frame = frame;
+    if (width > 0) {
+        if (slot.bounds.size.width != width) {
+            CGRect frame = slot.frame;
+            frame.size.width = width;
+            slot.frame = frame;
+        } else {
+            // A child can wrap and change the stack's required height
+            // without changing the stack's own width.
+            [slot setNeedsLayout];
+        }
         [slot layoutIfNeeded];
     }
     CGSize size = [slot systemLayoutSizeFittingSize:CGSizeMake(MAX(0, width), 0)
@@ -289,6 +295,24 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
         CGFloat slack = height - frame.size.height;
         frame.origin.y += _lineAlignment == 1 ? slack / 2 : slack;
         _slots[i].frame = frame;
+    }
+}
+
+// A zero-width slot still paints its native content, and a nested flow
+// keeps the frames it placed last. Hide slots while the row has no room,
+// then show only those this row hid.
+- (void)suppress:(BOOL)suppress {
+    if (suppress == (_suppressed != nil)) return;
+    if (!suppress) {
+        for (BurinView *slot in _suppressed) slot.hidden = NO;
+        _suppressed = nil;
+        return;
+    }
+    _suppressed = [NSMutableArray array];
+    for (BurinView *slot in _slots) {
+        if (slot.hidden) continue;
+        slot.hidden = YES;
+        [_suppressed addObject:slot];
     }
 }
 
@@ -342,22 +366,38 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
             }
         }
     }
+    // A zero width requests the natural size. A positive width can
+    // leave no content space after padding. Stack those slots in bounds.
+    BOOL empty = width > 0 && inner == 0;
+    CGFloat left = empty ? width / 2 : _padding;
+    if (place) [self suppress:wrap && empty];
     NSUInteger first = 0;
     CGFloat lineWidth = 0, lineHeight = 0, lineTop = _padding;
     CGFloat cross = 0, extent = gap + 2 * _padding;
     for (NSUInteger i = 0; i < count; ++i) {
         extent += sizes[i];
         if (wrap) {
-            CGFloat itemWidth = inner ? MIN(inner, sizes[i]) : sizes[i];
-            if (inner && lineWidth && lineWidth + _gap + itemWidth > inner) {
+            CGFloat itemWidth = width > 0 ? MIN(inner, sizes[i]) : sizes[i];
+            if ((empty && i > first) || (inner && lineWidth && lineWidth + _gap + itemWidth > inner)) {
                 if (place && _lineAlignment) [self alignFrom:first to:i height:lineHeight];
                 first = i;
                 lineTop += lineHeight + _gap;
                 lineHeight = lineWidth = 0;
             }
-            CGFloat itemHeight = Measure(_slots[i], itemWidth).height;
+            BurinView *slot = _slots[i];
+            CGFloat itemHeight;
+            if (empty) {
+                // Measure needs a positive width to reflow native labels.
+                // Use the same height as the first point of usable space.
+                // A sizing pass must not leave that temporary width behind.
+                CGRect previous = slot.frame;
+                itemHeight = Measure(slot, 1).height;
+                if (!place) slot.frame = previous;
+            } else {
+                itemHeight = Measure(slot, itemWidth).height;
+            }
             if (lineWidth) lineWidth += _gap;
-            if (place) _slots[i].frame = CGRectMake(_padding + lineWidth, lineTop, itemWidth, itemHeight);
+            if (place) slot.frame = CGRectMake(left + lineWidth, lineTop, itemWidth, itemHeight);
             lineWidth += itemWidth;
             lineHeight = MAX(lineHeight, itemHeight);
             cross = lineTop - _padding + lineHeight;

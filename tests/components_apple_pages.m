@@ -787,6 +787,102 @@ static BOOL CheckCappedRow(uint16_t limit, BOOL nested) {
     return YES;
 }
 
+// The outermost native view a flow placed for a control.
+static View *Slot(View *view) {
+    View *slot = view.superview;
+    while ([slot.superview isKindOfClass:[Stack class]]) slot = slot.superview;
+    return slot;
+}
+
+static BOOL Bounded(CGRect frame, CGSize size) {
+    return isfinite(frame.origin.x) && isfinite(frame.origin.y) && isfinite(frame.size.width) &&
+        isfinite(frame.size.height) && frame.size.width >= 0 && frame.size.height > 0 &&
+        CGRectGetMinX(frame) >= 0 && CGRectGetMinY(frame) >= 0 &&
+        CGRectGetMaxX(frame) <= size.width + 0.5 && CGRectGetMaxY(frame) <= size.height + 0.5;
+}
+
+// Cross the point where padding consumes all available width. Each link
+// gets a separate line and the submit button stays below the row. Restore
+// the same geometry on the way back, including inside a native column.
+static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = 360;
+    const uint16_t inset = 24, padding = 30, gap = 8;
+    const CGFloat edge = 2 * (inset + padding);
+    Push(BURIN_APP, "Example");
+    tree[0].padding = inset;
+    Push(BURIN_PAGE, "Account");
+    Push(BURIN_FORM, "");
+    if (nested) {
+        Push(BURIN_ROW, "");
+        Push(BURIN_COLUMN, "");
+    }
+    Push(BURIN_ROW, "");
+    tree[used - 1].padding = padding;
+    tree[used - 1].gap = gap;
+    if (groupLink) Push(BURIN_ROW, "");
+    Push(BURIN_LINK, "Help");
+    tree[used - 1].id = 6;
+    if (groupLink) Push(BURIN_END, "");
+    Push(BURIN_LINK, "Reset");
+    tree[used - 1].id = 7;
+    Push(BURIN_END, "");
+    if (nested) {
+        Push(BURIN_END, "");
+        Push(BURIN_END, "");
+    }
+    Push(BURIN_SUBMIT, "Sign in");
+    tree[used - 1].id = 5;
+    for (int i = 0; i < 3; ++i) Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 400)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 320, 400);
+    View *help = [host viewWithTag:6], *reset = [host viewWithTag:7], *submit = [host viewWithTag:5];
+    if (!help || !reset || !submit) return NO;
+    CGRect rows[3], firsts[3], seconds[3], submits[3];
+    const CGFloat widths[] = { 320, edge - 1, edge, edge + 1, edge, edge - 1, 320 };
+    for (NSUInteger i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        CGFloat width = widths[i], room = width - 2 * inset;
+        Resize(host, width, 400);
+        if ([host viewWithTag:6] != help || [host viewWithTag:7] != reset || [host viewWithTag:5] != submit ||
+            host.bounds.size.width != width) return NO;
+        View *first = groupLink ? Slot(help).superview : Slot(help);
+        View *second = Slot(reset), *row = first.superview;
+        if (!row || second.superview != row) return NO;
+        // A zero-width stack or flow must not paint its previous children.
+        if (first.hidden != (width <= edge) || second.hidden != (width <= edge)) return NO;
+        CGSize size = row.bounds.size;
+        CGRect one = first.frame, two = second.frame, placed = Placed(host, row), below = Placed(host, submit);
+        if (!isfinite(size.height) || !Bounded(one, size) || !Bounded(two, size) ||
+            CGRectGetMinY(below) < CGRectGetMaxY(placed) - 0.5 || !Inside(below, width)) return NO;
+        if (width > edge + 1) {
+            if (one.origin.y != two.origin.y || fabs(CGRectGetMinX(two) - CGRectGetMaxX(one) - gap) > 0.5 ||
+                size.width < CGRectGetMaxX(two) + padding - 0.5 || size.width > room + 0.5 ||
+                (!nested && fabs(size.width - room) > 0.5)) return NO;
+        } else {
+            CGFloat available = MAX(0, width - edge);
+            if (fabs(size.width - room) > 0.5 || fabs(one.size.width - available) > 0.01 ||
+                fabs(two.size.width - available) > 0.01 || fabs(CGRectGetMinY(two) - CGRectGetMaxY(one) - gap) > 0.5 ||
+                size.height < CGRectGetMaxY(two) + padding - 0.5) return NO;
+        }
+        if (i < 3) {
+            rows[i] = placed;
+            firsts[i] = one;
+            seconds[i] = two;
+            submits[i] = below;
+        } else if (i > 3 && (!CGRectEqualToRect(rows[6 - i], placed) || !CGRectEqualToRect(firsts[6 - i], one) ||
+                             !CGRectEqualToRect(seconds[6 - i], two) || !CGRectEqualToRect(submits[6 - i], below)))
+            return NO;
+    }
+    maxWidth = 0;
+    return YES;
+}
+
 #if TARGET_OS_IOS
 int BurinCheckComponentPages(UIView *stage) {
     pageStage = stage;
@@ -809,6 +905,8 @@ int main(void) {
         if (!CheckMaxWidth(0)) return 12;
         if (!CheckCappedRow(360, NO) || !CheckCappedRow(360, YES)) return 13;
         if (!CheckCappedRow(0, NO)) return 14;
+        if (!CheckPaddedRow(NO, NO) || !CheckPaddedRow(YES, NO) ||
+            !CheckPaddedRow(NO, YES) || !CheckPaddedRow(YES, YES)) return 15;
         return 0;
     }
 }
