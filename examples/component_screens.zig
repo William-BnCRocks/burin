@@ -246,6 +246,10 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
     var failures: usize = 0;
     var references: usize = 0;
     for (first..last) |i| {
+        // Keep completed screens on failure. Scope cleanup to this iteration
+        // so a later VisualRegression cannot close the array a second time.
+        errdefer if (report_file != null) finishReport(&file_writer.interface) catch {};
+
         const vp = try viewportFor(opt, i);
         var report = try studio.render(route, page, i, vp, pixels);
         report.width_override = opt.width;
@@ -296,15 +300,17 @@ fn run(io: std.Io, alloc: std.mem.Allocator, root: std.Io.Dir, opt: Options) !vo
         note("[component-screens] {f}\n", .{std.json.fmt(report, .{})});
         if (report_file != null) try file_writer.interface.print("{s}{f}\n", .{ if (i == first) "" else ",", std.json.fmt(report, .{}) });
     }
-    if (report_file != null) {
-        try file_writer.interface.writeAll("]\n");
-        try file_writer.interface.flush();
-    }
+    if (report_file != null) try finishReport(&file_writer.interface);
     const mode = if (references == 0) "capture only, no references" else if (failures == 0) "verified" else "FAILED";
     note("[component-screens] {s}: {d} screens, {d} references, {d} differences, {d} ms\n", .{
         mode, last - first, references, failures, elapsed(started, io),
     });
     if (failures != 0) return error.VisualRegression;
+}
+
+fn finishReport(writer: *std.Io.Writer) !void {
+    try writer.writeAll("]\n");
+    try writer.flush();
 }
 
 /// The selected preset, with only its logical width replaced by --width.
@@ -557,6 +563,23 @@ test "a missing reference fails before any output is written" {
     const after = try tmp.dir.readFileAlloc(io, "ref.png", gpa, .unlimited);
     defer gpa.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
+}
+
+test "capture failure preserves the error and leaves a valid empty report" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.FileNotFound, run(io, gpa, tmp.dir, .{
+        .profile = 12,
+        .output = "out",
+        .capture = "absent/capture.png",
+    }));
+    const json = try tmp.dir.readFileAlloc(io, "out/report.json", gpa, .unlimited);
+    defer gpa.free(json);
+    const parsed = try std.json.parseFromSlice([]const Screen, gpa, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(0, parsed.value.len);
 }
 
 test "a mismatch report names the files it wrote" {

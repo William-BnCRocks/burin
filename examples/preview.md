@@ -64,7 +64,8 @@ zig build test-screens-control -Dsluice=false
   action count, and SHA-256 digests of the
   pixels and of the published actions. `--out NEW_DIR` also writes
   `screen-N.png` and `report.json`, plus `expected-N.png` and `diff-N.png`
-  for a mismatch.
+  only when same-size images differ in pixel values. A semantic-only
+  failure or incompatible image dimensions produce neither comparison file.
 * With no reference the summary says `capture only`. `--expect` compares the
   pixels and dimensions of a PNG written by `--capture` or `--out`.
   Add `--expect-semantics HEX` with the earlier `semantics_sha256` to check
@@ -73,10 +74,10 @@ zig build test-screens-control -Dsluice=false
   When both outputs are requested, `png` in the report names the file inside
   the output directory. Create references on the machine that checks them.
   `-Doptimize=ReleaseFast` speeds up a full sweep.
-* Every published action must have a unique ID and a label, lie inside a
-  usable pane and own the hit at its center. Declared web fonts and images
-  are not loaded, so text uses the built-in faces and images show their
-  descriptions.
+* Every published action must lie inside a usable pane and have a unique
+  ID and a label. Only enabled actions must own the hit at their center.
+  Declared web fonts and images are not loaded, so text uses the built-in
+  faces and images show their descriptions.
 * `test-screens-control` captures one app and checks that the capture matches
   itself in a new process, but not another app, an unknown route or a wrong
   action digest.
