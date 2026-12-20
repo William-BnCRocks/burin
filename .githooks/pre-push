@@ -113,10 +113,21 @@ verify() (
   fi
 )
 
+require_empty_leaf() {
+  if [ -L "$1" ] || [ -e "$1" ]; then
+    echo "pre-push: conflicting snapshot path $2" >&2
+    exit 1
+  fi
+}
+
 snapshot() ( # commit dir
   umask 022
   git -c core.quotePath=false ls-tree -r -z --full-tree "$1" >"$tmp/tree"
   tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/entries"
+  # Reserve every real parent, including parents needed only by symlinks.
+  # Defer gitlink leaves so they cannot double as parent directories.
+  : >"$tmp/gitlinks"
+  : >"$tmp/links"
   while IFS= read -r entry; do
     meta="${entry%%"$tab"*}"
     path="${entry#*"$tab"}"
@@ -128,28 +139,53 @@ snapshot() ( # commit dir
         echo "pre-push: unsafe tree path $path" >&2
         exit 1
         ;;
-      */*/*/) [ -d "${dest%/*}" ] || mkdir -p "${dest%/*}" ;;
-    esac
-    case "$mode" in
-      100644 | 100755)
-        git cat-file blob "$oid" >"$dest"
-        [ "$mode" = 100644 ] || chmod 755 "$dest"
-        ;;
-      120000)
-        # Command substitution normally strips trailing newlines from a target.
-        target="$(git cat-file blob "$oid" && printf .)"
-        if ! ln -s -- "${target%.}" "$dest"; then
-          echo "pre-push: cannot create symlink $path in the snapshot" >&2
+      */*/*/)
+        if [ ! -d "${dest%/*}" ] && ! mkdir -p "${dest%/*}"; then
+          echo "pre-push: cannot create snapshot parent for $path" >&2
           exit 1
         fi
         ;;
-      160000) mkdir -p "$dest" ;;
+    esac
+    case "$mode" in
+      100644 | 100755)
+        require_empty_leaf "$dest" "$path"
+        if ! git cat-file blob "$oid" >"$dest"; then
+          echo "pre-push: cannot write snapshot file $path" >&2
+          exit 1
+        fi
+        [ "$mode" = 100644 ] || chmod 755 "$dest"
+        ;;
+      120000) printf '%s\n' "$entry" >>"$tmp/links" ;;
+      160000) printf '%s\n' "$path" >>"$tmp/gitlinks" ;;
       *)
         echo "pre-push: unsupported tree entry $mode $path" >&2
         exit 1
         ;;
     esac
   done <"$tmp/entries"
+
+  while IFS= read -r path; do
+    require_empty_leaf "$2/$path" "$path"
+    mkdir "$2/$path"
+  done <"$tmp/gitlinks"
+
+  # All parents now exist as real directories. Never create files or
+  # directories after this point, and never let ln treat a leaf as a directory.
+  while IFS= read -r entry; do
+    meta="${entry%%"$tab"*}"
+    path="${entry#*"$tab"}"
+    dest="$2/$path"
+    require_empty_leaf "$dest" "$path"
+    # Preserve trailing newlines in the target through command substitution.
+    if ! target="$(git cat-file blob "${meta##* }" && printf .)"; then
+      echo "pre-push: cannot read symlink target for $path" >&2
+      exit 1
+    fi
+    if ! ln -s -- "${target%.}" "$dest"; then
+      echo "pre-push: cannot create symlink $path in the snapshot" >&2
+      exit 1
+    fi
+  done <"$tmp/links"
 )
 
 while IFS= read -r commit; do

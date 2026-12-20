@@ -108,6 +108,11 @@ same_tree() ( # commit dir: raw committed bytes, modes and symlinks, nothing els
     mode=${meta%% *} oid=${meta##* } f="$2/$path"
     n=$((n + 1))
     case $mode in
+      160000)
+        [ -d "$f" ] && [ ! -L "$f" ] && [ -z "$(ls -A "$f")" ] || exit 1
+        n=$((n - 1)) # find below counts only files and symlinks
+        continue
+        ;;
       120000)
         [ -L "$f" ] || exit 1
         # BSD and GNU readlink differ when a target already ends in a newline.
@@ -336,8 +341,14 @@ fixture gitlink
 git update-index --add --cacheinfo 160000 "$(git rev-parse HEAD)" "module name.zig"
 expect pass "staged gitlink needs no formatter" env ZIG_BIN="$tmp/no-zig" git hook run pre-commit
 expect pass "tracked gitlink skips formatting" tracked
+git commit -q --no-verify -m gitlink
+expect pass "gitlink materializes as an empty directory" push main
+built_commit main
 
 fixture links
+mkdir -p "only links/nested"
+ln -s ../../build.zig "only links/nested/a${tab}link"
+ln -s missing "only links/dangling"
 ln -s "dir with space/a.zig" "linked file.zig"
 ln -s build.zig.zon linked.zon
 git add -A
@@ -345,6 +356,7 @@ rm linked.zon
 printf '.{.a=1}\n' >linked.zon
 expect pass "staged Zig and ZON symlinks despite a regular working file" git hook run pre-commit
 git commit -q --no-verify -m links
+git repack -adq
 expect pass "tracked symlink targets skip formatting" tracked
 expect pass "pushed symlinks survive in the snapshot" push main
 built_commit main
@@ -355,6 +367,20 @@ rm "executable file.zig"
 ln -s build.zig "executable file.zig"
 expect fail "staged executable Zig despite a working symlink" commit executable
 says "executable file.zig"
+
+# Exercise duplicate leaf types directly in the fixture, without checking
+# out or transferring the conflicting tree. Both names are simple leaves.
+check_conflict() {
+  printf 'HEAD %s refs/heads/main %s\n' "$1" "$(git rev-parse HEAD)" | "$hooks/pre-push"
+}
+link_oid=$(printf missing | git hash-object -w --stdin)
+for other in "160000 commit $(git rev-parse HEAD)" "120000 blob $link_oid"; do
+  tree=$(printf '%s\toccupied\n120000 blob %s\toccupied\n' "$other" "$link_oid" | git mktree)
+  conflict=$(git commit-tree -p HEAD -m conflict "$tree")
+  expect fail "reject occupied symlink leaf beside ${other%% *}" check_conflict "$conflict"
+  says "conflicting snapshot path occupied"
+  builds 0
+done
 
 # pre-push
 fixture push
