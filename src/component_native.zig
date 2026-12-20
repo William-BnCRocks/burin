@@ -665,15 +665,20 @@ const Frame = struct {
             .link => |v| v.label,
             else => unreachable,
         };
+        // Selects cycle options on activation. Edits accept only option
+        // values, so they claim a choice rather than free-text set_value.
         const caps: u16 = switch (node) {
             .textarea, .input => Item.DEFAULT_UI_INPUT_CAPS,
             .link => Item.DEFAULT_UI_LINK_CAPS,
+            .checkbox => Item.DEFAULT_UI_TOGGLE_CAPS,
+            .select => Item.DEFAULT_UI_BUTTON_CAPS | Item.CAP_SELECT,
             else => Item.DEFAULT_UI_BUTTON_CAPS,
         };
+        const checked = node == .checkbox and self.state.fieldValue(node).len > 0;
         const value = switch (node) {
             .textarea => |f| if (self.state.fieldValue(node).len == 0) f.placeholder else self.state.fieldValue(node),
             .input => |f| if (f.kind == .password and self.state.fieldValue(node).len != 0) "********" else self.state.fieldValue(node),
-            .checkbox => if (self.state.fieldValue(node).len > 0) "[x]" else "[ ]",
+            .checkbox => if (checked) "[x]" else "[ ]",
             .select => |f| blk: {
                 for (f.options) |o| if (std.mem.eql(u8, o.value, self.state.fieldValue(node))) break :blk o.label;
                 break :blk "";
@@ -694,7 +699,7 @@ const Frame = struct {
         if (self.paint and self.visible(top, bounds.height)) {
             const r: Rect = .{ x, top, w, bounds.height };
             try self.decorate(r, s, id);
-            if (id != 0 and try self.target(id, label, caps, r)) {
+            if (id != 0 and try self.target(id, label, caps, checked, r)) {
                 self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
@@ -769,7 +774,7 @@ const Frame = struct {
         return h;
     }
 
-    fn target(self: *Frame, id: u32, label: Text, caps: u16, r: Rect) !bool {
+    fn target(self: *Frame, id: u32, label: Text, caps: u16, checked: bool, r: Rect) !bool {
         const hit = kit.intersectRects(self.clip, r);
         if (hit[2] <= 0 or hit[3] <= 0) return false;
         if (self.count == self.items.len) return error.TooManyActions;
@@ -777,6 +782,7 @@ const Frame = struct {
         while (end > 0 and end < label.len and label[end] & 0xc0 == 0x80) end -= 1;
         if (id == self.state.focus) self.next.focus_visible = hit[3] >= r[3] - 0.01;
         self.items[self.count] = Item.initWithCaps(id, label[0..end], caps, true, hit);
+        self.items[self.count].checked = checked;
         self.count += 1;
         return true;
     }
@@ -2182,4 +2188,86 @@ test "opt-in app name uses ordinary text before full-width navigation" {
     try t.expectEqual(72, nav[1]);
     try t.expectEqual(0, nav[0]);
     try t.expectEqual(nav[1] + nav[3], actions.findById(2).?.rect[1]);
+}
+
+test "typed choice actions publish their real checked state and capabilities" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const toggle_caps = Item.DEFAULT_UI_TOGGLE_CAPS;
+    const select_caps = Item.DEFAULT_UI_BUTTON_CAPS | Item.CAP_SELECT;
+    const app: ui.App = .{ .name = "Choices", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }}, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{.{ .form = .{ .action = "/save", .children = &.{
+        .{ .checkbox = .{ .id = 1, .name = "a", .label = "A" } },
+        .{ .checkbox = .{ .id = 2, .name = "b", .label = "B", .value = "yes", .checked = true } },
+        .{ .select = .{ .id = 3, .name = "s", .label = "S", .options = &.{ .{ .value = "x", .label = "X" }, .{ .value = "y", .label = "Y" } } } },
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .checkbox = .{ .id = 4, .name = "w", .label = "Wide", .checked = true } }} }),
+        ui.arrange(.{ .scroll = true, .scroll_id = 9, .height = .{ .fixed = 90 } }, .{ .column = &.{
+            .{ .text = "Spacer" },
+            .{ .checkbox = .{ .id = 5, .name = "c", .label = "C" } },
+        } }),
+    } } }} }} };
+    try ui.validate(app);
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    var inbox: a11y.ActionInbox(8) = .{};
+    var log: a11y.ActionLog(8) = .{};
+    var state: ui.State = .{};
+    const wide = try viewport.ViewportMetrics.desktop(800, 2000, 1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(actions.findById(5).?.rect[3] < 44);
+    const geometry = [_]Rect{ actions.findById(1).?.rect, actions.findById(2).?.rect, actions.findById(3).?.rect };
+    const incarnation = actions.findById(1).?.node_incarnation;
+    const generation = actions.generation;
+    for ([_]u32{ 1, 2, 4, 5 }, [_]bool{ false, true, true, false }) |id, checked| {
+        const item = actions.findById(id).?;
+        try t.expectEqual(toggle_caps, item.capabilities_mask);
+        try t.expectEqual(checked, item.checked);
+        try t.expect(item.canFocus() and item.canInvoke());
+    }
+    // Activation cycles options; free text and toggling are not offered.
+    const select = actions.findById(3).?;
+    try t.expectEqual(select_caps, select.capabilities_mask);
+    try t.expect(!select.checked);
+
+    // Keyboard, pointer and replayed invocations all reach State.activate.
+    log.record(try actions.invokeById(1, .keyboard, &inbox));
+    const center = actions.findById(2).?.centerLogical();
+    log.record(try actions.invokeAtPoint(center[0], center[1], &inbox));
+    while (inbox.popValidated(&actions)) |inv| _ = try state.activate(app, inv.action_id);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(actions.findById(1).?.checked and !actions.findById(2).?.checked);
+    try t.expectEqual(2, actions.focused_action_id);
+    try t.expectEqual(incarnation, actions.findById(1).?.node_incarnation);
+    try t.expectEqual(generation, actions.generation);
+    for (geometry, 1..) |rect, id| try t.expectEqual(rect, actions.findById(@intCast(id)).?.rect);
+    log.rewind();
+    while (try log.replayNext(&inbox)) {}
+    while (inbox.popValidated(&actions)) |inv| _ = try state.activate(app, inv.action_id);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(!actions.findById(1).?.checked and actions.findById(2).?.checked);
+
+    // A clipped checkbox inside a scrolled port keeps its state.
+    _ = try state.activate(app, 5);
+    try t.expect(scrolls.scrollBy(9, 1e6));
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(actions.findById(5).?.checked and actions.findById(5).?.focused);
+    try t.expectEqual(44, actions.findById(5).?.rect[3]);
+    try t.expectEqual(toggle_caps, actions.findById(5).?.capabilities_mask);
+
+    // Hidden by width, then reshown with its edit intact.
+    _ = try state.activate(app, 4);
+    for ([_]f32{ 390, 800 }) |w| {
+        state.setViewportWidth(app, w);
+        b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        _ = try drawWithScroll(app, &state, try viewport.ViewportMetrics.desktop(w, 2000, 1), &b, &actions, &scrolls);
+        try t.expectEqual(w >= 600, actions.findById(4) != null);
+    }
+    try t.expect(!actions.findById(4).?.checked);
+    try t.expectEqual(toggle_caps, actions.findById(4).?.capabilities_mask);
 }
