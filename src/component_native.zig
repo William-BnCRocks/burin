@@ -508,10 +508,20 @@ const Frame = struct {
         self.track_index += slots;
         var focus_child: usize = 0;
         var offset: f32 = 0;
-        var h: f32 = if (summary) |head| try self.paragraph(head.label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
-        if (summary) |head| if (head.id != 0) {
-            h = try self.toggle(head, s, .{ x, y, w, @max(44, pad + h) }) - pad;
-        };
+        var h: f32 = 0;
+        if (summary) |head| {
+            const style = self.textStyle(s, role, overrides);
+            const line = style.lineHeightPx();
+            // Keep every wrapped line clear of the first-line chevron.
+            const gutter = if (head.id == 0) 0 else @min(inner / 3, line);
+            h = try self.paragraph(head.label, x + pad + gutter, y + pad, inner - gutter, style, s.alignment);
+            if (head.id != 0) {
+                if (self.paint and gutter > 0 and self.visible(y + pad, line)) {
+                    try self.chevron(x + pad, y + pad + line / 2, gutter, style.color, head.open);
+                }
+                h = try self.toggle(head, s, .{ x, y, w, @max(44, pad + h) }) - pad;
+            }
+        }
         var seen = summary != null;
         for (children, 0..) |child, i| {
             if (!self.groupChildVisible(child, mask, i)) {
@@ -730,6 +740,18 @@ const Frame = struct {
             self.reveal = top + bounds.height + 8 - self.clip[1] - self.clip[3];
         }
         return top - y + bounds.height;
+    }
+
+    fn chevron(self: *Frame, x: f32, cy: f32, gutter: f32, color: theme.Color, open: bool) !void {
+        const step = gutter / 8;
+        // Transpose the right-facing steps to point down when expanded.
+        for (0..5) |i| {
+            const along = dp(@intCast(i)) * step;
+            const inset = dp(@intCast(@min(i, 4 - i))) * step;
+            const dx = if (open) along else inset + step / 2;
+            const dy = if (open) inset + step / 2 else along;
+            try self.b.rect(x + dx, cy - 2.5 * step + dy, if (open) step else 2 * step, if (open) 2 * step else step, color, rgba(0), 0, 0);
+        }
     }
 
     // Publish a disclosure summary like any other control and return its height.
@@ -2300,6 +2322,49 @@ test "typed choice actions publish their real checked state and capabilities" {
     }
     try t.expect(!actions.findById(4).?.checked);
     try t.expectEqual(toggle_caps, actions.findById(4).?.capabilities_mask);
+}
+
+test "disclosure renders right and down chevrons beside the same wrapped label" {
+    const t = std.testing;
+    const foreground = 0x123456ff;
+    const app: ui.App = .{
+        .name = "Example",
+        .show_name = false,
+        .styles = &.{.{ .role = .disclosure, .style = .{ .foreground = foreground, .alignment = .end } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .disclosure = .{ .id = 1, .summary = "More details about this item", .children = &.{} } },
+        } }},
+    };
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    for ([_]bool{ false, true }) |open| {
+        if (open) _ = try state.activate(app, 1);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try draw(app, &state, try viewport.ViewportMetrics.desktop(150, 600, 1), &b, &actions);
+        var steps: [5]Rect = undefined;
+        var count: usize = 0;
+        var label_left: f32 = 150;
+        for (b.slice()) |inst| {
+            if (!std.mem.eql(f32, &inst.fill_rgba, &rgba(foreground))) continue;
+            if (inst.kind == @backingInt(@import("instance.zig").Kind.rect)) {
+                try t.expect(count < steps.len);
+                try t.expectEqual(0, inst.node_id);
+                steps[count] = inst.rect;
+                count += 1;
+            } else label_left = @min(label_left, inst.clip_rect[0]);
+        }
+        try t.expectEqual(steps.len, count);
+        try t.expect(label_left < 150);
+        for (steps) |r| try t.expect(r[2] > 0 and r[3] > 0 and r[0] + r[2] <= label_left);
+        const axis: usize = if (open) 1 else 0;
+        try t.expect(steps[2][axis] > steps[0][axis]);
+        try t.expectEqual(steps[0][axis], steps[4][axis]);
+        try t.expect(steps[0][1 - axis] < steps[4][1 - axis]);
+    }
 }
 
 test "identified disclosures publish a summary toggle and only open children" {
