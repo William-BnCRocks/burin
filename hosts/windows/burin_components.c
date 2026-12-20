@@ -14,6 +14,7 @@
 #include <wchar.h>
 #include "burin_components.h"
 #include "burin_disclosure.h"
+#include <oleacc.h>
 
 typedef void (*BurinEffect)(void *context, int action, const char *path, const char *body);
 
@@ -140,6 +141,21 @@ static WCHAR *choice_text(const char *bytes, size_t len) {
     return text;
 }
 
+// Native checkbox captions interpret & as a mnemonic. Keep the original
+// string for measurement and only escape the copy handed to BUTTON.
+static WCHAR *checkbox_caption(const WCHAR *text) {
+    size_t length = wcslen(text);
+    if (length > (SIZE_MAX / sizeof(WCHAR) - 1) / 2) return NULL;
+    WCHAR *caption = calloc(length * 2 + 1, sizeof *caption);
+    if (!caption) return NULL;
+    WCHAR *out = caption;
+    for (; *text; ++text) {
+        if (*text == L'&') *out++ = L'&';
+        *out++ = *text;
+    }
+    return caption;
+}
+
 static void copy_font_family(const char *family, WCHAR out[LF_FACESIZE]) {
     out[0] = 0;
     if (!family) return;
@@ -221,6 +237,37 @@ static Disclosure *button_disclosure(Item *it) {
     return it->disclosure;
 }
 
+// The BUTTON caption needs && for each literal &, but Windows can strip
+// just the first prefix from the accessible name. Annotate the original
+// text without changing the native checkbox role or requiring COM at startup.
+static void checkbox_name(HWND h, const WCHAR *name) {
+    HMODULE lib = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return;
+    __typeof__(&CoInitializeEx) init = (__typeof__(&CoInitializeEx))GetProcAddress(lib, "CoInitializeEx");
+    __typeof__(&CoCreateInstance) create = (__typeof__(&CoCreateInstance))GetProcAddress(lib, "CoCreateInstance");
+    __typeof__(&CoUninitialize) finish = (__typeof__(&CoUninitialize))GetProcAddress(lib, "CoUninitialize");
+    if (init && create && finish) {
+        // Respect a caller that has already selected a different apartment.
+        HRESULT result = init(NULL, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(result) || result == RPC_E_CHANGED_MODE) {
+            IAccPropServices *props = NULL;
+            if (SUCCEEDED(create(&CLSID_AccPropServices, NULL, CLSCTX_INPROC_SERVER,
+                                 &IID_IAccPropServices, (void **)&props))) {
+                const MSAAPROPID ids[] = {PROPID_ACC_NAME, Name_Property_GUID};
+                if (name) {
+                    for (unsigned i = 0; i < ARRAYSIZE(ids); ++i)
+                        props->lpVtbl->SetHwndPropStr(props, h, OBJID_CLIENT, CHILDID_SELF, ids[i], name);
+                } else {
+                    props->lpVtbl->ClearHwndProps(props, h, OBJID_CLIENT, CHILDID_SELF, ids, ARRAYSIZE(ids));
+                }
+                props->lpVtbl->Release(props);
+            }
+            if (SUCCEEDED(result)) finish();
+        }
+    }
+    FreeLibrary(lib);
+}
+
 static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Item *it = (Item *)GetWindowLongPtrW(h, GWLP_USERDATA);
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
@@ -234,6 +281,8 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(h, BM_CLICK, 0, 0);
         return 0;
     }
+    if (msg == WM_NCDESTROY && it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&'))
+        checkbox_name(h, NULL);
     if (msg == WM_NCDESTROY && it->disclosure) {
         Disclosure *d = it->disclosure;
         it->disclosure = NULL;
@@ -409,7 +458,7 @@ static BOOL matches_value(HWND h, const WCHAR *value) {
 
 // Fields retain their native selection and undo state across navigation.
 // Action controls are reused only within the same page.
-static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value) {
+static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value, const WCHAR *caption) {
     if (!value && (!it->s.id || (previous->page && (!v->page || wcscmp(previous->page, v->page)))))
         return FALSE;
     for (unsigned i = 0; i < previous->count; ++i) {
@@ -441,7 +490,13 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
         }
         it->font = old->font;
         // WM_SETTEXT synchronously re-enters control_proc through the new item.
-        if (!value && it->choice != BURIN_SELECT && wcscmp(old->text, it->text)) SetWindowTextW(h, it->text);
+        if (caption && wcscmp(old->text, it->text)) {
+            SetWindowTextW(h, caption);
+            if (it->choice == BURIN_CHECKBOX) {
+                if (wcschr(it->text, L'&')) checkbox_name(h, it->text);
+                else if (wcschr(old->text, L'&')) checkbox_name(h, NULL);
+            }
+        }
         old->control = NULL;
         old->font = NULL;
         SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -539,11 +594,20 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
             style |= BS_CHECKBOX | BS_MULTILINE | BS_NOTIFY |
                 (s.align == 1 ? BS_CENTER : s.align == 2 ? BS_RIGHT : BS_LEFT);
         } else style |= BS_OWNERDRAW | BS_NOTIFY;
-        if (!reuse_control(v, previous, it, NULL)) {
-            it->control = widget(v, it, kind, it->label ? NULL : it->text, style);
+        WCHAR *escaped = NULL;
+        if (it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&')) {
+            escaped = checkbox_caption(it->text);
+            if (!escaped) return FALSE;
+        }
+        const WCHAR *caption = it->label ? NULL : (escaped ? escaped : it->text);
+        BOOL reused = reuse_control(v, previous, it, NULL, caption);
+        if (!reused) it->control = widget(v, it, kind, caption, style);
+        free(escaped);
+        if (!reused) {
             if (!it->control) return FALSE;
             it->control_proc = (WNDPROC)SetWindowLongPtrW(it->control, GWLP_WNDPROC, (LONG_PTR)control_proc);
             if (!it->control_proc) return FALSE;
+            if (it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&')) checkbox_name(it->control, it->text);
         }
         if (it->choice == BURIN_SELECT) return populate_select(it, &choice);
         if (it->choice == BURIN_CHECKBOX)
@@ -557,7 +621,7 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
     if (s.role == BURIN_TEXTAREA) {
         WCHAR *value = wide(s.value, TRUE);
         if (!value) return FALSE;
-        if (reuse_control(v, previous, it, value)) {
+        if (reuse_control(v, previous, it, value, NULL)) {
             free(value);
             return TRUE;
         }
@@ -1719,9 +1783,9 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         button(v, it, draw);
         return TRUE;
     }
-    case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
+    case WM_CTLCOLORBTN: case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
         Item *it = current_item(v, (HWND)lp);
-        if (!it) break;
+        if (!it || (msg == WM_CTLCOLORBTN && it->choice != BURIN_CHECKBOX)) break;
         SetTextColor((HDC)wp, it->fg);
         SetBkColor((HDC)wp, it->bg);
         return (LRESULT)it->brush;

@@ -4,7 +4,10 @@
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *));
 
 static GtkWidget *controls[7];
+static GtkWidget *message;
 static void collect(GtkWidget *widget, gpointer data) {
+    if (GTK_IS_LABEL(widget) && gtk_style_context_has_class(gtk_widget_get_style_context(widget), GTK_STYLE_CLASS_ERROR))
+        message = widget;
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), "burin-id"));
     if (id && id < G_N_ELEMENTS(controls)) controls[id] = widget;
     if (GTK_IS_CONTAINER(widget)) gtk_container_foreach(GTK_CONTAINER(widget), collect, data);
@@ -42,7 +45,23 @@ int main(int argc, char **argv) {
     GList *labels = gtk_widget_list_mnemonic_labels(controls[2]);
     g_assert_nonnull(labels);
     g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(labels->data)), ==, "Sort: α");
+    PangoContext *context = gtk_widget_get_pango_context(labels->data);
+    g_assert_cmpstr(pango_font_description_get_family(pango_context_get_font_description(context)), ==, "DejaVu Sans Mono");
     g_list_free(labels);
+    // An invalid edit rolls back. A successful shortcut must clear its error.
+    g_assert_nonnull(message);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(controls[2]), -1);
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(controls[2])), ==, 1);
+    g_assert_true(gtk_widget_get_visible(message));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(message)), ==, "Could not save the choice.");
+    GdkEventKey key = { .type = GDK_KEY_PRESS, .window = gtk_widget_get_window(window),
+        .keyval = GDK_KEY_j, .state = GDK_CONTROL_MASK };
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(window, "key-press-event", &key, &handled);
+    g_assert_true(handled);
+    g_assert_cmpint(gtk_combo_box_get_active(GTK_COMBO_BOX(controls[2])), ==, 0);
+    g_assert_false(gtk_widget_get_visible(message));
+    gtk_combo_box_set_active(GTK_COMBO_BOX(controls[2]), 1);
     GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(controls[4]));
     gtk_text_buffer_set_text(buffer, "draft", -1);
     gtk_widget_grab_focus(controls[1]);

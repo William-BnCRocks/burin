@@ -527,7 +527,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
             _refusedWidth = 0;
         }
         if ([_snapshot choice:identity] || [_snapshot disclosureState:identity]) {
+            NSResponder *first = self.window.firstResponder;
+            BOOL keyboard = [first isKindOfClass:NSButton.class] && [(NSButton *)first tag] == identity &&
+                [(NSButton *)first isDescendantOf:_root];
             [self reprojectKeepingHiddenFocus:NO];
+            if (keyboard) {
+                NSButton *button = (NSButton *)[_root viewWithTag:identity];
+                if ([button isKindOfClass:NSButton.class] && button.enabled) [self.window makeFirstResponder:button];
+            }
         } else {
             [self render];
             [self restoreDrafts];

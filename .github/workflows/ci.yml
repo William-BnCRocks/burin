@@ -318,7 +318,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig build components "-Dcomponent-app=tests/components_choices.zig" -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix choices-out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_choices_windows.c choices-out/lib/burin-components.lib -luser32 -lgdi32 -o choices-test.exe
+          zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_choices_windows.c choices-out/lib/burin-components.lib -luser32 -lgdi32 -lole32 -loleacc -loleaut32 -luuid -o choices-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\choices-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

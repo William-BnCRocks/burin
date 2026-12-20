@@ -270,6 +270,16 @@ static GtkWidget *burin_gtk_label(const char *text, guint align) {
     return label;
 }
 
+static GtkWidget *burin_gtk_field_label(const char *text, guint align, const char *font_family) {
+    GtkWidget *label = burin_gtk_label(text, align);
+    if (font_family) {
+        GString *css = g_string_new("* {");
+        burin_gtk_font_family(css, font_family);
+        burin_gtk_apply_css(label, css);
+    }
+    return label;
+}
+
 static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root);
 
 static void burin_gtk_sync_choice(GtkWidget *widget, GtkWidget *root, const BurinChoice *choice) {
@@ -314,7 +324,7 @@ static GtkWidget *burin_gtk_choice(GtkWidget *root, const BurinElement *e, const
         gtk_label_set_line_wrap_mode(label, PANGO_WRAP_WORD_CHAR);
     } else {
         outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
-        GtkWidget *label = burin_gtk_label(text, e->align);
+        GtkWidget *label = burin_gtk_field_label(text, e->align, font_family);
         widget = gtk_combo_box_text_new();
         gtk_label_set_mnemonic_widget(GTK_LABEL(label), widget);
         gtk_box_pack_start(GTK_BOX(outer), label, FALSE, TRUE, 0);
@@ -549,12 +559,7 @@ static void burin_editor_scroll_class_init(BurinEditorScrollClass *klass) {
 
 static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const char *font_family) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
-    GtkWidget *label = burin_gtk_label(e->text, e->align);
-    if (font_family) {
-        GString *css = g_string_new("* {");
-        burin_gtk_font_family(css, font_family);
-        burin_gtk_apply_css(label, css);
-    }
+    GtkWidget *label = burin_gtk_field_label(e->text, e->align, font_family);
     if (burin_ui_password(e->id)) {
         GtkWidget *entry = g_object_new(burin_entry_get_type(), NULL);
         gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
@@ -1632,6 +1637,7 @@ static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text
             if (burin_ui_activate(id) == 1 && burin_ui_choice(id, &choice)) {
                 burin_gtk_sync_choice(target, v->root, &choice);
                 burin_gtk_refit(v);
+                burin_gtk_message(v, burin_gtk_refusal(v));
             } else
                 burin_gtk_message(v, "Could not save the choice.");
             refresh_commands(v);

@@ -1,4 +1,4 @@
-// Link with the tests/components_choices.zig component archive, user32 and gdi32.
+// Link this test with the choices archive, user32, gdi32, ole32, oleacc, oleaut32 and uuid.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #undef NDEBUG
@@ -21,6 +21,17 @@ static int fit_width(float width) {
 }
 
 static unsigned saved_notes;
+static BOOL original_label;
+// The visible checkbox text changes when the same HWND is reused.
+static int window_choice(uint32_t id, BurinChoice *out) {
+    int found = burin_ui_choice(id, out);
+    if (found && id == 1 && !original_label) {
+        out->label = out->checked ? "R&D & tools" : "A&&B &";
+        out->label_len = strlen(out->label);
+    }
+    return found;
+}
+
 static int observe_edit(uint32_t id, const char *text, uint32_t length) {
     assert(id == 4 && length == 5 && !memcmp(text, "draft", 5));
     int accepted = burin_ui_edit(id, text, length);
@@ -31,7 +42,9 @@ static int observe_edit(uint32_t id, const char *text, uint32_t length) {
 #define burin_ui_set_viewport_width fit_width
 #define burin_ui_edit observe_edit
 #define burin_ui_select select_option
+#define burin_ui_choice window_choice
 #include "../hosts/windows/burin_components.c"
+#undef burin_ui_choice
 #undef burin_ui_select
 #undef burin_ui_edit
 #undef burin_ui_set_viewport_width
@@ -51,6 +64,18 @@ static void caption(HWND h, LPCWSTR expected) {
     assert(GetWindowTextW(h, text, 32) && !wcscmp(text, expected));
 }
 
+static void accessible_name(HWND h, LPCWSTR expected) {
+    IAccessible *control = NULL;
+    VARIANT self = {.vt = VT_I4};
+    self.lVal = CHILDID_SELF;
+    assert(SUCCEEDED(AccessibleObjectFromWindow(h, OBJID_CLIENT, &IID_IAccessible, (void **)&control)) && control);
+    BSTR name = NULL;
+    assert(SUCCEEDED(control->lpVtbl->get_accName(control, self, &name)));
+    assert(name && !wcscmp(name, expected));
+    SysFreeString(name);
+    control->lpVtbl->Release(control);
+}
+
 int main(void) {
     const char bytes[] = {'a', (char)0xff};
     WCHAR *bounded = choice_text(bytes, 1);
@@ -66,7 +91,19 @@ int main(void) {
     HWND check = command_target(v, 1), combo = command_target(v, 2);
     HWND empty = command_target(v, 3), note = command_target(v, 4);
     assert(check && combo && empty && note);
-    caption(check, L"\u732b: [ ]");
+    // The host must also have worked before the app initialized COM.
+    assert(SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)));
+    caption(check, L"R&&D && tools");
+    accessible_name(check, L"R&D & tools");
+    Item *box = current_item(v, check);
+    assert(box && !wcscmp(box->text, L"R&D & tools"));
+    HDC dc = CreateCompatibleDC(NULL);
+    assert(dc);
+    SetTextColor(dc, box->fg ^ 0xffffff);
+    SetBkColor(dc, box->bg ^ 0xffffff);
+    assert((HBRUSH)SendMessageW(h, WM_CTLCOLORBTN, (WPARAM)dc, (LPARAM)check) == box->brush);
+    assert(GetTextColor(dc) == box->fg && GetBkColor(dc) == box->bg);
+    assert(DeleteDC(dc));
     assert(SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED);
     assert((GetWindowLongW(combo, GWL_STYLE) & CBS_DROPDOWNLIST) == CBS_DROPDOWNLIST);
     caption(current_item(v, combo)->label, L"Sort: \u03b1");
@@ -89,6 +126,9 @@ int main(void) {
     SendMessageW(note, EM_SETSEL, 1, 4);
     SendMessageW(check, BM_CLICK, 0, 0);
     assert(command_target(v, 1) == check && !SendMessageW(check, BM_GETCHECK, 0, 0));
+    caption(check, L"A&&&&B &&");
+    accessible_name(check, L"A&&B &");
+    assert(!wcscmp(current_item(v, check)->text, L"A&&B &"));
     assert(command_target(v, 2) == combo && !edits);
     int id = GetDlgCtrlID(combo);
     notify(h, empty, GetDlgCtrlID(empty));
@@ -119,8 +159,12 @@ int main(void) {
     assert(v->retry && burin_ui_viewport_width() < 600 && IsWindow(empty));
     MSG retry;
     assert(PeekMessageW(&retry, h, RETRY_WIDTH, RETRY_WIDTH, PM_REMOVE));
+    original_label = TRUE;
     DispatchMessageW(&retry);
     assert(!v->retry && !v->refused && burin_ui_viewport_width() >= 600);
+    assert(command_target(v, 1) == check);
+    caption(check, L"\u732b: [ ]");
+    accessible_name(check, L"\u732b: [ ]");
     assert(command_target(v, 2) == combo && GetFocus() == combo && edits == 4);
     assert(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 1);
     SendMessageW(combo, CB_SETCURSEL, 0, 0);
@@ -144,5 +188,6 @@ int main(void) {
     notify(h, combo, id);
     assert(edits == 5 && submissions == 1 && saved_notes == 1);
     assert(DestroyWindow(parent));
+    CoUninitialize();
     return 0;
 }

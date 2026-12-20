@@ -524,7 +524,22 @@ static BOOL CheckDisclosure(void) {
 #endif
         } else Click(step < 2 ? button : submit);
     }
-    return activated == 92 && !expanded && checked;
+    if (activated != 92 || expanded || !checked) return NO;
+#if !TARGET_OS_IOS
+    // A keyboard activation can replace the focused button. A second
+    // activation should reach the same control without an intervening Tab.
+    for (NSNumber *identity in @[@91, @93]) {
+        NSButton *button = (NSButton *)[host viewWithTag:identity.integerValue];
+        if (!button || ![window makeFirstResponder:button]) return NO;
+        for (int press = 0; press < 2; ++press) {
+            Click(button);
+            button = (NSButton *)[host viewWithTag:identity.integerValue];
+            if (!button || window.firstResponder != button || activated != identity.unsignedIntValue) return NO;
+            if (identity.intValue == 91 ? expanded != (press == 0) : checked != (press == 1)) return NO;
+        }
+    }
+#endif
+    return YES;
 }
 
 #if TARGET_OS_IOS

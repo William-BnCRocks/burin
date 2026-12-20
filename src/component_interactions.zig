@@ -195,9 +195,15 @@ pub const State = struct {
     fn restoreSelection(self: *State, app: ui.App) void {
         if (self.mode == 0) return;
         const ids = self.results(app);
+        // A popover can name the same command more than once. Keep the
+        // current occurrence while it still names the selected command.
+        const previous = self.selected;
         self.selected = @intCast(ids.len);
         if (self.selected_id == 0) return;
-        const index = std.mem.findScalar(u32, ids, self.selected_id) orelse return;
+        const index = if (previous < ids.len and ids[previous] == self.selected_id)
+            previous
+        else
+            std.mem.findScalar(u32, ids, self.selected_id) orelse return;
         if (self.get(app, 4, @intCast(index)) != 0) self.selected = @intCast(index);
     }
     fn disclose(self: *State, app: ui.App, state: *const ui.State) void {
@@ -858,6 +864,34 @@ test "stale Enter cannot choose a replacement after visibility reports or respon
         try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
         try t.expectEqual(1, c.activation);
     }
+}
+
+test "popover traversal keeps repeated command positions through sync and resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .link = .{ .id = 1, .label = "First", .path = "/" } },
+        .{ .link = .{ .id = 2, .label = "Last", .path = "/" } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "First", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Last", .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Menu", .action = .{ .popover = .{ .title = "Menu", .items = &.{ 10, 10, 11 } } } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 390);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 3, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 40, ""));
+    try t.expectEqual(1, c.selected);
+    c.resize(app, &state, 901);
+    try t.expectEqual(1, c.selected);
+    for ([_]u32{ 40, 38, 38, 38 }, [_]u32{ 2, 1, 0, 2 }) |arrow, index| {
+        try t.expectEqual(1, c.event(app, &state, 5, arrow, ""));
+        try t.expectEqual(index, c.selected);
+    }
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
 }
 
 test "popover restores only its selected command across viewport bands" {
