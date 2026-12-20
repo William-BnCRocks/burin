@@ -113,6 +113,7 @@ int main(void) {
     };
     JNIEnv env = &methods;
     uint32_t count = 0;
+    assert(burin_ui_set_viewport_width(400));
     assert(burin_ui_elements(&count) && count && "choice fixture must project before JNI");
     assert(Java_com_burin_ui_BurinComponents_render(&env, NULL) && seen == expected);
     expect(Java_com_burin_ui_BurinComponents_optionLabel(&env, NULL, 2, 0), "A: 猫");

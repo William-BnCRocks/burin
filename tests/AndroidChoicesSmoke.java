@@ -88,7 +88,7 @@ public final class AndroidChoicesSmoke extends Activity {
         settle(400);
         root.scrollTo(0, 40);
         settle(800);
-        if (find(root, "Wide") == null || field("Note") != note || !note.hasFocus()
+        if (find(root, "Empty") != null || field("Note") != note || !note.hasFocus()
                 || note.getSelectionStart() != 2 || root.getScrollY() != 40
                 || field("Sort: α") != sort || !"A: 猫".equals(sort.getSelectedItem()))
             throw new AssertionError("reflow");

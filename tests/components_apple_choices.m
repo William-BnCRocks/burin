@@ -41,12 +41,15 @@ static BOOL Matches(View *view, BOOL checked, NSInteger selected) {
     Toggle *toggle = Find(view, [Toggle class], 1);
     Picker *picker = Find(view, [Picker class], 2);
     Picker *empty = Find(view, [Picker class], 3);
-    if (![toggle.accessibilityLabel isEqual:@"猫: [ ]"] || ![picker.accessibilityLabel isEqual:@"Sort: α"] ||
-        ![empty.accessibilityLabel isEqual:@"Empty"]) return NO;
+    if (![toggle.accessibilityLabel isEqual:@"猫: [ ]"] ||
+        ![picker.accessibilityLabel isEqual:@"Sort: α"]) return NO;
     BurinChoice choice;
     if (!burin_ui_choice(1, &choice) || choice.checked != (uint32_t)checked ||
-        !burin_ui_choice(2, &choice) || choice.selected != (uint32_t)selected ||
-        !burin_ui_choice(3, &choice) || choice.selected != UINT32_MAX) return NO;
+        !burin_ui_choice(2, &choice) || choice.selected != (uint32_t)selected) return NO;
+    if (burin_ui_viewport_width() < 600) {
+        if (![empty.accessibilityLabel isEqual:@"Empty"] ||
+            !burin_ui_choice(3, &choice) || choice.selected != UINT32_MAX || choice.count) return NO;
+    } else if (empty || burin_ui_choice(3, &choice)) return NO;
 #if TARGET_OS_IOS
     return toggle.on == checked && !empty.userInteractionEnabled &&
         [picker numberOfRowsInComponent:0] == 2 && [picker selectedRowInComponent:0] == selected &&
