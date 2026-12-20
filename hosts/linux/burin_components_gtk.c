@@ -231,6 +231,72 @@ static GtkWidget *burin_gtk_label(const char *text, guint align) {
     return label;
 }
 
+static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root);
+
+static void burin_gtk_sync_choice(GtkWidget *widget, GtkWidget *root, const BurinChoice *choice) {
+    g_signal_handlers_block_by_func(widget, burin_gtk_choice_changed, root);
+    if (choice->kind == BURIN_CHECKBOX)
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), choice->checked);
+    else
+        gtk_combo_box_set_active(GTK_COMBO_BOX(widget), choice->count ? (int)choice->selected : -1);
+    g_signal_handlers_unblock_by_func(widget, burin_gtk_choice_changed, root);
+}
+
+static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root) {
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    if (view->projecting || !gtk_widget_is_ancestor(widget, root)) return;
+    guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), "burin-id"));
+    BurinChoice choice;
+    if (!burin_ui_choice(id, &choice)) return;
+    gboolean saved = FALSE;
+    if (choice.kind == BURIN_CHECKBOX) {
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)) == (int)choice.checked) return;
+        if (!view->rejected) saved = burin_ui_activate(id) == 1;
+    } else {
+        int index = gtk_combo_box_get_active(GTK_COMBO_BOX(widget));
+        if ((guint)index == choice.selected) return;
+        if (!view->rejected && index >= 0) saved = burin_ui_select(id, index);
+    }
+    // A choice only edits its own value. Keep the other widgets and drafts mounted.
+    if (!saved) burin_gtk_sync_choice(widget, root, &choice);
+    burin_gtk_message(view, saved || view->rejected ? burin_gtk_refusal(view) : "Could not save the choice.");
+    refresh_commands(view);
+}
+
+static GtkWidget *burin_gtk_choice(GtkWidget *root, const BurinElement *e, const BurinChoice *choice,
+                                   const char *font_family) {
+    char *text = g_strndup(choice->label, choice->label_len);
+    GtkWidget *outer, *widget;
+    if (choice->kind == BURIN_CHECKBOX) {
+        outer = widget = gtk_check_button_new_with_label(text);
+        GtkLabel *label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(widget)));
+        gtk_label_set_line_wrap(label, TRUE);
+        gtk_label_set_line_wrap_mode(label, PANGO_WRAP_WORD_CHAR);
+    } else {
+        outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
+        GtkWidget *label = burin_gtk_label(text, e->align);
+        widget = gtk_combo_box_text_new();
+        gtk_label_set_mnemonic_widget(GTK_LABEL(label), widget);
+        gtk_box_pack_start(GTK_BOX(outer), label, FALSE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(outer), widget, FALSE, TRUE, 0);
+        for (guint i = 0; i < choice->count; ++i) {
+            size_t length;
+            const char *bytes = burin_ui_option_label(e->id, i, &length);
+            char *option = g_strndup(bytes, length);
+            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(widget), option);
+            g_free(option);
+        }
+        gtk_widget_set_sensitive(widget, choice->count != 0);
+    }
+    g_free(text);
+    burin_gtk_style(widget, e, font_family);
+    g_object_set_data(G_OBJECT(widget), "burin-id", GUINT_TO_POINTER(e->id));
+    burin_gtk_sync_choice(widget, root, choice);
+    g_signal_connect_object(widget, choice->kind == BURIN_CHECKBOX ? "toggled" : "changed",
+                            G_CALLBACK(burin_gtk_choice_changed), root, 0);
+    return outer;
+}
+
 // A retained text buffer can outlive its editor. Retire its edit connection
 // on destruction, even if a queued input event still holds the buffer. Keep
 // a refused draft, never its editor, until the page changes.
@@ -531,7 +597,8 @@ static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, cons
     if (!record) return FALSE;
     const BurinElement *key = &record->element;
     if (key->role != e->role || key->id != e->id ||
-        g_strcmp0(key->text, e->text) || g_strcmp0(record->font_family, font_family) ||
+        (!g_object_get_data(G_OBJECT(widget), "burin-choice") && g_strcmp0(key->text, e->text)) ||
+        g_strcmp0(record->font_family, font_family) ||
         key->foreground != e->foreground ||
         key->background != e->background || key->border != e->border ||
         key->font_size != e->font_size || key->weight != e->weight ||
@@ -1141,6 +1208,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
     GtkWidget *widget;
     GtkAlign align = e->align == 2 ? GTK_ALIGN_END :
                      e->align == 1 ? GTK_ALIGN_CENTER : GTK_ALIGN_START;
+    GtkWidget *choice_widget = NULL;
     switch (e->role) {
     case BURIN_APP:
     case BURIN_NAV:
@@ -1232,7 +1300,17 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         widget = burin_gtk_field(root, e, font_family);
         break;
     case BURIN_LINK:
-    case BURIN_SUBMIT:
+    case BURIN_SUBMIT: {
+        BurinChoice choice;
+        if (e->role == BURIN_SUBMIT && burin_ui_choice(e->id, &choice)) {
+            if (reuse) {
+                burin_gtk_sync_choice(g_object_get_data(G_OBJECT(old), "burin-choice"), root, &choice);
+                return old;
+            }
+            widget = burin_gtk_choice(root, e, &choice, font_family);
+            choice_widget = control(widget, e->id);
+            break;
+        }
         if (reuse) return old;
         widget = gtk_button_new_with_label(e->text);
         // Within a maximum width, a long label wraps like the text around it.
@@ -1245,6 +1323,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         g_object_set_data(G_OBJECT(widget), "burin-id", GUINT_TO_POINTER(e->id));
         g_signal_connect_object(widget, "clicked", G_CALLBACK(burin_gtk_clicked), root, 0);
         break;
+    }
     case BURIN_HEADING:
     case BURIN_TITLE:
     case BURIN_TEXT:
@@ -1256,12 +1335,13 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         return NULL;
     }
     if (reuse) return old;
-    if (e->role != BURIN_TEXTAREA) burin_gtk_style(widget, e, font_family);
+    if (!choice_widget && e->role != BURIN_TEXTAREA) burin_gtk_style(widget, e, font_family);
     if (layout.scroll) {
         GtkWidget *pane = g_object_new(burin_pane_get_type(), NULL);
         gtk_container_add(GTK_CONTAINER(pane), widget);
         widget = pane;
     }
+    if (choice_widget) g_object_set_data(G_OBJECT(widget), "burin-choice", choice_widget);
     burin_gtk_remember(widget, e, layout, font_family);
     return widget;
 }
@@ -1488,6 +1568,16 @@ static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text
     if (!result) return FALSE;
     if (result == 2 && !v->rejected) {
         GtkWidget *target = control(v->scroll, burin_ui_command_get(GTK_CMD_TARGET, 0));
+        if (GTK_IS_COMBO_BOX(target) && gtk_widget_is_sensitive(target)) {
+            guint id = burin_ui_command_get(GTK_CMD_TARGET, 0);
+            BurinChoice choice;
+            if (burin_ui_activate(id) == 1 && burin_ui_choice(id, &choice))
+                burin_gtk_sync_choice(target, v->root, &choice);
+            else
+                burin_gtk_message(v, "Could not save the choice.");
+            refresh_commands(v);
+            return TRUE;
+        }
         if (GTK_IS_BUTTON(target) && gtk_widget_is_sensitive(target)) {
             gtk_button_clicked(GTK_BUTTON(target));
             return TRUE;

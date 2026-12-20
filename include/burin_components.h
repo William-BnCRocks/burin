@@ -1,6 +1,7 @@
 #ifndef BURIN_COMPONENTS_H
 #define BURIN_COMPONENTS_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,6 +37,23 @@ float burin_ui_viewport_width(void);
 // APP padding, limited to this value. The root background still fills the view.
 uint16_t burin_ui_max_width(void);
 const BurinElement *burin_ui_elements(uint32_t *count);
+// Choices still project as SUBMIT with legacy display text and empty value.
+// Query current projected IDs after burin_ui_elements. Reproject after a
+// visibility change or navigation. Labels borrow UTF-8 bytes from the app
+// (no terminating NUL guaranteed). All indices are zero based.
+enum BurinChoiceKind { BURIN_CHECKBOX = 1, BURIN_SELECT = 2 };
+typedef struct BurinChoice {
+    uint32_t kind, checked, selected, count; // UINT32_MAX selected when none
+    const char *label;
+    size_t label_len;
+} BurinChoice;
+// Returns 1 on success. Invalid calls return 0/NULL and clear supplied
+// outputs. Both out and length are required by their respective queries.
+int burin_ui_choice(uint32_t id, BurinChoice *out);
+const char *burin_ui_option_label(uint32_t id, uint32_t index, size_t *length);
+// Returns 1 for an accepted selection, 0 without mutation on failure.
+// Toggle checkboxes with burin_ui_activate. Query again for current state.
+int burin_ui_select(uint32_t id, uint32_t index);
 // Parallel to the most recent successful element projection. Copy layout
 // records together with the elements before the next call to burin_ui_elements.
 // Parent and child properties are independent: a group can occupy a track

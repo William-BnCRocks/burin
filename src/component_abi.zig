@@ -183,6 +183,11 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             inline .alert, .status => |s, tag| try emitStyled(.text, @field(ui.Role, @tagName(tag)), 0, &.{s}, "", style),
             inline .checkbox, .select => |f, tag| {
                 const v = state.fieldValue(n);
+                if (!measuring) {
+                    if (choice_count == choices.len) return error.Capacity;
+                    choices[choice_count] = n;
+                    choice_count += 1;
+                }
                 const choice = if (tag == .checkbox) (if (v.len == 0) "[ ]" else "[x]") else blk: {
                     for (f.options) |o| if (std.mem.eql(u8, o.value, v)) break :blk o.label;
                     break :blk "";
@@ -225,6 +230,7 @@ fn build(application: ui.App) !void {
 fn project(application: ui.App) error{Capacity}!void {
     used = 0;
     pos = 0;
+    if (!measuring) choice_count = 0;
     try emit(.app, 0, application.name, "", .{});
     if (application.show_name) try emit(.text, 0, application.name, "", .{});
     if (application.navigation.len > 0) {
@@ -285,6 +291,7 @@ fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     const dirty = changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width);
     if (dirty or old == null or fittedBytes() == null) try fits(application, width);
     command_host.current.resize(application, &state, width);
+    if (dirty) choice_count = 0;
     return @intFromBool(dirty);
 }
 fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
@@ -314,6 +321,7 @@ fn routes(application: ui.App, page: usize, width: ?f32) error{Capacity}!void {
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
     build(app) catch {
+        choice_count = 0;
         used = 0;
         pos = 0;
         return null;
@@ -321,6 +329,81 @@ export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = @intCast(used);
     return &items;
 }
+// Cache only immutable declarations from the mounted projection. Validation
+// bounds all fields together, and measurement must never replace this index.
+var choices: [ui.max_fields]ui.Node = undefined;
+var choice_count: usize = 0;
+fn choiceNode(id: u32) ?ui.Node {
+    for (choices[0..choice_count]) |node| switch (node) {
+        inline .select, .checkbox => |f| if (f.id == id) return node,
+        else => unreachable,
+    };
+    return null;
+}
+
+const Choice = extern struct {
+    kind: u32,
+    checked: u32,
+    selected: u32,
+    count: u32,
+    label: ?[*]const u8,
+    label_len: usize,
+};
+
+export fn burin_ui_choice(id: u32, output: ?*Choice) c_int {
+    const out = output orelse return 0;
+    out.* = std.mem.zeroes(Choice);
+    const node = choiceNode(id) orelse return 0;
+    const value = state.fieldValue(node);
+    out.selected = std.math.maxInt(u32);
+    const label = switch (node) {
+        .checkbox => |f| blk: {
+            out.kind = 1;
+            out.checked = @intFromBool(value.len != 0);
+            break :blk f.label;
+        },
+        .select => |f| blk: {
+            out.kind = 2;
+            out.count = @intCast(f.options.len);
+            for (f.options, 0..) |option, i| {
+                if (std.mem.eql(u8, option.value, value)) {
+                    out.selected = @intCast(i);
+                    break;
+                }
+            }
+            break :blk f.label;
+        },
+        else => unreachable,
+    };
+    out.label = label.ptr;
+    out.label_len = label.len;
+    return 1;
+}
+
+fn choiceOption(id: u32, index: u32) ?ui.Option {
+    const node = choiceNode(id) orelse return null;
+    if (node != .select or index >= node.select.options.len) return null;
+    return node.select.options[index];
+}
+
+export fn burin_ui_option_label(id: u32, index: u32, length: ?*usize) ?[*]const u8 {
+    const len = length orelse return null;
+    len.* = 0;
+    const option = choiceOption(id, index) orelse return null;
+    len.* = option.label.len;
+    return option.label.ptr;
+}
+
+export fn burin_ui_select(id: u32, index: u32) c_int {
+    return selectOption(app, id, index);
+}
+
+fn selectOption(application: ui.App, id: u32, index: u32) c_int {
+    const option = choiceOption(id, index) orelse return 0;
+    changeField(application, id, option.value) catch return 0;
+    return 1;
+}
+
 export fn burin_ui_password(id: u32) c_int {
     return @intFromBool(state.isPassword(app, id));
 }
@@ -428,6 +511,7 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
     switch (try state.activate(application, id)) {
         .none => return 0,
         .navigate => {
+            choice_count = 0;
             if (resized) command_host.current.resize(application, &state, width);
             return 1;
         },
@@ -488,6 +572,7 @@ export fn burin_ui_body() [*:0]const u8 {
     return @ptrCast(&body);
 }
 export fn burin_ui_reset() void {
+    choice_count = 0;
     command_host.reset();
     state = .{};
     projection_fit = null;
@@ -1025,6 +1110,10 @@ test "choice activation rolls back a label that exceeds the remaining pool" {
     try t.expectEqual(strings.len, pos);
     try t.expectEqual(0, try activate(example, 2));
     try t.expectEqual(-3, activationResult(example, 1));
+    try t.expectEqual(0, selectOption(example, 1, 2));
+    var choice: Choice = undefined;
+    try t.expectEqual(1, burin_ui_choice(1, &choice));
+    try t.expectEqual(0, choice.selected);
     try t.expectEqual(2, state.focus);
     try t.expectEqual(null, state.edited(1));
     try t.expectEqualStrings("Pick: A", std.mem.span((try Oversized.projected(1)).text));
