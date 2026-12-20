@@ -963,6 +963,10 @@ public final class BurinComponents extends ScrollView {
         // including another owner's or before any bound, cannot use the result
         // and rebuilds from the width the model keeps.
         boolean stale = !current || !same(renderedWidth, modelWidth);
+        // Layout can hide a spinner before Android delivers onItemSelected.
+        // Resolve its edit against the mounted projection. On refusal the old
+        // row has been restored, so let layout settle before trying again.
+        if (!stale && !commitSelections(this)) return true;
         boolean changed = setViewport(width) != 0;
         if (width != modelWidth) {
             // The model kept its previous width, focus and projection.

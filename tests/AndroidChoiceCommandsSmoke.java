@@ -6,6 +6,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.AdapterView;
 import android.widget.EditText;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -125,6 +126,30 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         root.post(this::verify);
     }
 
+    // Hold the callback until the spinner has left the projection. At 400dp
+    // B fits. At 800dp the same change must be refused before the resize.
+    private void hidePendingSelection(int width, int accepted) {
+        settle(width);
+        Spinner old = (Spinner)field("Sort");
+        AdapterView.OnItemSelectedListener delayed = old.getOnItemSelectedListener();
+        old.setOnItemSelectedListener(null);
+        old.setSelection(1);
+        if (old.getSelectedItemPosition() != 1) throw new AssertionError("pending setup");
+        settle(320);
+        if (old.isAttachedToWindow() || find(root, "Sort") != null)
+            throw new AssertionError("spinner still mounted");
+        if (old.getSelectedItemPosition() != accepted)
+            throw new AssertionError("pending choice not resolved on its original projection");
+        settle(400);
+        Spinner current = (Spinner)field("Sort");
+        if (current == old || current.getSelectedItemPosition() != accepted)
+            throw new AssertionError("pending choice lost on hide and reveal");
+        // A late callback from the retired widget cannot edit the new one.
+        old.setSelection(1 - accepted);
+        delayed.onItemSelected(old, null, 1 - accepted, 1 - accepted);
+        save("sort=" + (accepted == 1 ? "b" : "a") + "&note=collapsed&action=save");
+    }
+
     private void verify() {
         View outside = new View(this);
         outside.setFocusableInTouchMode(true);
@@ -223,6 +248,8 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         if (!note.requestFocus()) throw new AssertionError("following editor focus");
         note.setText("collapsed");
         save("sort=a&note=collapsed&action=save");
+        hidePendingSelection(800, 0);
+        hidePendingSelection(400, 1);
         android.util.Log.i("BurinSmoke", "Android choice commands and disclosure passed");
         finish();
     }

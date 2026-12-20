@@ -190,8 +190,16 @@ pub const State = struct {
     /// Apply identified disclosure state after the component state changes.
     pub fn sync(self: *State, app: ui.App, state: *const ui.State) void {
         self.disclose(app, state);
+        if (self.native_projection and self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
         self.restoreSelection(app);
     }
+
+    // Native hosts know which controls are mounted even before the first
+    // resize. An unbounded web host owns its disclosure state in the DOM.
+    fn acceptsFocus(self: *const State, app: ui.App, state: *const ui.State, id: u32) bool {
+        return id == 0 or (!self.native_projection and state.viewport_width == null) or state.hasControl(app, id);
+    }
+
     fn restoreSelection(self: *State, app: ui.App) void {
         if (self.mode == 0) return;
         const ids = self.results(app);
@@ -361,7 +369,7 @@ pub const State = struct {
         switch (kind) {
             1 => {
                 if (self.mode != 0 or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
-                self.opener = if (state.viewport_width == null or state.hasControl(app, arg)) arg else 0;
+                self.opener = if (self.acceptsFocus(app, state, arg)) arg else 0;
                 self.mode = 1;
                 _ = self.filter(app, "");
                 state.focus = 0;
@@ -419,7 +427,7 @@ pub const State = struct {
             // Hosts can report native focus before a shortcut, including no control.
             9 => {
                 if (self.mode != 0) return 0;
-                if (arg != 0 and state.viewport_width != null and !state.hasControl(app, arg)) return 0;
+                if (!self.acceptsFocus(app, state, arg)) return 0;
                 state.focus = arg;
             },
             // Runtime disclosure state belongs to the host. Never override page membership.
@@ -781,6 +789,37 @@ test "width-only resizes keep host visibility reports for targets that stay proj
     try t.expectEqual(1, c.get(app, 4, 1));
     try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
     try t.expectEqual(2, c.activation);
+}
+
+test "closing a disclosure retires its command opener without a resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .disclosure = .{ .id = 5, .open = true, .summary = "More", .children = &.{
+            .{ .palette_button = .{ .id = 2, .label = "Commands" } },
+        } } },
+    } }}, .commands = &.{.{ .id = 10, .title = "More", .action = .{ .activate = 5 } }} };
+    try ui.validate(app);
+    for ([_]?f32{ null, 600 }) |width| {
+        var state: ui.State = .{};
+        var c: State = .{ .native_projection = true };
+        c.resize(app, &state, width);
+        try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+        try t.expectEqual(2, c.get(app, 9, 0));
+        _ = try state.activate(app, 5);
+        c.sync(app, &state);
+        try t.expectEqual(0, c.get(app, 9, 0));
+        try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+        try t.expectEqual(0, state.focus);
+        // A stale host notification cannot restore a hidden opener.
+        try t.expectEqual(0, c.event(app, &state, 9, 2, ""));
+        try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+        try t.expectEqual(0, c.get(app, 9, 0));
+        try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+        _ = try state.activate(app, 5);
+        try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+        try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+        try t.expectEqual(2, state.focus);
+    }
 }
 
 test "identified disclosure state gates native commands without touching host reports" {

@@ -12,10 +12,12 @@ pub const app: ui.App = .{
     .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
         .{ .palette_button = .{ .id = 1, .label = "Commands" } },
         .{ .form = .{ .action = "/save", .children = &.{
-            .{ .select = .{ .id = 2, .name = "sort", .label = "Sort", .options = &.{
-                .{ .value = "a", .label = "A", .selected = true },
-                .{ .value = "b", .label = &long_label },
-            } } },
+            ui.arrange(.{ .visible_from = 350 }, .{ .column = &.{
+                .{ .select = .{ .id = 2, .name = "sort", .label = "Sort", .options = &.{
+                    .{ .value = "a", .label = "A", .selected = true },
+                    .{ .value = "b", .label = &long_label },
+                } } },
+            } }),
             .{ .disclosure = .{
                 .id = 3,
                 .summary = "Details",
