@@ -16,6 +16,22 @@ public final class AndroidChoicesSmoke extends Activity {
 
     private BurinComponents root;
     private String submitted;
+    private Runnable pending;
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused && pending != null) root.post(this::runPending);
+    }
+
+    private void runPending() {
+        // A cold launch can replace the activity before its first focused frame.
+        // Leave the step pending on focus loss, and consume it before any input.
+        if (pending == null || isFinishing() || isDestroyed()
+                || !root.isAttachedToWindow() || !root.hasWindowFocus()) return;
+        Runnable step = pending;
+        pending = null;
+        step.run();
+    }
 
     private TextView find(View view, String label) {
         if (view instanceof TextView && label.contentEquals(((TextView)view).getText()))
@@ -53,7 +69,7 @@ public final class AndroidChoicesSmoke extends Activity {
             submitted = body;
         });
         setContentView(root);
-        root.post(() -> {
+        pending = () -> {
             settle(400);
             CheckBox flag = (CheckBox)find(root, "猫: [ ]");
             Spinner sort = (Spinner)field("Sort: α");
@@ -82,7 +98,8 @@ public final class AndroidChoicesSmoke extends Activity {
                     listener.onItemSelected(parent, view, index, id);
                     if (index != 0 || sort.getSelectedItemPosition() != 0) return;
                     sort.setOnItemSelectedListener(listener);
-                    root.post(() -> verify(sort));
+                    pending = () -> verify(sort);
+                    root.post(AndroidChoicesSmoke.this::runPending);
                 }
             });
             sort.setSelection(0);
@@ -91,7 +108,7 @@ public final class AndroidChoicesSmoke extends Activity {
             if (field("Sort: α") != sort || sort.getSelectedItemPosition() != 0
                     || find(root, "Empty") != null)
                 throw new AssertionError("pending selection lost on reflow");
-        });
+        };
     }
 
     private int scrollRange() {
