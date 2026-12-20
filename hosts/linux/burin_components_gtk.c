@@ -307,6 +307,123 @@ static void burin_gtk_restore(BurinGtkView *view, const char *path) {
     }
 }
 
+// CSS margin, border and padding around a widget's content.
+static void burin_gtk_edges(GtkWidget *widget, GtkBorder *edges) {
+    GtkStyleContext *style = gtk_widget_get_style_context(widget);
+    GtkStateFlags state = gtk_style_context_get_state(style);
+    GtkBorder margin, border;
+    gtk_style_context_get_margin(style, state, &margin);
+    gtk_style_context_get_border(style, state, &border);
+    gtk_style_context_get_padding(style, state, edges);
+    edges->left += margin.left + border.left;
+    edges->right += margin.right + border.right;
+    edges->top += margin.top + border.top;
+    edges->bottom += margin.bottom + border.bottom;
+}
+
+// An editor requests its own width whatever it is given: an entry its
+// default characters, a text view its last layout even when it wraps. In a
+// capped app it needs only one pixel within its edges and margins, so its
+// container measures heights at the width it really lays out. GTK3 would
+// measure them at that minimum instead, and lays out a text view with no
+// pixel unwrapped.
+static void burin_editor_minimum(GtkWidget *widget, int margins, int *minimum) {
+    if (!burin_ui_max_width()) return;
+    GtkBorder edges;
+    burin_gtk_edges(widget, &edges);
+    *minimum = MIN(*minimum, edges.left + edges.right + margins + 1);
+}
+
+typedef GtkEntry BurinEntry;
+typedef GtkEntryClass BurinEntryClass;
+G_DEFINE_TYPE(BurinEntry, burin_entry, GTK_TYPE_ENTRY)
+
+static void burin_entry_width(GtkWidget *widget, int *minimum, int *natural) {
+    GTK_WIDGET_CLASS(burin_entry_parent_class)->get_preferred_width(widget, minimum, natural);
+    burin_editor_minimum(widget, 0, minimum);
+}
+
+static void burin_entry_init(BurinEntry *entry) {
+    (void)entry;
+}
+
+static void burin_entry_class_init(BurinEntryClass *klass) {
+    GTK_WIDGET_CLASS(klass)->get_preferred_width = burin_entry_width;
+}
+
+typedef GtkTextView BurinEditor;
+typedef GtkTextViewClass BurinEditorClass;
+G_DEFINE_TYPE(BurinEditor, burin_editor, GTK_TYPE_TEXT_VIEW)
+
+static void burin_editor_width(GtkWidget *widget, int *minimum, int *natural) {
+    GTK_WIDGET_CLASS(burin_editor_parent_class)->get_preferred_width(widget, minimum, natural);
+    GtkTextView *view = GTK_TEXT_VIEW(widget);
+    burin_editor_minimum(widget, gtk_text_view_get_left_margin(view) + gtk_text_view_get_right_margin(view), minimum);
+}
+
+static void burin_editor_init(BurinEditor *editor) {
+    (void)editor;
+}
+
+static void burin_editor_class_init(BurinEditorClass *klass) {
+    GTK_WIDGET_CLASS(klass)->get_preferred_width = burin_editor_width;
+}
+
+// When the vertical scrollbar keeps toggling, GTK shows both bars whatever
+// the policy, which a narrow editor cannot fit. There keep the vertical bar,
+// or only its adjustment where the bar would leave the editor no room.
+typedef GtkScrolledWindow BurinEditorScroll;
+typedef GtkScrolledWindowClass BurinEditorScrollClass;
+G_DEFINE_TYPE(BurinEditorScroll, burin_editor_scroll, GTK_TYPE_SCROLLED_WINDOW)
+
+static void burin_editor_scroll_allocate(GtkWidget *widget, GtkAllocation *allocation) {
+    GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(widget);
+    GtkPolicyType vertical = GTK_POLICY_AUTOMATIC;
+    if (burin_ui_max_width()) {
+        GtkRequisition h, v;
+        gtk_widget_get_preferred_size(gtk_scrolled_window_get_hscrollbar(scroll), &h, NULL);
+        gtk_widget_get_preferred_size(gtk_scrolled_window_get_vscrollbar(scroll), &v, NULL);
+        int spacing = 0;
+        gtk_widget_style_get(widget, "scrollbar-spacing", &spacing, NULL);
+        int least;
+        gtk_widget_get_preferred_width(gtk_bin_get_child(GTK_BIN(widget)), &least, NULL);
+        if (allocation->width < h.width + v.width + spacing)
+            vertical = allocation->width >= least + v.width + spacing && allocation->height >= v.height ?
+                GTK_POLICY_ALWAYS : GTK_POLICY_EXTERNAL;
+    }
+    gtk_scrolled_window_set_policy(scroll, GTK_POLICY_NEVER, vertical);
+    GTK_WIDGET_CLASS(burin_editor_scroll_parent_class)->size_allocate(widget, allocation);
+}
+
+// Measure as if the vertical bar could show, whichever policy is current.
+static void burin_editor_scroll_bar(GtkWidget *widget, int *minimum, int *natural) {
+    int bar;
+    gtk_widget_get_preferred_height(gtk_scrolled_window_get_vscrollbar(GTK_SCROLLED_WINDOW(widget)), &bar, NULL);
+    *minimum = MAX(*minimum, bar);
+    *natural = MAX(*natural, bar);
+}
+
+static void burin_editor_scroll_height(GtkWidget *widget, int *minimum, int *natural) {
+    GTK_WIDGET_CLASS(burin_editor_scroll_parent_class)->get_preferred_height(widget, minimum, natural);
+    burin_editor_scroll_bar(widget, minimum, natural);
+}
+
+static void burin_editor_scroll_height_for_width(GtkWidget *widget, int width, int *minimum, int *natural) {
+    GTK_WIDGET_CLASS(burin_editor_scroll_parent_class)->get_preferred_height_for_width(widget, width, minimum, natural);
+    burin_editor_scroll_bar(widget, minimum, natural);
+}
+
+static void burin_editor_scroll_init(BurinEditorScroll *scroll) {
+    gtk_scrolled_window_set_policy(scroll, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+}
+
+static void burin_editor_scroll_class_init(BurinEditorScrollClass *klass) {
+    GtkWidgetClass *widget = GTK_WIDGET_CLASS(klass);
+    widget->size_allocate = burin_editor_scroll_allocate;
+    widget->get_preferred_height = burin_editor_scroll_height;
+    widget->get_preferred_height_for_width = burin_editor_scroll_height_for_width;
+}
+
 static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const char *font_family) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
     GtkWidget *label = burin_gtk_label(e->text, e->align);
@@ -316,7 +433,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
         burin_gtk_apply_css(label, css);
     }
     if (burin_ui_password(e->id)) {
-        GtkWidget *entry = gtk_entry_new();
+        GtkWidget *entry = g_object_new(burin_entry_get_type(), NULL);
         gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
         gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PASSWORD);
         gtk_entry_set_alignment(GTK_ENTRY(entry), e->align == 1 ? 0.5f : e->align == 2 ? 1.f : 0.f);
@@ -333,13 +450,12 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
         g_object_set_data(G_OBJECT(box), "burin-password", entry);
         return box;
     }
-    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    GtkWidget *editor = gtk_text_view_new();
+    GtkWidget *scroll = g_object_new(burin_editor_scroll_get_type(), NULL);
+    GtkWidget *editor = g_object_new(burin_editor_get_type(), NULL);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(editor), GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_justification(GTK_TEXT_VIEW(editor), burin_gtk_justification(e->align));
     gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(editor), FALSE);
     gtk_label_set_mnemonic_widget(GTK_LABEL(label), editor);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_container_add(GTK_CONTAINER(scroll), editor);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
@@ -677,20 +793,6 @@ typedef struct {
 typedef GtkBoxClass BurinAppClass;
 G_DEFINE_TYPE(BurinApp, burin_app, GTK_TYPE_BOX)
 
-// CSS margin, border and padding around a box's children.
-static void burin_gtk_edges(GtkWidget *widget, GtkBorder *edges) {
-    GtkStyleContext *style = gtk_widget_get_style_context(widget);
-    GtkStateFlags state = gtk_style_context_get_state(style);
-    GtkBorder margin, border;
-    gtk_style_context_get_margin(style, state, &margin);
-    gtk_style_context_get_border(style, state, &border);
-    gtk_style_context_get_padding(style, state, edges);
-    edges->left += margin.left + border.left;
-    edges->right += margin.right + border.right;
-    edges->top += margin.top + border.top;
-    edges->bottom += margin.bottom + border.bottom;
-}
-
 // The outer width that lays out the content, independent of the children.
 static int burin_app_width(GtkWidget *widget, int width) {
     int limit = burin_ui_max_width();
@@ -698,6 +800,25 @@ static int burin_app_width(GtkWidget *widget, int width) {
     GtkBorder edges;
     burin_gtk_edges(widget, &edges);
     return MIN(width, limit + edges.left + edges.right);
+}
+
+// Capped content lays out at any width, so it needs only the edges. A child
+// minimum would otherwise widen the viewport beyond the visible width.
+static void burin_app_edges(GtkWidget *widget, int *minimum) {
+    if (!burin_ui_max_width()) return;
+    GtkBorder edges;
+    burin_gtk_edges(widget, &edges);
+    *minimum = edges.left + edges.right;
+}
+
+static void burin_app_preferred_width(GtkWidget *widget, int *minimum, int *natural) {
+    GTK_WIDGET_CLASS(burin_app_parent_class)->get_preferred_width(widget, minimum, natural);
+    burin_app_edges(widget, minimum);
+}
+
+static void burin_app_width_for_height(GtkWidget *widget, int height, int *minimum, int *natural) {
+    GTK_WIDGET_CLASS(burin_app_parent_class)->get_preferred_width_for_height(widget, height, minimum, natural);
+    burin_app_edges(widget, minimum);
 }
 
 static void burin_app_height_for_width(GtkWidget *widget, int width, int *minimum, int *natural,
@@ -732,6 +853,8 @@ static void burin_app_init(BurinApp *app) {
 
 static void burin_app_class_init(BurinAppClass *klass) {
     GtkWidgetClass *widget = GTK_WIDGET_CLASS(klass);
+    widget->get_preferred_width_for_height = burin_app_width_for_height;
+    widget->get_preferred_width = burin_app_preferred_width;
     widget->get_preferred_height_and_baseline_for_width = burin_app_height_for_width;
     widget->size_allocate = burin_app_allocate;
     widget->draw = burin_app_draw;
@@ -822,10 +945,21 @@ static void burin_row_height_for_width(GtkWidget *widget, int width, int *minimu
     if (natural_baseline) *natural_baseline = -1;
 }
 
+// A wrapped row allocates each child once, like an arranged group. A
+// transient box layout would give them other widths first.
 static void burin_row_allocate(GtkWidget *widget, GtkAllocation *allocation) {
-    GTK_WIDGET_CLASS(burin_row_parent_class)->size_allocate(widget, allocation);
-    if (!burin_row_fits(widget, allocation->width))
-        burin_row_flow(widget, allocation->width, allocation);
+    if (burin_row_fits(widget, allocation->width)) {
+        GTK_WIDGET_CLASS(burin_row_parent_class)->size_allocate(widget, allocation);
+        return;
+    }
+    gtk_widget_set_allocation(widget, allocation);
+    burin_row_flow(widget, allocation->width, allocation);
+    gtk_widget_set_clip(widget, allocation);
+}
+
+static gboolean burin_row_draw(GtkWidget *widget, cairo_t *cr) {
+    if (!burin_row_fits(widget, gtk_widget_get_allocated_width(widget))) return burin_group_draw(widget, cr);
+    return GTK_WIDGET_CLASS(burin_row_parent_class)->draw(widget, cr);
 }
 
 static void burin_row_init(BurinRow *row) {
@@ -839,6 +973,7 @@ static void burin_row_class_init(BurinRowClass *klass) {
     widget->get_preferred_width = burin_row_width;
     widget->get_preferred_height_and_baseline_for_width = burin_row_height_for_width;
     widget->size_allocate = burin_row_allocate;
+    widget->draw = burin_row_draw;
 }
 
 // Keep only numeric IDs between projections. Translate once to positions in
@@ -1065,6 +1200,10 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
             if (app != old) {
                 if (old) gtk_widget_destroy(old);
                 gtk_container_add(GTK_CONTAINER(view->viewport), app);
+                // Capped content reflows taller, so keep a focused control in view.
+                if (burin_ui_max_width())
+                    gtk_container_set_focus_vadjustment(
+                        GTK_CONTAINER(app), gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)));
             }
             // APP survives route changes. Keep a copy beyond the ABI snapshot.
             if (app != old || !same_page) {
