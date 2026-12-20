@@ -3,6 +3,9 @@
 # path and formatter checks to every file in the index instead of only staged changes.
 set -eu
 
+# Check the actual index and HEAD even when local replacement refs exist.
+export GIT_NO_REPLACE_OBJECTS=1
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -53,7 +56,8 @@ if [ -s "$tmp/zig" ]; then
   fi
   failed=0
   while IFS= read -r zf; do
-    if ! git cat-file blob ":$zf" >"$tmp/blob"; then
+    # Name stage zero explicitly so a leading "0:" is part of the filename.
+    if ! git cat-file blob ":0:$zf" >"$tmp/blob"; then
       echo "pre-commit: cannot read staged blob: $zf" >&2
       failed=1
       continue

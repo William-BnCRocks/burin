@@ -311,6 +311,27 @@ expect fail "tracked nested env file" tracked
 says "blocked path: config dir/.env.local"
 git reset -q --hard HEAD~1
 
+fixture staged
+bad_oid=$(printf '%s\n' "$bad" | git hash-object -w --stdin)
+good_oid=$(git rev-parse HEAD:build.zig)
+git update-index --add --cacheinfo 100644 "$bad_oid" staged.zig
+git replace "$bad_oid" "$good_oid"
+expect fail "a replacement cannot hide a malformed staged blob" git hook run pre-commit
+says "not zig fmt clean: staged.zig"
+git replace -d "$bad_oid" >/dev/null
+git update-index --cacheinfo 100644 "$good_oid" staged.zig
+git replace "$good_oid" "$bad_oid"
+expect pass "a clean staged blob passes despite a malformed replacement" git hook run pre-commit
+git replace -d "$good_oid" >/dev/null
+
+# Keep the colon in the index only, on platforms that accept it.
+if git update-index --add --cacheinfo 100644 "$bad_oid" '0:build.zig' 2>/dev/null; then
+  expect fail "stage-like filename checks its own blob" git hook run pre-commit
+  says "not zig fmt clean: 0:build.zig"
+  git update-index --cacheinfo 100644 "$good_oid" '0:build.zig'
+  expect pass "clean stage-like filename" git hook run pre-commit
+fi
+
 fixture gitlink
 git update-index --add --cacheinfo 160000 "$(git rev-parse HEAD)" "module name.zig"
 expect pass "staged gitlink needs no formatter" env ZIG_BIN="$tmp/no-zig" git hook run pre-commit
@@ -419,6 +440,18 @@ git sparse-checkout disable
 git config --unset index.sparse
 
 side_branch broken "dir with space/broken.zig" "$bad"
+git replace broken main
+expect fail "a clean replacement cannot hide a malformed pushed tree" push broken:refs/heads/replaced
+says "dir with space/broken.zig"
+builds 0
+git replace -d broken >/dev/null
+
+git replace main other
+expect pass "audit the original pushed tree despite a different clean replacement" push main:refs/heads/original
+git replace -d main >/dev/null
+built_privately 1
+built_commit main
+
 expect fail "malformed snapshot among several refs" push main:refs/heads/fresh broken
 says "dir with space/broken.zig"
 builds 0

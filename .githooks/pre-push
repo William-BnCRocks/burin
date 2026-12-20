@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+# Local replacement refs do not change the objects sent by a push.
+export GIT_NO_REPLACE_OBJECTS=1
+
 zig_bin="${ZIG_BIN:-zig}"
 if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
