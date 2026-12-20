@@ -52,7 +52,7 @@ sort -u "$tmp/tips" >"$tmp/commits"
 tab="$(printf '\t')"
 failed=0
 while IFS= read -r commit; do
-  git -c core.quotePath=false ls-tree -r -z --full-tree "$commit" >"$tmp/tree"
+  git -c core.quotePath=false ls-tree -rt -z --full-tree "$commit" >"$tmp/tree"
   tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/names"
   if grep -q "$(printf '\001')" "$tmp/names"; then
     echo "pre-push: $commit tracks a path containing a newline or control byte" >&2
@@ -60,7 +60,15 @@ while IFS= read -r commit; do
     continue
   fi
   while IFS= read -r entry; do
+    [ "${entry%% *}" != 040000 ] || continue
     path="${entry#*"$tab"}"
+    case "/$path/" in
+      *//* | */./* | */../*)
+        echo "pre-push: unsafe tree path $path" >&2
+        failed=1
+        continue
+        ;;
+    esac
     case "$path" in
       .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
         echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
@@ -75,7 +83,8 @@ while IFS= read -r commit; do
       100644|100755) ;;
       *) continue ;;
     esac
-    if ! git cat-file blob "$commit:$path" >"$tmp/blob"; then
+    meta="${entry%%"$tab"*}"
+    if ! git cat-file blob "${meta##* }" >"$tmp/blob"; then
       echo "pre-push: cannot read $commit:$path" >&2
       failed=1
       continue
@@ -88,7 +97,23 @@ while IFS= read -r commit; do
 done <"$tmp/commits"
 [ "$failed" -eq 0 ] || exit 1
 
-# 3. Build checks for each pushed commit, always on a private snapshot of exactly that commit:
+# 3. Approve the entire batch before executing any snapshot code.
+# Keep scope/value pairs intact even if a config value contains a newline.
+git config -z --show-scope --get-all hooks.trustedCommit >"$tmp/config" || [ "$?" -eq 1 ]
+tr '\n\000' '?\n' <"$tmp/config" |
+  awk 'NR % 2 { scope = $0; next } scope == "command" { print }' >"$tmp/trusted"
+head_tree=$(git rev-parse --verify --quiet 'HEAD^{tree}' || true)
+while IFS= read -r commit; do
+  tree=$(git rev-parse --verify "$commit^{tree}")
+  if [ "$tree" != "$head_tree" ] && ! grep -Fxq "$commit" "$tmp/trusted"; then
+    echo "pre-push: untrusted commit $commit differs from HEAD. Review and check it out or use" >&2
+    echo "  git -c hooks.trustedCommit=$commit push ... (repeat -c for each reviewed commit)" >&2
+    failed=1
+  fi
+done <"$tmp/commits"
+[ "$failed" -eq 0 ] || exit 1
+
+# 4. Build checks for each pushed commit, always on a private snapshot of exactly that commit:
 # untracked, ignored, sparse or assume-unchanged files in the checkout can never leak in.
 # Blobs are written raw from the object store, so no attributes, filters, ident, eol
 # conversion or export rules apply, and the user's worktree, index and refs stay untouched.
@@ -100,17 +125,21 @@ verify() (
   export GIT_CEILING_DIRECTORIES
   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
-  if [ -f "build.zig" ]; then
-    "$zig_bin" build audit -j2 --summary all --cache-dir "$cache"
-    "$zig_bin" build wasm --cache-dir "$cache"
+  if [ -L build.zig ] || [ ! -f build.zig ]; then
+    echo "pre-push: audit requires a regular build.zig" >&2
+    exit 1
   fi
-  # Cross-layer Zig <-> WASM <-> JS contract & parity tests when present.
-  if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
-    node tests/web_parity.mjs
-  fi
-  if [ -f "tests/web_adversary.mjs" ] && command -v node >/dev/null 2>&1; then
-    node tests/web_adversary.mjs
-  fi
+  "$zig_bin" build audit -j2 --summary all --cache-dir "$cache"
+  "$zig_bin" build wasm -j2 --cache-dir "$cache"
+  for script in tests/web_parity.mjs tests/web_adversary.mjs; do
+    if [ -L tests ] || [ -L "$script" ] || [ ! -f "$script" ]; then
+      echo "pre-push: skipping $script (missing or not a regular file)" >&2
+    elif ! command -v node >/dev/null 2>&1; then
+      echo "pre-push: skipping $script (node not found)" >&2
+    else
+      node "$script"
+    fi
+  done
 )
 
 require_empty_leaf() {
@@ -122,11 +151,9 @@ require_empty_leaf() {
 
 snapshot() ( # commit dir
   umask 022
-  git -c core.quotePath=false ls-tree -r -z --full-tree "$1" >"$tmp/tree"
+  git -c core.quotePath=false ls-tree -rt -z --full-tree "$1" >"$tmp/tree"
   tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/entries"
-  # Reserve every real parent, including parents needed only by symlinks.
-  # Defer gitlink leaves so they cannot double as parent directories.
-  : >"$tmp/gitlinks"
+  # Reserve every leaf before installing links. Git lists parents first.
   : >"$tmp/links"
   while IFS= read -r entry; do
     meta="${entry%%"$tab"*}"
@@ -139,24 +166,21 @@ snapshot() ( # commit dir
         echo "pre-push: unsafe tree path $path" >&2
         exit 1
         ;;
-      */*/*/)
-        if [ ! -d "${dest%/*}" ] && ! mkdir -p "${dest%/*}"; then
-          echo "pre-push: cannot create snapshot parent for $path" >&2
-          exit 1
-        fi
-        ;;
     esac
+    require_empty_leaf "$dest" "$path"
     case "$mode" in
+      040000 | 160000) mkdir "$dest" ;;
       100644 | 100755)
-        require_empty_leaf "$dest" "$path"
         if ! git cat-file blob "$oid" >"$dest"; then
           echo "pre-push: cannot write snapshot file $path" >&2
           exit 1
         fi
         [ "$mode" = 100644 ] || chmod 755 "$dest"
         ;;
-      120000) printf '%s\n' "$entry" >>"$tmp/links" ;;
-      160000) printf '%s\n' "$path" >>"$tmp/gitlinks" ;;
+      120000)
+        : >"$dest"
+        printf '%s\n' "$entry" >>"$tmp/links"
+        ;;
       *)
         echo "pre-push: unsupported tree entry $mode $path" >&2
         exit 1
@@ -164,18 +188,12 @@ snapshot() ( # commit dir
     esac
   done <"$tmp/entries"
 
-  while IFS= read -r path; do
-    require_empty_leaf "$2/$path" "$path"
-    mkdir "$2/$path"
-  done <"$tmp/gitlinks"
-
-  # All parents now exist as real directories. Never create files or
-  # directories after this point, and never let ln treat a leaf as a directory.
+  # Replace only the reserved placeholders with links.
   while IFS= read -r entry; do
     meta="${entry%%"$tab"*}"
     path="${entry#*"$tab"}"
     dest="$2/$path"
-    require_empty_leaf "$dest" "$path"
+    rm "$dest"
     # Preserve trailing newlines in the target through command substitution.
     if ! target="$(git cat-file blob "${meta##* }" && printf .)"; then
       echo "pre-push: cannot read symlink target for $path" >&2

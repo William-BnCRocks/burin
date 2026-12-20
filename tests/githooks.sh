@@ -164,6 +164,11 @@ fixture() {
 }
 commit() { git commit -q -m "$1"; }
 push() { git push -q origin "$@"; }
+trusted_push() {
+  reviewed=$(git rev-parse "$1^{commit}")
+  shift
+  git -c hooks.trustedCommit="$reviewed" push -q origin "$@"
+}
 side_branch() { # side_branch name file content: commit on a branch without touching HEAD
   git checkout -q -b "$1"
   mkdir -p "$(dirname "$2")"
@@ -371,7 +376,8 @@ says "executable file.zig"
 # Exercise duplicate leaf types directly in the fixture, without checking
 # out or transferring the conflicting tree. Both names are simple leaves.
 check_conflict() {
-  printf 'HEAD %s refs/heads/main %s\n' "$1" "$(git rev-parse HEAD)" | "$hooks/pre-push"
+  printf 'HEAD %s refs/heads/main %s\n' "$1" "$(git rev-parse HEAD)" |
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=hooks.trustedCommit GIT_CONFIG_VALUE_0="$1" "$hooks/pre-push"
 }
 link_oid=$(printf missing | git hash-object -w --stdin)
 for other in "160000 commit $(git rev-parse HEAD)" "120000 blob $link_oid"; do
@@ -382,6 +388,45 @@ for other in "160000 commit $(git rev-parse HEAD)" "120000 blob $link_oid"; do
   builds 0
 done
 
+# Distinct children must not mask a repeated or case-aliased parent.
+left=$(printf '100644 blob %s\ta\n' "$link_oid" | git mktree)
+right=$(printf '100644 blob %s\tb\n' "$link_oid" | git mktree)
+mkdir "$TMPDIR/Parent"
+alias_name=Parent
+if [ -d "$TMPDIR/parent" ]; then alias_name=parent; fi
+rmdir "$TMPDIR/Parent"
+tree=$(printf '040000 tree %s\tParent\n040000 tree %s\t%s\n' "$left" "$right" "$alias_name" | git mktree)
+expect fail "reject repeated snapshot directory" check_conflict "$(git commit-tree -m repeated "$tree")"
+says "conflicting snapshot path $alias_name"
+builds 0
+
+fixture entrypoints
+git mv build.zig source.zig
+git commit -q --no-verify -m missing
+expect fail "missing build script" push main
+says "regular build.zig"
+builds 0
+ln -s source.zig build.zig
+git add build.zig
+git commit -q --no-verify -m linked
+expect fail "linked build script" push main
+says "regular build.zig"
+builds 0
+rm build.zig
+mv source.zig build.zig
+mkdir tests
+touch tests/web_parity.mjs tests/web_adversary.mjs
+git add -A
+git commit -q --no-verify -m optional
+mkdir "$tmp/no-node"
+for tool in git mktemp rm sort tr grep awk mkdir dirname cp ls wc; do
+  ln -s "$(command -v "$tool")" "$tmp/no-node/$tool"
+done
+expect pass "optional scripts without node" env PATH="$tmp/no-node" git push -q origin main
+says "skipping tests/web_parity.mjs (node not found)"
+says "skipping tests/web_adversary.mjs (node not found)"
+builds 1
+
 # pre-push
 fixture push
 expect pass "relative TMPDIR survives snapshot chdir" env TMPDIR=../hook-tmp git push -q origin main:refs/heads/relative
@@ -391,14 +436,35 @@ builds 1
 built_privately 1
 built_commit main
 
+says "skipping tests/web_parity.mjs (missing or not a regular file)"
+says "skipping tests/web_adversary.mjs (missing or not a regular file)"
 side_branch other "dir with space/other.zig" "$good"
-expect pass "push --all with a ref whose tip is not HEAD" git push -q --all origin
-builds 1
-built_privately 1
+other=$(git rev-parse other)
+expect fail "foreign tip" push other:refs/heads/foreign
+says "git -c hooks.trustedCommit=$other push"
+builds 0
+expect fail "mixed tips require approval before any build" push main:refs/heads/mixed other:refs/heads/mixed-other
+builds 0
+for value in "$(git rev-parse HEAD)" "$(git rev-parse --short other)" other true; do
+  expect fail "reject unrelated or inexact approval $value" git -c hooks.trustedCommit="$value" push -q origin "other:refs/heads/inexact-$case_no"
+  builds 0
+done
+git config hooks.trustedCommit "$other"
+expect fail "ignore persisted approval" push other:refs/heads/persisted
+builds 0
+git config --unset hooks.trustedCommit
+side_branch extra extra.txt extra
+expect fail "one approval cannot cover two foreign tips" git -c hooks.trustedCommit="$other" push -q origin \
+  other:refs/heads/approved extra:refs/heads/unapproved
+says "untrusted commit $(git rev-parse extra)"
+builds 0
+expect pass "push --all with a ref whose tip is not HEAD" git -c hooks.trustedCommit="$other" -c hooks.trustedCommit="$(git rev-parse extra)" push -q --all origin
+builds 2
+built_privately 2
 git branch -q again other
 git commit -q --no-verify --allow-empty -m next
 git branch -q again2 main
-expect pass "several refs and commits in one push" push again again2 main
+expect pass "several refs and commits in one push" trusted_push other again again2 main
 builds 2
 built_privately 2
 built_commit main
@@ -416,8 +482,17 @@ check "worktree, index and refs unchanged" [ "$(state)" = "$before" ]
 git reset -q --hard
 git clean -qfd
 
-expect pass "valid tip that is not HEAD" push other:refs/heads/elsewhere
+expect pass "valid tip that is not HEAD" trusted_push other other:refs/heads/elsewhere
 built_privately 1
+
+expect pass "same tree as HEAD" push HEAD~1:refs/heads/same
+built_commit HEAD~1
+git tag -a reviewed -m reviewed other
+expect pass "repeat approvals for annotated tag and branch" git -c hooks.trustedCommit="$other" \
+  -c hooks.trustedCommit="$(git rev-parse extra)" push -q origin refs/tags/reviewed extra:refs/heads/extra-copy
+builds 2
+built_commit other
+built_commit extra
 
 # A clean-looking checkout must still not leak into the audited source.
 git config status.showUntrackedFiles no
@@ -495,11 +570,11 @@ side_branch nested-pkg "examples/nested pkg/zig-pkg/dep/x.txt" "x"
 expect fail "tracked nested package cache" push nested-pkg
 says "examples/nested pkg/zig-pkg/dep/x.txt"
 side_branch lookalike docs/my-zig-out/a.txt "x"
-expect pass "pushed names that only resemble caches" push lookalike
+expect pass "pushed names that only resemble caches" trusted_push lookalike lookalike
 built_privately 1
 
 side_branch failing fail-build "x"
-expect fail "failing build of a private checkout" push failing
+expect fail "failing build of a private checkout" trusted_push failing failing
 built_privately 1
 
 expect pass "ref deletion" push :refs/heads/elsewhere
@@ -543,7 +618,7 @@ escape=$(printf '100644 blob %s\tevil\n' "$blob" | git mktree)
 escape=$(printf '040000 tree %s\t..\n' "$escape" | git mktree)
 escape=$(printf '040000 tree %s\t..\n' "$escape" | git mktree)
 escape=$(git commit-tree -p HEAD -m escape "$escape")
-expect fail "crafted tree path escaping the snapshot" push "$escape:refs/heads/escape"
+expect fail "crafted tree path escaping the snapshot" trusted_push "$escape" "$escape:refs/heads/escape"
 says "unsafe tree path ../../evil"
 builds 0
 
