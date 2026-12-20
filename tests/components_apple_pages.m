@@ -712,7 +712,7 @@ static BOOL Inside(CGRect frame, CGFloat width) {
 // window. Where its note and link fit they stay side by side. Where they do
 // not, each control keeps the padded width and the link moves below the note.
 // The editor, the link and the typed note survive every resize.
-static BOOL CheckCappedRow(uint16_t limit) {
+static BOOL CheckCappedRow(uint16_t limit, BOOL nested) {
     used = 0;
     memset(layouts, 0, sizeof(layouts));
     maxWidth = limit;
@@ -720,6 +720,11 @@ static BOOL CheckCappedRow(uint16_t limit) {
     tree[0].padding = 24;
     Push(BURIN_PAGE, "Sign in");
     Push(BURIN_FORM, "");
+    // A native column must include the natural width of a nested row.
+    if (nested) {
+        Push(BURIN_ROW, "");
+        Push(BURIN_COLUMN, "");
+    }
     Push(BURIN_ROW, "");
     tree[used - 1].gap = 8;
     Push(BURIN_TEXTAREA, "Note");
@@ -727,6 +732,10 @@ static BOOL CheckCappedRow(uint16_t limit) {
     Push(BURIN_LINK, "Forgotten password");
     tree[used - 1].id = 4;
     Push(BURIN_END, "");
+    if (nested) {
+        Push(BURIN_END, "");
+        Push(BURIN_END, "");
+    }
     Push(BURIN_SUBMIT, "Sign in");
     tree[used - 1].id = 5;
     for (int i = 0; i < 3; ++i) Push(BURIN_END, "");
@@ -742,6 +751,7 @@ static BOOL CheckCappedRow(uint16_t limit) {
     if (![editor isKindOfClass:[TestEditor class]] || !link || !submit) return NO;
     noteValue[0] = 0;
     Type(editor, @"Hello");
+    CGRect fields[2], links[2];
     // Without a limit only a width where the row fits is checked.
     const CGFloat widths[] = { 320, 160, 100, 160, 320 };
     for (NSUInteger i = 0; i < (limit ? sizeof(widths) / sizeof(widths[0]) : 1); ++i) {
@@ -755,6 +765,12 @@ static BOOL CheckCappedRow(uint16_t limit) {
             (CGRectGetMaxX(field) > CGRectGetMinX(action) && CGRectGetMaxX(action) > CGRectGetMinX(field))))
             return NO;
         if (!limit) continue;
+        // The same width must give the same placement in both directions.
+        if (i < 2) {
+            fields[i] = field;
+            links[i] = action;
+        } else if (i > 2 && (!CGRectEqualToRect(fields[4 - i], field) || !CGRectEqualToRect(links[4 - i], action)))
+            return NO;
         // The window, and so the app, take the width offered.
         if (host.bounds.size.width != width || !Inside(field, width) || !Inside(action, width) ||
             !Inside(Placed(host, submit), width)) return NO;
@@ -791,8 +807,8 @@ int main(void) {
         if (!CheckRefusedDraft()) return 10;
         if (!CheckMaxWidth(1080)) return 11;
         if (!CheckMaxWidth(0)) return 12;
-        if (!CheckCappedRow(360)) return 13;
-        if (!CheckCappedRow(0)) return 14;
+        if (!CheckCappedRow(360, NO) || !CheckCappedRow(360, YES)) return 13;
+        if (!CheckCappedRow(0, NO)) return 14;
         return 0;
     }
 }

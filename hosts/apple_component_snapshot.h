@@ -233,40 +233,54 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
     [(_document ?: self) addSubview:slot];
 }
 
-#if !TARGET_OS_IOS
-// The compressed fitting size of an AppKit wrapping label can be zero wide.
-// For auto tracks and wrap decisions use the single-line intrinsic width.
-static CGFloat NaturalWidth(NSView *view) {
-    if (![view isKindOfClass:NSStackView.class]) return MAX(0, view.intrinsicContentSize.width);
-    NSStackView *stack = (NSStackView *)view;
+// A native stack cannot infer the width of a nested Burin flow from its
+// height-only intrinsic size. Measure the unwrapped row even after a resize.
+static CGFloat NaturalWidth(BurinView *view) {
+    if ([view isKindOfClass:BurinFlow.class])
+        return [(BurinFlow *)view measureWidth:0 height:0 place:NO].width;
+    if (![view isKindOfClass:[BurinStack class]]) return MAX(0, view.intrinsicContentSize.width);
+    BurinStack *stack = (BurinStack *)view;
+#if TARGET_OS_IOS
+    BOOL row = stack.axis == UILayoutConstraintAxisHorizontal;
+    UIEdgeInsets insets = stack.layoutMargins;
+#else
     BOOL row = stack.orientation == NSUserInterfaceLayoutOrientationHorizontal;
+    NSEdgeInsets insets = stack.edgeInsets;
+#endif
     CGFloat width = 0;
-    for (NSView *child in stack.arrangedSubviews) {
+    for (BurinView *child in stack.arrangedSubviews) {
         CGFloat childWidth = NaturalWidth(child);
         width = row ? width + childWidth + (width ? stack.spacing : 0) : MAX(width, childWidth);
     }
-    return width + stack.edgeInsets.left + stack.edgeInsets.right;
+    return width + insets.left + insets.right;
 }
-#endif
 
 static CGSize Measure(BurinView *slot, CGFloat width) {
     if ([slot isKindOfClass:BurinFlow.class])
         return [(BurinFlow *)slot measureWidth:width height:0 place:NO];
 #if TARGET_OS_IOS
-    return [slot systemLayoutSizeFittingSize:CGSizeMake(MAX(0, width), 0)
+    // A native stack can contain a wrapping flow with its own height
+    // constraint. Update it at this width before measuring the stack.
+    if (width > 0 && slot.bounds.size.width != width) {
+        CGRect frame = slot.frame;
+        frame.size.width = width;
+        slot.frame = frame;
+        [slot layoutIfNeeded];
+    }
+    CGSize size = [slot systemLayoutSizeFittingSize:CGSizeMake(MAX(0, width), 0)
             withHorizontalFittingPriority:width > 0 ? UILayoutPriorityRequired : UILayoutPriorityFittingSizeLevel
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
 #else
     NSSize size = slot.fittingSize;
-    if (!width) size.width = MAX(size.width, NaturalWidth(slot));
     // An AppKit wrapping label only knows its line count at a concrete width.
     if (width > 0 && slot.frame.size.width != width) {
         [slot setFrameSize:NSMakeSize(width, size.height)];
         [slot layoutSubtreeIfNeeded];
         size = slot.fittingSize;
     }
-    return size;
 #endif
+    if (!width) size.width = MAX(size.width, NaturalWidth(slot));
+    return size;
 }
 
 - (void)alignFrom:(NSUInteger)first to:(NSUInteger)end height:(CGFloat)height {
@@ -301,6 +315,9 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     for (NSUInteger i = 0; i < count; ++i) {
         if (tracked && main > 0 && (tracks[i].fixed || tracks[i].weight)) continue;
         CGSize size = Measure(_slots[i], row ? 0 : inner);
+        // Do not let a fractional title width round down in the float
+        // track buffer and force a nested line to wrap at its own width.
+        if (wrap && !_layout.arranged) size.width = ceil(size.width);
         naturalWidth = row ? naturalWidth + size.width : MAX(naturalWidth, size.width);
         sizes[i] = row ? size.width : size.height;
     }
