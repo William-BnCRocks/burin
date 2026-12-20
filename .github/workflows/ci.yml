@@ -237,8 +237,11 @@ jobs:
           fi
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
           javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java \
-            tests/ComponentSmoke.java tests/AndroidChoicesSmoke.java tests/FontSmoke.java tests/ComponentsVisibility.java \
+            tests/ComponentSmoke.java tests/AndroidChoicesSmoke.java tests/AndroidChoiceCommandsSmoke.java \
+            tests/FontSmoke.java tests/ComponentsVisibility.java \
             tests/AndroidDraftNavigationSmoke.java tests/AndroidNavigationSmoke.java
+          zig build components -Dcomponent-app=tests/components_android_choices.zig -Dtarget=x86_64-linux-android \
+            -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/android-choice-commands"
           for arch in aarch64 x86_64; do
             zig build components -Dtarget="$arch-linux-android" -Doptimize=ReleaseSmall -Dsluice=false
             "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \

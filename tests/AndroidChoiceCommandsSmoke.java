@@ -26,7 +26,6 @@ import android.widget.TextView;
  * In the smoke project run ./gradlew --max-workers=2 :app:installDebug, then
  * adb shell am start -S -W -n "$APPLICATION_ID/com.burin.ui.AndroidChoiceCommandsSmoke"
  * adb logcat -d -s BurinSmoke:I AndroidRuntime:E
- * The full pass requires the integrated identified disclosure ABI.
  */
 public final class AndroidChoiceCommandsSmoke extends Activity {
     static { System.loadLibrary("burinui"); }
@@ -133,15 +132,11 @@ public final class AndroidChoiceCommandsSmoke extends Activity {
         checkDraft(note);
         save("sort=a&note=draft&action=save");
 
-        if (find(root, "Legacy disclosure ABI") == null) {
-            if (find(root, "Expanded content") != null) throw new AssertionError("initially open");
-            toggle(note, true);
-            toggle(note, false);
-            save("sort=a&note=draft&action=save");
-            android.util.Log.i("BurinSmoke", "Android choice commands and disclosure passed");
-        } else {
-            android.util.Log.w("BurinSmoke", "Select only passed, disclosure unavailable on legacy ABI");
-        }
+        if (find(root, "Expanded content") != null) throw new AssertionError("initially open");
+        toggle(note, true);
+        toggle(note, false);
+        save("sort=a&note=draft&action=save");
+        android.util.Log.i("BurinSmoke", "Android choice commands and disclosure passed");
         finish();
     }
 }
