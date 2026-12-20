@@ -417,13 +417,17 @@ static NSString *SecureValue(NSSecureTextField *field) {
     return saved;
 }
 
-// A shorter committed value frees projection space, so a width this
-// projection refused is offered again by the next layout.
-- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
-    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+// A commit can free projection space. Leave the controls mounted until layout.
+- (void)retryRefusedWidth {
+    if (_refusedWidth) {
         _refusedWidth = 0;
         self.needsLayout = YES;
     }
+}
+
+- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
+    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        [self retryRefusedWidth];
 }
 
 - (void)textDidChange:(NSNotification *)note {
@@ -457,10 +461,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
 - (void)pick:(NSPopUpButton *)sender {
     if (!_root || ![sender isDescendantOf:_root]) return;
     BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)sender.tag];
+    uint32_t previous = choice.selected;
     if (![choice selectIndex:sender.indexOfSelectedItem]) {
         [sender selectItemAtIndex:choice.selected == UINT32_MAX ? -1 : (NSInteger)choice.selected];
         [self showRefusal:YES];
-    } else [self updateRefusal];
+    } else {
+        if (previous != choice.selected) [self retryRefusedWidth];
+        [self updateRefusal];
+    }
 }
 
 - (void)activate:(NSButton *)sender {
@@ -559,10 +567,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
     }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
-    if (_refusedWidth) {
-        _refusedWidth = 0;
-        self.needsLayout = YES;
-    }
+    [self retryRefusedWidth];
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (NSSecureTextField *field in [_secureFields copy]) {

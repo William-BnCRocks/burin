@@ -13,6 +13,13 @@ static int select_option(uint32_t id, uint32_t index) {
     return !reject && burin_ui_select(id, index);
 }
 
+// Simulate a wide projection that fits only the shorter "Last" label.
+static int fit_width(float width) {
+    BurinChoice choice;
+    if (width >= 600 && burin_ui_choice(2, &choice) && choice.selected == 0) return 0;
+    return burin_ui_set_viewport_width(width);
+}
+
 static unsigned saved_notes;
 static int observe_edit(uint32_t id, const char *text, uint32_t length) {
     assert(id == 4 && length == 5 && !memcmp(text, "draft", 5));
@@ -21,11 +28,13 @@ static int observe_edit(uint32_t id, const char *text, uint32_t length) {
     return accepted;
 }
 
+#define burin_ui_set_viewport_width fit_width
 #define burin_ui_edit observe_edit
 #define burin_ui_select select_option
 #include "../hosts/windows/burin_components.c"
 #undef burin_ui_select
 #undef burin_ui_edit
+#undef burin_ui_set_viewport_width
 
 static void effect(void *context, int action, const char *path, const char *body) {
     assert(context == &submissions && action == 3 && !strcmp(path, "/save"));
@@ -99,7 +108,23 @@ int main(void) {
     assert(command_target(v, 4) == note);
     caption(note, L"draft");
     assert(MoveWindow(h, 0, 0, px(v, 760), px(v, 600), TRUE));
-    assert(command_target(v, 2) == combo && GetFocus() == combo && edits == 2);
+    assert(v->refused && !v->retry && burin_ui_viewport_width() < 600);
+    reject = TRUE;
+    SendMessageW(combo, CB_SETCURSEL, 1, 0);
+    notify(h, combo, id);
+    assert(!v->retry && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0);
+    reject = FALSE;
+    SendMessageW(combo, CB_SETCURSEL, 1, 0);
+    notify(h, combo, id);
+    assert(v->retry && burin_ui_viewport_width() < 600 && IsWindow(empty));
+    MSG retry;
+    assert(PeekMessageW(&retry, h, RETRY_WIDTH, RETRY_WIDTH, PM_REMOVE));
+    DispatchMessageW(&retry);
+    assert(!v->retry && !v->refused && burin_ui_viewport_width() >= 600);
+    assert(command_target(v, 2) == combo && GetFocus() == combo && edits == 4);
+    assert(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 1);
+    SendMessageW(combo, CB_SETCURSEL, 0, 0);
+    notify(h, combo, id);
     assert(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0);
     assert(!command_target(v, 3) && !IsWindow(empty));
     // A noninteractive desktop can hide the whole top-level test window.
@@ -117,7 +142,7 @@ int main(void) {
     SendMessageW(command_target(v, 6), BM_CLICK, 0, 0);
     assert(!IsWindow(combo));
     notify(h, combo, id);
-    assert(edits == 2 && submissions == 1 && saved_notes == 1);
+    assert(edits == 5 && submissions == 1 && saved_notes == 1);
     assert(DestroyWindow(parent));
     return 0;
 }

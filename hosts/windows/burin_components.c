@@ -1711,9 +1711,10 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (event == CBN_SELCHANGE) {
                 LRESULT index = SendMessageW(it->control, CB_GETCURSEL, 0, 0);
                 if (index >= 0 && index < it->options && (uint32_t)index == it->selected) return 0;
-                if (index >= 0 && index < it->options && burin_ui_select(it->s.id, (uint32_t)index))
+                if (index >= 0 && index < it->options && burin_ui_select(it->s.id, (uint32_t)index)) {
                     it->selected = (uint32_t)index;
-                else SendMessageW(it->control, CB_SETCURSEL,
+                    if (v->refused) request_width(v);
+                } else SendMessageW(it->control, CB_SETCURSEL,
                     it->selected == UINT32_MAX ? (WPARAM)-1 : it->selected, 0);
             }
             return 0;

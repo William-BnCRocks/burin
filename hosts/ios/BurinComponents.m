@@ -358,13 +358,17 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     return saved;
 }
 
-// A shorter committed value frees projection space, so a width this
-// projection refused is offered again by the next layout.
-- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
-    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+// A commit can free projection space. Leave the controls mounted until layout.
+- (void)retryRefusedWidth {
+    if (_refusedWidth) {
         _refusedWidth = 0;
         [self setNeedsLayout];
     }
+}
+
+- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
+    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        [self retryRefusedWidth];
 }
 
 - (void)textViewDidChange:(UITextView *)field {
@@ -391,11 +395,15 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
 - (void)pickerView:(UIPickerView *)picker didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
     if (!_root || ![picker isDescendantOfView:_root]) return;
     BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)picker.tag];
+    uint32_t previous = choice.selected;
     if (![choice selectIndex:row]) {
         if (choice.selected < choice.options.count)
             [picker selectRow:choice.selected inComponent:component animated:NO];
         [self showRefusal:YES];
-    } else if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+    } else {
+        if (previous != choice.selected) [self retryRefusedWidth];
+        if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+    }
     if (choice.selected < choice.options.count) picker.accessibilityValue = choice.options[choice.selected];
 }
 
@@ -493,10 +501,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
-    if (_refusedWidth) {
-        _refusedWidth = 0;
-        [self setNeedsLayout];
-    }
+    [self retryRefusedWidth];
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (UITextView *field in [_fields copy]) {

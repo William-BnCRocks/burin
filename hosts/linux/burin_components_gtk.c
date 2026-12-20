@@ -26,7 +26,7 @@ typedef struct {
     GtkWidget *title, *query, *body, *description, *results, *list, *toast, *notice, *announcer;
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
-    // Refit: a shorter edit may let the model accept the width it refused.
+    // Refit: a shorter edit or selection may let the model accept the width it refused.
     gboolean syncing, projecting, refit;
     // A width deferred while an editor composes, and its one-shot retry.
     int width, pending;
@@ -122,6 +122,13 @@ static void burin_gtk_forget(gpointer text) {
     g_free(text);
 }
 
+static void burin_gtk_refit(BurinGtkView *view) {
+    if (!view->width || burin_ui_viewport_width() == view->width) return;
+    view->refit = TRUE;
+    if (!view->pending) view->pending = view->width;
+    burin_gtk_settle(view->root);
+}
+
 static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
     guint id = GPOINTER_TO_UINT(g_object_get_data(buffer, "burin-id"));
@@ -130,11 +137,7 @@ static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text)
     // Only a shorter accepted edit can free space for a refused width.
     gsize before = GPOINTER_TO_SIZE(g_object_get_data(buffer, "burin-length"));
     if (!rejected) g_object_set_data(buffer, "burin-length", GSIZE_TO_POINTER(len));
-    if (!rejected && len < before && view->width && burin_ui_viewport_width() != view->width) {
-        view->refit = TRUE;
-        if (!view->pending) view->pending = view->width;
-        burin_gtk_settle(root);
-    }
+    if (!rejected && len < before) burin_gtk_refit(view);
     // Keep rejected text editable, but never submit an older accepted value.
     gboolean previous = g_object_get_data(buffer, "burin-rejected") != NULL;
     if (previous != rejected) {
@@ -256,6 +259,7 @@ static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root) {
         int index = gtk_combo_box_get_active(GTK_COMBO_BOX(widget));
         if ((guint)index == choice.selected) return;
         if (!view->rejected && index >= 0) saved = burin_ui_select(id, index);
+        if (saved) burin_gtk_refit(view);
     }
     // A choice only edits its own value. Keep the other widgets and drafts mounted.
     if (!saved) burin_gtk_sync_choice(widget, root, &choice);
@@ -1571,9 +1575,10 @@ static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text
         if (GTK_IS_COMBO_BOX(target) && gtk_widget_is_sensitive(target)) {
             guint id = burin_ui_command_get(GTK_CMD_TARGET, 0);
             BurinChoice choice;
-            if (burin_ui_activate(id) == 1 && burin_ui_choice(id, &choice))
+            if (burin_ui_activate(id) == 1 && burin_ui_choice(id, &choice)) {
                 burin_gtk_sync_choice(target, v->root, &choice);
-            else
+                burin_gtk_refit(v);
+            } else
                 burin_gtk_message(v, "Could not save the choice.");
             refresh_commands(v);
             return TRUE;
@@ -1893,7 +1898,6 @@ static void cleanup(GtkWidget *root, BurinGtkView *v) {
 }
 
 static void setup_commands(GtkWidget *root, BurinGtkView *v) {
-    v->root = root;
     v->popup = g_object_ref_sink(gtk_popover_new(v->scroll));
     gtk_popover_set_position(GTK_POPOVER(v->popup), GTK_POS_BOTTOM);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -1972,6 +1976,7 @@ GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *))
     view->last_tick = command_now_ms();
     g_object_set_data_full(G_OBJECT(root), "burin-view", view, g_free);
     view->effect = effect;
+    view->root = root;
     view->refused = g_hash_table_new_full(NULL, NULL, NULL, burin_gtk_forget);
     g_signal_connect(root, "destroy", G_CALLBACK(burin_gtk_destroyed), view);
     view->message = burin_gtk_label(NULL, 0);

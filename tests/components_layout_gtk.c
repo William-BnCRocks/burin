@@ -103,7 +103,10 @@ static char *draft;
 // With room, a narrow page drops the link and fits only drafts this short.
 static gsize room;
 static char *secret;
-static BurinElement fitted[7];
+static BurinElement fitted[8];
+static gboolean choosing, reject_choice;
+static guint option;
+static const char *options[] = { "Long label", "x" };
 static gsize used(void) {
     return strlen(draft ? draft : "") + strlen(secret ? secret : "");
 }
@@ -113,7 +116,8 @@ int burin_ui_set_viewport_width(float width) {
         return 0;
     }
     width_calls++;
-    if (room && width < 600 && used() > room) return 0;
+    if (choosing && width >= 600 && used() + strlen(options[option]) > room) return 0;
+    if (!choosing && room && width < 600 && used() > room) return 0;
     gboolean wide = model_width >= 600;
     model_width = width;
     return wide != (width >= 600);
@@ -145,6 +149,7 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
         *e++ = (BurinElement){ .role = BURIN_ROW };
         *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Note", .value = draft, .id = 1 };
         *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Key", .value = secret, .id = 3 };
+        if (choosing) *e++ = (BurinElement){ .role = BURIN_SUBMIT, .text = "Sort", .id = 4 };
         if (model_width >= 600) *e++ = (BurinElement){ .role = BURIN_LINK, .text = "Other", .id = 2 };
         *e++ = (BurinElement){0};
         *e++ = (BurinElement){0};
@@ -187,20 +192,21 @@ const BurinLayout *burin_ui_layouts(void) {
 }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_choice(uint32_t id, BurinChoice *out) {
-    (void)id;
-    if (out) *out = (BurinChoice){0};
-    return 0;
+    *out = (BurinChoice){0};
+    if (!choosing || id != 4) return 0;
+    *out = (BurinChoice){ .kind = BURIN_SELECT, .selected = option, .count = 2,
+                          .label = "Sort", .label_len = 4 };
+    return 1;
 }
 const char *burin_ui_option_label(uint32_t id, uint32_t index, size_t *length) {
-    (void)id;
-    (void)index;
-    if (length) *length = 0;
-    return NULL;
+    if (!choosing || id != 4 || index >= 2) return NULL;
+    *length = strlen(options[index]);
+    return options[index];
 }
 int burin_ui_select(uint32_t id, uint32_t index) {
-    (void)id;
-    (void)index;
-    return 0;
+    if (!choosing || id != 4 || index >= 2 || reject_choice) return 0;
+    option = index;
+    return 1;
 }
 int burin_ui_password(uint32_t id) { return id != 1 && id != 5; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
@@ -807,6 +813,60 @@ static void test_capacity(void) {
     g_clear_pointer(&secret, g_free);
 }
 
+static void test_selection_capacity(void) {
+    choosing = crossing = TRUE;
+    room = 6;
+    draft = g_strdup("draft");
+    secret = g_strdup("");
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 400);
+    GtkWidget *editor = note(root);
+    gtk_widget_grab_focus(editor);
+    GtkWidget *row = child(content(child(root, 1)), 0);
+    GtkComboBox *combo = GTK_COMBO_BOX(child(child(row, 2), 1));
+    resize(window, 800);
+    g_assert_cmpint(model_width, ==, 400);
+    guint calls = width_calls;
+
+    reject_choice = TRUE;
+    gtk_combo_box_set_active(combo, 1);
+    pump();
+    g_assert_cmpint(gtk_combo_box_get_active(combo), ==, 0);
+    g_assert_cmpuint(width_calls, ==, calls);
+
+    reject_choice = FALSE;
+    gtk_combo_box_set_active(combo, 1);
+    g_assert_cmpuint(option, ==, 1);
+    g_assert_cmpint(model_width, ==, 400);
+    g_assert_cmpuint(width_calls, ==, calls);
+    pump();
+    g_assert_cmpint(model_width, ==, 800);
+    g_assert_cmpuint(width_calls, ==, calls + 1);
+    g_assert_cmpuint(links(root), ==, 1);
+    g_assert_cmpint(gtk_combo_box_get_active(combo), ==, 1);
+    assert_note(window, editor, "draft");
+
+    // Late notifications from detached controls must not overwrite the model.
+    g_object_ref(combo);
+    gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(GTK_WIDGET(combo))), GTK_WIDGET(combo));
+    gtk_combo_box_set_active(combo, 0);
+    g_assert_cmpuint(option, ==, 1);
+    g_object_unref(combo);
+    GtkTextBuffer *buffer = g_object_ref(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)));
+    gtk_widget_destroy(editor);
+    gtk_text_buffer_set_text(buffer, "x", -1);
+    g_assert_cmpstr(draft, ==, "draft");
+    g_object_unref(buffer);
+    gtk_widget_destroy(window);
+    choosing = crossing = FALSE;
+    room = 0;
+    g_clear_pointer(&draft, g_free);
+    g_clear_pointer(&secret, g_free);
+}
+
 // A link activates at the allocated width even when the model refused it for
 // the source page, so a destination that fits there can mount.
 static void test_navigation_width(void) {
@@ -1406,6 +1466,7 @@ int main(int argc, char **argv) {
     test_commands();
     test_composition();
     test_capacity();
+    test_selection_capacity();
     test_navigation_width();
     test_max_width();
     test_crowded_rows();
