@@ -1033,10 +1033,13 @@ public final class BurinComponents extends ScrollView {
     }
 
     private void perform(View target) {
-        if (!(target instanceof Button) || !live(target) || !mounted(target)
-                || !(target.getTag() instanceof Slot)) return;
-        Slot slot = (Slot)target.getTag();
-        if (slot.view != target || (slot.role != LINK && slot.role != SUBMIT)) return;
+        if (!live(target) || !mounted(target) || renderedGeneration != generation) return;
+        // A select's caption and spinner share the slot on their container.
+        View owner = target instanceof Spinner ? (View)target.getParent() : target;
+        if (!(owner.getTag() instanceof Slot)) return;
+        Slot slot = (Slot)owner.getTag();
+        if (slot.view != owner || (slot.role != LINK && slot.role != SUBMIT)) return;
+        if (target != slot.spinner && !(target instanceof Button)) return;
         // A refused draft blocks every ordinary operation. The app's palette
         // button may still open the palette, leaving the draft untouched.
         if (!rejected.isEmpty() && commandGet(16, slot.id) == 0) {
@@ -1063,11 +1066,14 @@ public final class BurinComponents extends ScrollView {
                 String previousPath = pagePath;
                 if (width > 0) readViewport();
                 boolean resized = width > 0 && !same(renderedWidth, modelWidth);
-                if (resized) resize(null);
+                // A non-choice submit returning a tree change toggles a disclosure.
+                // Its children can shift surviving editors in either direction.
+                boolean reconcile = resized || (slot.role == SUBMIT && slot.style[CHOICE] == 0);
+                if (reconcile) resize(null);
                 else rebuild();
                 boolean navigation = slot.role == LINK && !Objects.equals(previousPath, pagePath);
                 advance(navigation);
-                if (!resized && commands != null) commands.refresh();
+                if (!reconcile && commands != null) commands.refresh();
                 return;
             case 4:
                 // A palette button opened the command UI without changing the tree.
@@ -1303,7 +1309,10 @@ public final class BurinComponents extends ScrollView {
                         || !live(spinner) || !mounted(spinner) || renderedGeneration != generation) return;
                 if (selectOption(slot.id, index)) {
                     s[STATE] = index;
+                    boolean retry = !Float.isNaN(refusedWidth);
                     advance(false);
+                    // A shorter label can now fit the previously refused projection.
+                    if (retry) invalidate();
                 } else {
                     restoreSelection(slot);
                 }
