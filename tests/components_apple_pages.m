@@ -87,6 +87,10 @@ static BOOL Projected(uint32_t id) {
     for (uint32_t i = 0; id && i < used; ++i) if (tree[i].id == id) return YES;
     return NO;
 }
+static BOOL expanded;
+int burin_ui_disclosure_state(uint32_t id) {
+    return id == 91 && Projected(id) ? expanded : -1;
+}
 // Only the ID marks the palette button. Label and role are never consulted.
 static uint32_t paletteButton = 78;
 int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
@@ -98,6 +102,7 @@ int burin_ui_activate(uint32_t id) {
     ++calls;
     if (!Projected(id)) return -1;
     if (id == paletteButton && enabled) return burin_ui_command_event(1, id, NULL, 0) ? 4 : 0;
+    if (id == 91) expanded = !expanded;
     activated = id;
     return 1;
 }
@@ -442,6 +447,75 @@ static void Click(TestButton *button) {
 #endif
 }
 
+static BOOL CheckDisclosure(void) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    Push(BURIN_APP, "Example");
+    Push(BURIN_PAGE, "Inbox");
+    // Identical titles and values. Only the ABI state changes on activation.
+    Push(BURIN_SUBMIT, "詳細");
+    tree[2].id = 91;
+    Push(BURIN_SUBMIT, "詳細");
+    tree[3].id = 92;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    expanded = NO;
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 540, 520);
+    for (int step = 0; step < 3; ++step) {
+        TestButton *button = (TestButton *)[host viewWithTag:91];
+        TestButton *submit = (TestButton *)[host viewWithTag:92];
+        if (!button || !submit || expanded != (step == 1)) return NO;
+#if TARGET_OS_IOS
+        NSString *value = expanded ? NSLocalizedString(@"Expanded", @"Disclosure state") :
+            NSLocalizedString(@"Collapsed", @"Disclosure state");
+        if (![button.accessibilityLabel isEqual:@"詳細"] || ![submit.accessibilityLabel isEqual:@"詳細"] ||
+            ![button.accessibilityValue isEqual:value] || submit.accessibilityValue.length) return NO;
+#else
+        if (![button.title isEqual:@"詳細"] || ![submit.title isEqual:@"詳細"] ||
+            ![button.accessibilityRole isEqual:NSAccessibilityDisclosureTriangleRole] ||
+            ![button.accessibilityLabel isEqual:@"詳細"] || ![button.accessibilityValue isEqual:@(expanded)] ||
+            button.isAccessibilityExpanded != expanded ||
+            ![submit.accessibilityRole isEqual:NSAccessibilityButtonRole]) return NO;
+#endif
+        Click(step < 2 ? button : submit);
+    }
+    return activated == 92 && !expanded;
+}
+
+#if TARGET_OS_IOS
+static BOOL CheckChoiceAnchors(UIView *surface) {
+    UIView *original = [surface valueForKey:@"controls"];
+    UIView *controls = [[UIView alloc] initWithFrame:surface.bounds];
+    [surface addSubview:controls];
+    [surface setValue:controls forKey:@"controls"];
+    UIView *panel = [surface valueForKey:@"panel"];
+    UISwitch *toggle = [UISwitch new];
+    UIPickerView *picker = [[UIPickerView alloc] initWithFrame:CGRectMake(0, 0, 300, 162)];
+    UISwitch *unrelated = [UISwitch new];
+    unrelated.tag = 76;
+    [controls addSubview:unrelated];
+    [controls addSubview:toggle];
+    [controls addSubview:picker];
+    toggle.tag = picker.tag = 77;
+    toggle.frame = CGRectMake(0, 20, 51, 31);
+    for (UIView *anchor in @[toggle, picker]) {
+        toggle.hidden = anchor == picker;
+        [surface setNeedsLayout];
+        [surface layoutIfNeeded];
+        if (fabs(CGRectGetMinY(panel.frame) - CGRectGetMaxY(anchor.frame)) > 1) return NO;
+    }
+    [surface setValue:original forKey:@"controls"];
+    [controls removeFromSuperview];
+    return YES;
+}
+#endif
+
 static BOOL CheckCommands(void) {
     used = 0;
     memset(layouts, 0, sizeof(layouts));
@@ -492,6 +566,9 @@ static BOOL CheckCommands(void) {
     Click(items[0]);
     Resize(host, 360, 420);
     if (mode != 2 || !search.hidden || !FindLabel(surface, @"Review the current file.")) return NO;
+#if TARGET_OS_IOS
+    if (!CheckChoiceAnchors(surface)) return NO;
+#endif
     Click([surface valueForKey:@"dismiss"]);
     if (mode || !surface.hidden) return NO;
 #if !TARGET_OS_IOS
@@ -1169,6 +1246,7 @@ int main(void) {
 #endif
         if (!CheckRowTracks(BURIN_COLUMN, 1080) || !CheckRowTracks(BURIN_CARD, 1080) ||
             !CheckRowTracks(BURIN_FORM, 1080) || !CheckRowTracks(BURIN_COLUMN, 0)) return 17;
+        if (!CheckDisclosure()) return 18;
         return 0;
     }
 }

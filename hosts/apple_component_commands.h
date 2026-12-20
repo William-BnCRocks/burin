@@ -18,6 +18,11 @@ static NSString *CommandString(uint32_t kind, uint32_t index) {
 
 static BurinView *CommandControl(BurinView *view, uint32_t identity) {
     if (!identity) return nil;
+#if TARGET_OS_IOS
+    if (view.hidden || view.alpha <= 0) return nil;
+    if (view.tag == identity && ([view isKindOfClass:UISwitch.class] ||
+        [view isKindOfClass:UIPickerView.class])) return view;
+#endif
     if ([view isKindOfClass:[BurinCommandButton class]] && view.tag == identity) return view;
 #if TARGET_OS_IOS
     if ([view isKindOfClass:UITextView.class] && view.tag == identity) return view;

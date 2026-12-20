@@ -67,6 +67,7 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 @property(nonatomic, readonly, copy) NSString *pagePath;
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count;
 - (BurinChoiceSnapshot *)choice:(uint32_t)identity;
+- (NSNumber *)disclosureState:(uint32_t)identity;
 - (NSString *)commit:(NSString *)text forField:(uint32_t)field;
 - (BOOL)matchesShell:(BurinSnapshot *)other;
 - (BOOL)matchesPage:(BurinSnapshot *)other;
@@ -75,6 +76,7 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 @implementation BurinSnapshot {
     NSArray *_shell, *_page;
     NSMutableDictionary<NSNumber *, BurinChoiceSnapshot *> *_choices;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_disclosures;
     NSMutableDictionary<NSNumber *, NSString *> *_shellValues, *_pageValues;
 }
 
@@ -108,7 +110,13 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
             if (!_choices) _choices = [NSMutableDictionary dictionary];
             _choices[@(e.id)] = choice;
         }
-        [target addObject:@[@(e.role), @(e.id), choice ?: (id)String(e.text), value,
+        // A disclosure can change state without changing its title or children.
+        int state = e.role == BURIN_SUBMIT && e.id && !choice ? burin_ui_disclosure_state(e.id) : -1;
+        if (state >= 0) {
+            if (!_disclosures) _disclosures = [NSMutableDictionary dictionary];
+            _disclosures[@(e.id)] = @(state);
+        }
+        [target addObject:@[@(state), @(e.role), @(e.id), choice ?: (id)String(e.text), value,
             @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight), String(burin_ui_font_family(&items[i])),
             @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align)]];
         [target addObject:[NSData dataWithBytes:&layouts[i] length:sizeof(BurinLayout)]];
@@ -138,6 +146,10 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 
 - (BurinChoiceSnapshot *)choice:(uint32_t)identity {
     return _choices[@(identity)];
+}
+
+- (NSNumber *)disclosureState:(uint32_t)identity {
+    return _disclosures[@(identity)];
 }
 
 // Never compare marked text or rejected drafts with committed model text.

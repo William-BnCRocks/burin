@@ -641,6 +641,14 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
                     e.align == 2 ? UIControlContentHorizontalAlignmentTrailing : UIControlContentHorizontalAlignmentLeading;
                 BurinApplyStyle(button, e);
                 if (e.role == BURIN_LINK) button.accessibilityTraits = UIAccessibilityTraitLink;
+                else {
+                    NSNumber *state = [next disclosureState:e.id];
+                    if (state) {
+                        button.accessibilityValue = state.boolValue ?
+                            NSLocalizedString(@"Expanded", @"Disclosure state") :
+                            NSLocalizedString(@"Collapsed", @"Disclosure state");
+                    }
+                }
                 button.tag = e.id;
                 [button addTarget:self action:@selector(activate:) forControlEvents:UIControlEventTouchUpInside];
                 [parent addArrangedSubview:button];

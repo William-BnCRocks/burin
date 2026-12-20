@@ -730,6 +730,15 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 }];
                 button.tag = e.id;
                 if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
+                else {
+                    NSNumber *state = [next disclosureState:e.id];
+                    if (state) {
+                        [button setAccessibilityRole:NSAccessibilityDisclosureTriangleRole];
+                        [button setAccessibilityLabel:text];
+                        [button setAccessibilityValue:state];
+                        [button setAccessibilityExpanded:state.boolValue];
+                    }
+                }
                 BurinApplyStyle(button, e);
                 // A long title may wrap. It must not enlarge a capped window.
                 if (limit) [button setContentCompressionResistancePriority:NSLayoutPriorityDragThatCannotResizeWindow - 1
