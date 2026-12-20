@@ -2,6 +2,7 @@
 #import <TargetConditionals.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
+#import "ios_test_tap.h"
 typedef UIView View;
 typedef UISwitch Toggle;
 typedef UIPickerView Picker;
@@ -103,7 +104,7 @@ static int Check(void) {
 #if TARGET_OS_IOS
     note.text = @"draft";
     toggle.on = NO;
-    [toggle sendActionsForControlEvents:UIControlEventValueChanged];
+    DispatchControlEvent(toggle, UIControlEventValueChanged);
 #else
     note.string = @"draft";
     [toggle performClick:nil];
@@ -118,7 +119,7 @@ static int Check(void) {
     note = Find(host, [Editor class], 4);
 #if TARGET_OS_IOS
     if (![note.text isEqual:@"draft"]) return 7;
-    [(UIButton *)Find(host, UIButton.class, 5) sendActionsForControlEvents:UIControlEventTouchUpInside];
+    Tap(Find(host, UIButton.class, 5));
 #else
     if (![note.string isEqual:@"draft"]) return 7;
     [(NSButton *)Find(host, NSButton.class, 5) performClick:nil];

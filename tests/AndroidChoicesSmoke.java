@@ -81,15 +81,23 @@ public final class AndroidChoicesSmoke extends Activity {
         sort.setSelection(invalid);
         sort.getOnItemSelectedListener().onItemSelected(sort, null, invalid, invalid);
         if (sort.getSelectedItemPosition() != 0) throw new AssertionError("refused selection");
+        // Check the offset before focusing an editor. Android can scroll a
+        // focused text field into view as its position changes.
+        root.scrollTo(0, 40);
+        settle(800);
+        if (root.getScrollY() != 40 || find(root, "Empty") != null)
+            throw new AssertionError("scroll after widening");
+        settle(400);
+        if (root.getScrollY() != 40 || find(root, "Empty") == null)
+            throw new AssertionError("scroll after narrowing");
         EditText note = (EditText)field("Note");
         note.setText("draft");
         note.requestFocus();
         note.setSelection(2);
         settle(400);
-        root.scrollTo(0, 40);
         settle(800);
         if (find(root, "Empty") != null || field("Note") != note || !note.hasFocus()
-                || note.getSelectionStart() != 2 || root.getScrollY() != 40
+                || note.getSelectionStart() != 2 || !"draft".contentEquals(note.getText())
                 || field("Sort: α") != sort || !"A: 猫".equals(sort.getSelectedItem()))
             throw new AssertionError("reflow");
         sort.getOnItemSelectedListener().onItemSelected(sort, null, 1, 1);
