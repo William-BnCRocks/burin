@@ -13,7 +13,7 @@ tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
-mkdir "$tmp/hooks" "$tmp/home" "$tmp/bin" "$tmp/hook-tmp"
+mkdir "$tmp/hooks" "$tmp/home" "$tmp/bin" "$tmp/hook-tmp" "$tmp/copies"
 if [ $# -gt 0 ]; then
   git -C "$root" archive "$1" .githooks | tar -x -C "$tmp/hooks"
 else
@@ -37,8 +37,12 @@ case "\${1:-}" in
   version) echo 9.9.9 ;;
   build)
     if [ -e .git ]; then repo=repo; else repo=none; fi
-    tree=\$(find . -type f -exec cksum {} + | LC_ALL=C sort | cksum)
-    printf '%s|%s|GIT_DIR=%s|%s|%s\n' "\$PWD" "\$*" "\${GIT_DIR:-}" "\$repo" "\$tree" >>"$log"
+    copy=-
+    if [ "\${2:-}" = audit ]; then
+      copy="$tmp/copies/\$(ls "$tmp/copies" | wc -l | tr -d ' ')"
+      cp -RPp . "\$copy"
+    fi
+    printf '%s|%s|GIT_DIR=%s|%s|%s\n' "\$PWD" "\$*" "\${GIT_DIR:-}" "\$repo" "\$copy" >>"$log"
     [ ! -e fail-build ] ;;
   *) exec "$real_zig" "\$@" ;;
 esac
@@ -89,12 +93,30 @@ private_builds() {
   echo "$n"
 }
 built_privately() { check "built $1 private checkouts" [ "$(private_builds)" -eq "$1" ]; }
-built_commit() { # the audited tree is exactly the files of this commit
-  rm -rf "$tmp/expect"
-  mkdir "$tmp/expect"
-  git archive "$1" | tar -x -C "$tmp/expect"
-  tree=$(cd "$tmp/expect" && find . -type f -exec cksum {} + | LC_ALL=C sort | cksum)
-  check "audited exactly the files of $1" grep -qF "|build audit -j2 --summary all --cache-dir $repo/.git/burin-pre-push-cache|GIT_DIR=|none|$tree" "$log"
+tab=$(printf '\t')
+same_tree() ( # commit dir: raw committed bytes, modes and symlinks, nothing else
+  git ls-tree -r -z --full-tree "$1" | tr '\n\000' '\001\n' >"$tmp/want"
+  n=0
+  while IFS= read -r entry; do
+    meta=${entry%%"$tab"*} path=${entry#*"$tab"}
+    mode=${meta%% *} oid=${meta##* } f="$2/$path"
+    n=$((n + 1))
+    case $mode in
+      120000) [ -L "$f" ] && [ "$(readlink "$f")" = "$(git cat-file blob "$oid")" ] || exit 1 ;;
+      100755) [ -f "$f" ] && [ ! -L "$f" ] && [ -x "$f" ] || exit 1 ;;
+      100644) [ -f "$f" ] && [ ! -L "$f" ] && [ ! -x "$f" ] || exit 1 ;;
+      *) exit 1 ;;
+    esac
+    [ -L "$f" ] || [ "$(git hash-object --no-filters -- "$f")" = "$oid" ] || exit 1
+  done <"$tmp/want"
+  [ "$(find "$2" \( -type f -o -type l \) | wc -l)" -eq "$n" ]
+)
+built_commit() { # some audited tree is exactly this commit
+  found=1
+  while IFS='|' read -r _ args _ _ copy; do
+    case "$args" in "build audit "*) same_tree "$1" "$copy" && found=0 ;; esac
+  done <"$log"
+  check "audited exactly the committed files of $1" [ "$found" -eq 0 ]
 }
 state() { # everything a push must leave alone
   git rev-parse HEAD
@@ -205,6 +227,23 @@ printf 'x\n' >docs/zig-pkg.md
 git add -A
 expect pass "names that only resemble caches" commit lookalike
 
+for secret in config/.env config/.env.local "nested dir/deep/.env.production" .env.local; do
+  mkdir -p "$(dirname "$secret")"
+  printf 'TOKEN=x\n' >"$secret"
+  git add -A
+  expect fail "env file $secret" commit secret
+  says "blocked path: $secret"
+  git reset -q --hard
+  git clean -qfd
+done
+mkdir -p config docs
+printf 'x\n' >config/.envrc
+printf 'x\n' >config/env.example
+printf 'x\n' >config/my.env
+printf 'x\n' >docs/.environment
+git add -A
+expect pass "names that only resemble env files" commit envlike
+
 printf '%s\n// %s\n' "$good" "hack around it" >"dir with space/a.zig"
 git add -A
 expect fail "workaround comment" commit comment
@@ -254,6 +293,13 @@ printf '%s\n' "$bad" >"ignored/scratch.zig"
 mkdir -p .git/info
 printf 'ignored/\n.zig-cache/\n' >.git/info/exclude
 expect pass "exact cache names only, ignored files untouched" tracked
+mkdir -p "config dir"
+printf 'TOKEN=x\n' >"config dir/.env.local"
+git add -A
+git commit -q --no-verify -m env
+expect fail "tracked nested env file" tracked
+says "blocked path: config dir/.env.local"
+git reset -q --hard HEAD~1
 
 # pre-push
 fixture push
@@ -362,6 +408,46 @@ expect fail "failing build of a private checkout" push failing
 built_privately 1
 
 expect pass "ref deletion" push :refs/heads/elsewhere
+builds 0
+
+# The audited snapshot holds raw committed bytes whatever attributes and filters say.
+fixture raw
+printf '#!/bin/sh\necho tool\n' >tool.sh
+chmod +x tool.sh
+ln -s "dir with space/a.zig" link
+printf '// $Id$\n%s\n' "$good" >"dir with space/ident.zig"
+printf 'subst $Format:%%H$\nline two\n' >notes.txt
+printf 'dropped by export\n' >export-ignored.txt
+printf 'build.zig filter=probe ident\n*.txt export-subst text eol=crlf\nexport-ignored.txt export-ignore\n' >.gitattributes
+git -c core.safecrlf=false add -A
+git commit -q --no-verify -m attributes
+marker="$tmp/smudge-ran"
+printf '#!/bin/sh\necho ran >>"%s"\nsed "s/^/SMUDGED /"\n' "$marker" >"$tmp/bin/probe"
+chmod +x "$tmp/bin/probe"
+mkdir -p .git/info
+printf '*.zig filter=probe ident\n* text=auto eol=crlf\n' >.git/info/attributes
+printf '*.zon filter=probe\ntool.sh filter=probe\n' >"$tmp/attributes"
+git config core.attributesFile "$tmp/attributes"
+git config filter.probe.smudge "'$tmp/bin/probe'"
+git config filter.probe.clean cat
+git config core.autocrlf true
+printf '[filter "probe"]\n\tsmudge = %s\n[core]\n\tautocrlf = true\n\teol = crlf\n' "'$tmp/bin/probe'" >"$tmp/global.gitconfig"
+before=$(state)
+expect pass "filters, ident, eol and export attributes" env GIT_CONFIG_GLOBAL="$tmp/global.gitconfig" git push -q origin main
+built_privately 1
+built_commit main
+check "no smudge filter ran" [ ! -e "$marker" ]
+check "worktree, index and refs unchanged" [ "$(state)" = "$before" ]
+check "the probe filter would have changed the bytes" sh -c 'printf "a\n" | "$1" | grep -qx "SMUDGED a"' _ "$tmp/bin/probe"
+rm -f "$marker"
+
+blob=$(printf 'x\n' | git hash-object -w --stdin)
+escape=$(printf '100644 blob %s\tevil\n' "$blob" | git mktree)
+escape=$(printf '040000 tree %s\t..\n' "$escape" | git mktree)
+escape=$(printf '040000 tree %s\t..\n' "$escape" | git mktree)
+escape=$(git commit-tree -p HEAD -m escape "$escape")
+expect fail "crafted tree path escaping the snapshot" push "$escape:refs/heads/escape"
+says "unsafe tree path ../../evil"
 builds 0
 
 [ "$failures" -eq 0 ] || { echo "githooks: $failures failing checks" >&2; exit 1; }

@@ -77,9 +77,9 @@ done <"$tmp/commits"
 
 # 3. Build checks for each pushed commit, always on a private snapshot of exactly that commit:
 # untracked, ignored, sparse or assume-unchanged files in the checkout can never leak in.
-# The snapshot comes from a private index, so the user's worktree, index and refs stay
-# untouched and no hooks or repository apply there. A persistent cache in the git directory
-# keeps repeat pushes incremental.
+# Blobs are written raw from the object store, so no attributes, filters, ident, eol
+# conversion or export rules apply, and the user's worktree, index and refs stay untouched.
+# A persistent cache in the git directory keeps repeat pushes incremental.
 cache="$(git rev-parse --path-format=absolute --git-common-dir)/burin-pre-push-cache"
 verify() (
   cd "$1"
@@ -100,12 +100,48 @@ verify() (
   fi
 )
 
+tab="$(printf '\t')"
+snapshot() ( # commit dir
+  umask 022
+  git -c core.quotePath=false ls-tree -r -z --full-tree "$1" >"$tmp/tree"
+  tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/entries"
+  while IFS= read -r entry; do
+    meta="${entry%%"$tab"*}"
+    path="${entry#*"$tab"}"
+    mode="${meta%% *}"
+    oid="${meta##* }"
+    dest="$2/$path"
+    case "/$path/" in
+      *//* | */./* | */../*)
+        echo "pre-push: unsafe tree path $path" >&2
+        exit 1
+        ;;
+      */*/*/) [ -d "${dest%/*}" ] || mkdir -p "${dest%/*}" ;;
+    esac
+    case "$mode" in
+      100644 | 100755)
+        git cat-file blob "$oid" >"$dest"
+        [ "$mode" = 100644 ] || chmod 755 "$dest"
+        ;;
+      120000)
+        if ! ln -s "$(git cat-file blob "$oid")" "$dest"; then
+          echo "pre-push: cannot create symlink $path in the snapshot" >&2
+          exit 1
+        fi
+        ;;
+      160000) mkdir -p "$dest" ;;
+      *)
+        echo "pre-push: unsupported tree entry $mode $path" >&2
+        exit 1
+        ;;
+    esac
+  done <"$tmp/entries"
+)
+
 while IFS= read -r commit; do
-  rm -rf "$tmp/checkout" "$tmp/index"
+  rm -rf "$tmp/checkout"
   mkdir "$tmp/checkout"
-  GIT_INDEX_FILE="$tmp/index" git read-tree "$commit"
-  GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/checkout/"
-  rm -f "$tmp/index"
+  snapshot "$commit" "$tmp/checkout"
   verify "$tmp/checkout" </dev/null
   rm -rf "$tmp/checkout"
 done <"$tmp/commits"
