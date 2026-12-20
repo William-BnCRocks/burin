@@ -637,6 +637,8 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
                 CGFloat p = e.padding;
                 config.contentInsets = NSDirectionalEdgeInsetsMake(p, p, p, p);
                 UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+                // An attributed configuration title is not always the accessible name.
+                button.accessibilityLabel = text;
                 button.contentHorizontalAlignment = e.align == 1 ? UIControlContentHorizontalAlignmentCenter :
                     e.align == 2 ? UIControlContentHorizontalAlignmentTrailing : UIControlContentHorizontalAlignmentLeading;
                 BurinApplyStyle(button, e);

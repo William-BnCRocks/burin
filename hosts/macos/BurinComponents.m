@@ -729,12 +729,12 @@ static NSString *SecureValue(NSSecureTextField *field) {
                     NSParagraphStyleAttributeName: paragraph,
                 }];
                 button.tag = e.id;
+                [button setAccessibilityLabel:text];
                 if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
                 else {
                     NSNumber *state = [next disclosureState:e.id];
                     if (state) {
                         [button setAccessibilityRole:NSAccessibilityDisclosureTriangleRole];
-                        [button setAccessibilityLabel:text];
                         [button setAccessibilityValue:state];
                         [button setAccessibilityExpanded:state.boolValue];
                     } else {

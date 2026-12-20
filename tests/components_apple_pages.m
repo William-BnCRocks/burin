@@ -470,16 +470,18 @@ static BOOL CheckDisclosure(void) {
     for (int step = 0; step < 3; ++step) {
         TestButton *button = (TestButton *)[host viewWithTag:91];
         TestButton *submit = (TestButton *)[host viewWithTag:92];
-        if (!button || !submit || expanded != (step == 1)) return NO;
+        if (!button || !submit || expanded != (step == 1) ||
+            ![button.accessibilityLabel isEqual:@"詳細"] || ![submit.accessibilityLabel isEqual:@"詳細"]) return NO;
 #if TARGET_OS_IOS
         NSString *value = expanded ? NSLocalizedString(@"Expanded", @"Disclosure state") :
             NSLocalizedString(@"Collapsed", @"Disclosure state");
-        if (![button.accessibilityLabel isEqual:@"詳細"] || ![submit.accessibilityLabel isEqual:@"詳細"] ||
+        if (![button.configuration.attributedTitle.string isEqual:@"詳細"] ||
+            ![submit.configuration.attributedTitle.string isEqual:@"詳細"] ||
             ![button.accessibilityValue isEqual:value] || submit.accessibilityValue.length) return NO;
 #else
         if (![button.title isEqual:@"詳細"] || ![submit.title isEqual:@"詳細"] ||
             ![button.accessibilityRole isEqual:NSAccessibilityDisclosureTriangleRole] ||
-            ![button.accessibilityLabel isEqual:@"詳細"] || ![button.accessibilityValue isEqual:@(expanded)] ||
+            ![button.accessibilityValue isEqual:@(expanded)] ||
             button.isAccessibilityExpanded != expanded ||
             ![submit.accessibilityRole isEqual:NSAccessibilityButtonRole]) return NO;
 #endif
