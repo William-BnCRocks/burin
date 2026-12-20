@@ -92,6 +92,32 @@ int main(int argc, char **argv) {
     expected = "body=New&intent=send";
     gtk_button_clicked(GTK_BUTTON(find_widget(root, "Send")));
     g_assert_cmpint(submitted, ==, 2);
+    // The editor's authored border frames its whole box, not a shifted copy.
+    while (gtk_events_pending()) gtk_main_iteration();
+    GtkStyleContext *style = gtk_widget_get_style_context(next);
+    GtkBorder border;
+    gtk_style_context_get_border(style, gtk_style_context_get_state(style), &border);
+    g_assert_cmpint(border.left, >, 0);
+    GdkRGBA *color;
+    gtk_style_context_get(style, gtk_style_context_get_state(style), "border-left-color", &color, NULL);
+    g_assert_cmpfloat(color->alpha, ==, 1);
+    uint32_t frame = 0xff000000u | (uint32_t)(color->red * 255 + .5) << 16 |
+                     (uint32_t)(color->green * 255 + .5) << 8 | (uint32_t)(color->blue * 255 + .5);
+    gdk_rgba_free(color);
+    int width = gtk_widget_get_allocated_width(next), height = gtk_widget_get_allocated_height(next);
+    surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    cr = cairo_create(surface);
+    gtk_widget_draw(next, cr);
+    cairo_surface_flush(surface);
+    const unsigned char *row = cairo_image_surface_get_data(surface) + height / 2 * cairo_image_surface_get_stride(surface);
+    memcpy(&pixel, row, sizeof pixel);
+    g_assert_cmphex(pixel, ==, frame);
+    memcpy(&pixel, row + (width - 1) * 4, sizeof pixel);
+    g_assert_cmphex(pixel, ==, frame);
+    memcpy(&pixel, row + border.left * 4, sizeof pixel);
+    g_assert_cmphex(pixel, !=, frame);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
     gtk_widget_destroy(window);
     return 0;
 }

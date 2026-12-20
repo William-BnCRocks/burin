@@ -85,8 +85,8 @@ static void burin_gtk_apply_css(GtkWidget *widget, GString *css) {
     g_string_free(css, TRUE);
 }
 
-static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char *font_family) {
-    GString *css = g_string_new("* { background-image: none; color: ");
+static void burin_gtk_declare(GString *css, const BurinElement *e, const char *font_family) {
+    g_string_append(css, "background-image: none; color: ");
     burin_gtk_color(css, e->foreground);
     g_string_append(css, "background-color: ");
     burin_gtk_color(css, e->background);
@@ -99,6 +99,11 @@ static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char
     if (e->weight)
         g_string_append_printf(css, "font-weight: %d;", CLAMP((e->weight + 50) / 100, 1, 9) * 100);
     burin_gtk_font_family(css, font_family);
+}
+
+static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char *font_family) {
+    GString *css = g_string_new("* {");
+    burin_gtk_declare(css, e, font_family);
     burin_gtk_apply_css(widget, css);
     if (e->min_height)
         gtk_widget_set_size_request(widget, -1, e->min_height);
@@ -365,8 +370,20 @@ static void burin_editor_init(BurinEditor *editor) {
     (void)editor;
 }
 
+// GTK3 draws no frame for a text view node, and draws the box of its text
+// node offset by the view's padding and border, clipped at the far edges. The
+// view keeps the authored box, so frame it over the visible text.
+static gboolean burin_editor_draw(GtkWidget *widget, cairo_t *cr) {
+    gboolean done = GTK_WIDGET_CLASS(burin_editor_parent_class)->draw(widget, cr);
+    if (gtk_cairo_should_draw_window(cr, gtk_text_view_get_window(GTK_TEXT_VIEW(widget), GTK_TEXT_WINDOW_TEXT)))
+        gtk_render_frame(gtk_widget_get_style_context(widget), cr, 0, 0, gtk_widget_get_allocated_width(widget),
+                         gtk_widget_get_allocated_height(widget));
+    return done;
+}
+
 static void burin_editor_class_init(BurinEditorClass *klass) {
     GTK_WIDGET_CLASS(klass)->get_preferred_width = burin_editor_width;
+    GTK_WIDGET_CLASS(klass)->draw = burin_editor_draw;
 }
 
 // When the vertical scrollbar keeps toggling, GTK shows both bars whatever
@@ -459,7 +476,14 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
     gtk_container_add(GTK_CONTAINER(scroll), editor);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
-    burin_gtk_style(editor, e, font_family);
+    // Style the text node apart from the view, which owns the box.
+    GString *css = g_string_new("textview text { background-image: none; background-color: transparent; color: ");
+    burin_gtk_color(css, e->foreground);
+    g_string_append(css, "} textview {");
+    burin_gtk_declare(css, e, font_family);
+    burin_gtk_apply_css(editor, css);
+    if (e->min_height)
+        gtk_widget_set_size_request(editor, -1, e->min_height);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), e->min_height);
 
     g_object_set_data(G_OBJECT(editor), "burin-id", GUINT_TO_POINTER(e->id));
