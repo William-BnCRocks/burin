@@ -112,6 +112,7 @@ typedef NSStackView BurinStack;
 // document-sized child retains its old frame. Notify those groups explicitly.
 @interface BurinViewport : BurinScroll
 @property(nonatomic, readonly) NSHashTable<BurinView *> *groups;
+@property(nonatomic, strong) NSObject *sizingPass;
 @end
 @implementation BurinViewport
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -161,17 +162,17 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
     CGFloat _padding, _gap, _minHeight;
     NSNumber *_key;
     NSValue *_restore;
-    __weak BurinScroll *_viewport;
+    __weak BurinViewport *_viewport;
     BurinScroll *_scroll;
     BurinView *_document;
     NSMutableArray<BurinView *> *_slots, *_suppressed;
     NSMutableData *_tracks;
     NSMutableDictionary<NSNumber *, NSNumber *> *_fieldInsets;
     uint16_t _lineAlignment;
+    BOOL _measuring;
     CGSize _lastBounds;
-    CGSize _natural, _naturalViewport;
-    BOOL _hasNatural;
-    CGSize _pendingFit, _fitViewport;
+    CGSize _natural, _fit;
+    __weak NSObject *_naturalPass, *_fitPass;
     CGFloat _lastWidth;
     NSLayoutConstraint *_height;
 }
@@ -228,8 +229,8 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
 }
 
 - (void)addSlot:(BurinView *)slot track:(BurinLayout)track element:(BurinElement)element {
-    _hasNatural = NO;
-    _pendingFit = CGSizeZero;
+    _naturalPass = nil;
+    _fitPass = nil;
     [_tracks appendBytes:&track length:sizeof(track)];
     if (!_layout.arranged && element.role == BURIN_TEXTAREA) {
         if (!_fieldInsets) _fieldInsets = [NSMutableDictionary dictionary];
@@ -334,17 +335,34 @@ static CGSize Measure(BurinView *slot, CGFloat width, BOOL place) {
 }
 
 - (CGSize)measureWidth:(CGFloat)width height:(CGFloat)height place:(BOOL)place {
-    // A row first asks for each natural width, then for the wrapped height
-    // at the chosen width. Reuse the unconstrained result inside nested rows
-    // so a chain of auto tracks does not double its work at every level.
-    BOOL natural = !place && !width && !height;
-    CGSize viewport = _viewport.bounds.size;
-    // Auto Layout can ask several times about the same upcoming width.
-    // Reuse that result until layout. Always remeasure at the current
-    // width, where a live control may have changed.
-    BOOL fit = !place && width > 0 && !height && width != _lastWidth;
-    if (fit && width == _pendingFit.width && CGSizeEqualToSize(viewport, _fitViewport)) return _pendingFit;
-    if (natural && _hasNatural && CGSizeEqualToSize(viewport, _naturalViewport)) return _natural;
+    // Rows first ask for natural widths, then for heights at the chosen
+    // widths. Share both results only within that walk of the subtree.
+    // A control can change between queries even before layout runs.
+    BurinViewport *viewport = _viewport;
+    NSObject *pass = viewport.sizingPass;
+    BOOL reuse = pass && !place && !height;
+    if (reuse && !width && _naturalPass == pass) return _natural;
+    if (reuse && width > 0 && _fitPass == pass && _fit.width == width) return _fit;
+    if (!pass) viewport.sizingPass = [NSObject new];
+    BOOL previous = _measuring;
+    _measuring = YES;
+    @try {
+        CGSize size = [self fitWidth:width height:height place:place];
+        if (reuse && !width) {
+            _natural = size;
+            _naturalPass = pass;
+        } else if (reuse && width > 0) {
+            _fit = size;
+            _fitPass = pass;
+        }
+        return size;
+    } @finally {
+        _measuring = previous;
+        if (!pass) viewport.sizingPass = nil;
+    }
+}
+
+- (CGSize)fitWidth:(CGFloat)width height:(CGFloat)height place:(BOOL)place {
     NSUInteger count = _slots.count;
     CGFloat gap = count ? _gap * (count - 1) : 0;
     BOOL collapsed = _viewport.bounds.size.width < _layout.collapse_below;
@@ -466,20 +484,27 @@ static CGSize Measure(BurinView *slot, CGFloat width, BOOL place) {
             cursor += sizes[i] + _gap;
         }
     }
-    if (fit) {
-        _fitViewport = viewport;
-        _pendingFit = CGSizeMake(width, height);
-    }
-    if (natural) {
-        _natural = CGSizeMake(width, height);
-        _naturalViewport = viewport;
-        _hasNatural = YES;
-    }
     return CGSizeMake(width, height);
 }
 
 - (CGSize)intrinsicContentSize {
-    return CGSizeMake(-1, [self measureWidth:self.bounds.size.width height:0 place:NO].height);
+    // Fitting a native stack can ask for this flow's height again while
+    // its slots have temporary frames. Let the outer query finish the fit.
+    if (_measuring) return CGSizeMake(-1, self.bounds.size.height);
+    CGFloat width = self.bounds.size.width;
+    CGFloat height = [self measureWidth:width height:0 place:NO].height;
+    // A stack holds the fitted height in a constraint. A text edit can
+    // change that fit without resizing the viewport or the row. Refresh
+    // the constraint in layout, never while answering a sizing query.
+    if (_height && width > 0 && width == _lastWidth && height != _height.constant) {
+        _lastWidth = 0;
+#if TARGET_OS_IOS
+        [self setNeedsLayout];
+#else
+        self.needsLayout = YES;
+#endif
+    }
+    return CGSizeMake(-1, height);
 }
 
 #if TARGET_OS_IOS
@@ -503,7 +528,6 @@ static CGSize Measure(BurinView *slot, CGFloat width, BOOL place) {
     [super layout];
 #endif
     CGSize size = self.bounds.size;
-    _pendingFit = CGSizeZero;
     if (!size.width) {
         [self suppress:YES];
         return;

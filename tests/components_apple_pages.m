@@ -801,6 +801,15 @@ static BOOL Bounded(CGRect frame, CGSize size) {
         CGRectGetMaxX(frame) <= size.width + 0.5 && CGRectGetMaxY(frame) <= size.height + 0.5;
 }
 
+// Ask for layout without changing the viewport or the row width.
+static BOOL CheckLinkHeight(View *host, CGFloat expected) {
+    Resize(host, host.bounds.size.width, host.bounds.size.height);
+    View *row = Slot([host viewWithTag:7]).superview, *submit = [host viewWithTag:5];
+    if (!row || !submit) return NO;
+    return fabs(row.bounds.size.height - expected) < 0.5 &&
+           fabs(CGRectGetMinY(Placed(host, submit)) - CGRectGetMaxY(Placed(host, row))) < 0.5;
+}
+
 // Cross the point where padding consumes all available width. Each link
 // gets a separate line and the submit button stays below the row. Restore
 // the same geometry on the way back, including inside a native column.
@@ -822,6 +831,7 @@ static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
     tree[used - 1].padding = padding;
     tree[used - 1].gap = gap;
     if (groupLink) Push(BURIN_ROW, "");
+    const uint32_t link = used;
     Push(BURIN_LINK, "Help");
     tree[used - 1].id = 6;
     if (groupLink) Push(BURIN_END, "");
@@ -896,8 +906,63 @@ static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
                              !CGRectEqualToRect(seconds[6 - i], two) || !CGRectEqualToRect(submits[6 - i], below)))
             return NO;
     }
+    // Changing a nested link can wrap its sibling without changing the
+    // row width. Both the expansion and the shrink must be visible now.
+    if (groupLink && !nested) {
+        View *row = Slot(reset).superview;
+        if (!row) return NO;
+        CGFloat initial = row.intrinsicContentSize.height;
+        NSString *title = @"Help for the current project, setup and documentation";
+#if TARGET_OS_IOS
+        UIButton *button = (UIButton *)help;
+        UIButtonConfiguration *original = button.configuration;
+        NSAttributedString *saved = original.attributedTitle;
+#else
+        NSButton *button = (NSButton *)help;
+        NSAttributedString *saved = button.attributedTitle;
+#endif
+        if (!saved.length) return NO;
+        NSAttributedString *longTitle = [[NSAttributedString alloc] initWithString:title
+            attributes:[saved attributesAtIndex:0 effectiveRange:NULL]];
+#if TARGET_OS_IOS
+        UIButtonConfiguration *change = [original copy];
+        change.attributedTitle = longTitle;
+        button.configuration = change;
+#else
+        button.attributedTitle = longTitle;
+#endif
+        [help invalidateIntrinsicContentSize];
+        CGFloat larger = row.intrinsicContentSize.height;
+        if (larger <= initial || !CheckLinkHeight(host, larger)) return NO;
+#if TARGET_OS_IOS
+        button.configuration = original;
+#else
+        button.attributedTitle = saved;
+#endif
+        [help invalidateIntrinsicContentSize];
+        CGFloat restored = row.intrinsicContentSize.height;
+        if (restored != initial || !CheckLinkHeight(host, initial)) return NO;
+
+        // Applications change the Zig projection. The host must reflow it
+        // without a sizing call from the app or a change in viewport width.
+        tree[link].text = title.UTF8String;
+        [(id<Refresh>)host render];
+        if (!CheckLinkHeight(host, larger)) return NO;
+        tree[link].text = "Help";
+        [(id<Refresh>)host render];
+        if (!CheckLinkHeight(host, initial)) return NO;
+    }
     maxWidth = 0;
     return YES;
+}
+
+static void ChangeLabel(View *label, NSString *text) {
+#if TARGET_OS_IOS
+    ((UILabel *)label).text = text;
+#else
+    ((NSTextField *)label).stringValue = text;
+#endif
+    [label invalidateIntrinsicContentSize];
 }
 
 // A fixed track has the same width when collapsed. Use its controls'
@@ -966,19 +1031,28 @@ static BOOL CheckRowTracks(uint32_t role, uint16_t limit) {
                 CGRectGetMaxY(Placed(host, surface)) != CGRectGetMinY(Placed(host, footer))) return NO;
         }
     }
-    // Content can change without a resize. Reusing the last fitted
-    // height here would leave the new lines clipped.
+    // Repeat the edit at a new width before layout. Neither measurement
+    // can outlive the text used to compute it.
     View *summary = FindLabel(host, @"Summary");
     View *column = Slot(summary).superview;
-    CGFloat before = column.intrinsicContentSize.height;
-    NSString *lines = @"One\nTwo\nThree\nFour\nFive";
-#if TARGET_OS_IOS
-    ((UILabel *)summary).text = lines;
-#else
-    ((NSTextField *)summary).stringValue = lines;
-#endif
-    [summary invalidateIntrinsicContentSize];
-    if (column.intrinsicContentSize.height <= before) return NO;
+    if (!summary || !column) return NO;
+    CGRect original = column.frame;
+    for (int step = 0; step < 2; ++step) {
+        CGFloat width = step ? track - 10 : track;
+        if (step) {
+            CGRect frame = column.frame;
+            frame.size.width = width;
+            column.frame = frame;
+        }
+        if (column.bounds.size.width != width) return NO;
+        CGFloat before = column.intrinsicContentSize.height;
+        ChangeLabel(summary, @"One\nTwo\nThree\nFour\nFive");
+        CGFloat after = column.intrinsicContentSize.height;
+        ChangeLabel(summary, @"Summary");
+        CGFloat restored = column.intrinsicContentSize.height;
+        if (column.bounds.size.width != width || after <= before || restored != before) return NO;
+    }
+    column.frame = original;
     maxWidth = 0;
     return YES;
 }
