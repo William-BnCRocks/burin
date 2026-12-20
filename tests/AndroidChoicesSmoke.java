@@ -75,21 +75,58 @@ public final class AndroidChoicesSmoke extends Activity {
         });
     }
 
+    private int scrollRange() {
+        return Math.max(0, root.getChildAt(0).getHeight() + root.getPaddingTop()
+                + root.getPaddingBottom() - root.getHeight());
+    }
+
+    private void reflow(View outside, int dp, int offset) {
+        int range = scrollRange();
+        root.scrollTo(0, offset);
+        if (offset <= 0 || root.getScrollY() != offset)
+            throw new AssertionError("cannot seed " + offset + " in range " + range);
+        settle(dp);
+        int limit = scrollRange();
+        int expected = Math.min(offset, limit);
+        android.util.Log.i("BurinSmoke", dp + "dp choices scroll " + offset + " -> "
+                + root.getScrollY() + ", range " + range + " -> " + limit);
+        if (!outside.hasFocus() || root.getScrollY() != expected)
+            throw new AssertionError(dp + "dp scroll " + root.getScrollY() + " expected "
+                    + expected + " from " + offset + ", range " + range + " -> " + limit
+                    + ", focus " + root.findFocus());
+        if ((find(root, "Empty") != null) != (dp < 600))
+            throw new AssertionError("Empty visibility at " + dp + "dp");
+    }
+
     private void verify(Spinner sort) {
         // Exercise rejection before the next layout can consume the invalid index.
         int invalid = sort.getCount();
         sort.setSelection(invalid);
         sort.getOnItemSelectedListener().onItemSelected(sort, null, invalid, invalid);
         if (sort.getSelectedItemPosition() != 0) throw new AssertionError("refused selection");
-        // Check the offset before focusing an editor. Android can scroll a
-        // focused text field into view as its position changes.
-        root.scrollTo(0, 40);
-        settle(800);
-        if (root.getScrollY() != 40 || find(root, "Empty") != null)
-            throw new AssertionError("scroll after widening");
+        // The posted callback can follow a full-window traversal. Reapply the
+        // short viewport and finish the rejected selection before scrolling.
+        // Android can assign focus even without an explicit editor request.
+        android.util.Log.i("BurinSmoke", "Before resetting choices viewport: height="
+                + root.getHeight() + " range=" + scrollRange() + " focus=" + root.findFocus());
+        View outside = new View(this);
+        outside.setFocusableInTouchMode(true);
+        addContentView(outside, new ViewGroup.LayoutParams(1, 1));
+        if (!outside.requestFocus()) throw new AssertionError("outside focus");
         settle(400);
-        if (root.getScrollY() != 40 || find(root, "Empty") == null)
-            throw new AssertionError("scroll after narrowing");
+        if (!outside.hasFocus() || field("Sort: α") != sort
+                || !"A: 猫".equals(sort.getSelectedItem()) || find(root, "Empty") == null)
+            throw new AssertionError("narrow choices after rejection");
+        reflow(outside, 800, 40);
+        if (scrollRange() < 40) throw new AssertionError("short wide fixture");
+        reflow(outside, 400, 40);
+
+        // Removing Empty must clamp the old bottom to the new bottom.
+        int bottom = scrollRange();
+        reflow(outside, 800, bottom);
+        if (scrollRange() >= bottom) throw new AssertionError("Empty did not shrink content");
+        reflow(outside, 400, 40);
+
         EditText note = (EditText)field("Note");
         note.setText("draft");
         note.requestFocus();
