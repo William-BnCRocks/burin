@@ -227,6 +227,38 @@ def fixture_page(browser, name, width, *, live=True):
     return page, errors
 
 
+def empty_select(browser):
+    for live in (False, True):
+        page, errors = fixture_page(browser, "empty_select", 599, live=live)
+        form = page.locator("form")
+        sort = form.locator('[name="sort"]')
+        blank = form.locator('[name="blank"]')
+        expect(form.locator('[name="absent"]')).to_be_disabled()
+        expect(blank).to_be_enabled()
+        sort.press("Tab")
+        expect(blank).to_be_focused()
+        assert form.evaluate("""form => {
+            const needed = form.elements.namedItem("needed");
+            const data = new FormData(form);
+            return needed.options.length === 0 && needed.validity.valueMissing &&
+                !form.checkValidity() && !data.has("absent") && !data.has("needed") &&
+                data.get("blank") === "";
+        }""")
+        if not live:
+            form.get_by_role("button", name="Save").click()
+            expect(page).to_have_url("http://localhost/")
+        else:
+            page.get_by_role("button", name="Commands", exact=True).click()
+            dialog = page.get_by_role("dialog")
+            for name in ("Cycle absent", "Cycle needed"):
+                expect(dialog.get_by_role("option", name=name)).to_be_disabled()
+            expect(dialog.get_by_role("option", name="Cycle sort")).to_have_attribute("aria-selected", "true")
+            dialog.get_by_role("combobox").press("Enter")
+            expect(sort).to_have_value("date")
+        assert not errors, errors
+        page.close()
+
+
 def disclosures(browser):
     for live in (False, True):
         page, errors = fixture_page(browser, "disclosures", 400, live=live)
@@ -420,6 +452,7 @@ if __name__ == "__main__":
         args = ["--use-gl=angle", "--use-angle=swiftshader"] if os.getenv("GITHUB_ACTIONS") == "true" else []
         browser = driver.chromium.launch(executable_path=os.getenv("CHROME"), args=args)
         commands(browser)
+        empty_select(browser)
         disclosures(browser)
         headerless(browser)
         high_ids(browser)

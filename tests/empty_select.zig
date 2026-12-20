@@ -1,4 +1,4 @@
-// zig test -j2 --dep burin -Mroot=tests/empty_select.zig -Mburin=src/root.zig
+// zig test -j2 --dep burin --dep application -Mroot=tests/empty_select.zig -Mburin=src/root.zig --dep burin -Mapplication=tests/components_empty_select.zig
 const std = @import("std");
 const t = std.testing;
 const burin = @import("burin");
@@ -14,15 +14,27 @@ test "empty select stays identifiable but skips Tab, pointer and accessibility a
     var actions = burin.a11y.ActionSurface.init(1);
     var state: ui.State = .{ .focus = 3 };
     var input: ui.input.Input = .{ .app = choices, .state = &state, .surface = &actions };
-    try ui.draw.draw(choices, &state, try burin.viewport.ViewportMetrics.desktop(599, 900, 1), &b, &actions);
+    const vp = try burin.viewport.ViewportMetrics.desktop(599, 900, 1);
+    var inbox: burin.a11y.ActionInbox(2) = .{};
+    // ID 3 previously had one real option. Recheck queued work after redraw.
+    try ui.draw.draw(@import("application").app, &state, vp, &b, &actions);
+    try t.expectEqual(3, actions.focused_action_id);
+    _ = try actions.invokeFocused(.uia_invoke, &inbox);
+    b = burin.kit.DrawBuilder.init(&buf, &burin.theme.LIGHT, ga);
+    try ui.draw.draw(choices, &state, vp, &b, &actions);
+    try t.expect(inbox.popValidated(&actions) == null);
     const empty = actions.findById(3).?;
     try t.expectEqualStrings("Empty: ", empty.labelSlice());
     try t.expect(!empty.enabled and !empty.canFocus() and !empty.canInvoke());
     try t.expectEqual(0, actions.focused_action_id);
+    try t.expect(!empty.focused);
     try t.expectError(error.ActionDisabled, actions.focusById(3));
-    state.focus = 2;
-    var inbox: burin.a11y.ActionInbox(2) = .{};
+    try t.expect(try input.activateFocused() == .none);
+    try t.expect(state.edited(3) == null);
     try t.expectError(error.ActionDisabled, actions.invokeById(3, .uia_invoke, &inbox));
+    _ = try actions.invokeById(2, .uia_invoke, &inbox);
+    state.focus = inbox.popValidated(&actions).?.action_id;
+    try t.expectEqual(2, state.focus);
     _ = try input.desktop(.{ .tab_key = .{ .shift = false } });
     try t.expectEqual(4, state.focus);
     _ = try input.desktop(.{ .tab_key = .{ .shift = true } });
@@ -34,6 +46,8 @@ test "empty select stays identifiable but skips Tab, pointer and accessibility a
         _ = try input.desktop(.{ .pointer_up = .{ .x = p[0], .y = p[1], .button = 0 } });
     }
     try t.expectEqualStrings("a&b", state.currentValue(choices, 2));
+    _ = try input.activateFocused();
+    try t.expectEqualStrings("z", state.currentValue(choices, 2));
 }
 
 test "empty select matches commands but cannot be enabled by a visibility report" {
@@ -64,14 +78,7 @@ test "empty select matches commands but cannot be enabled by a visibility report
 }
 
 test "empty select HTML keeps required validation and a real empty-valued option" {
-    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
-        .{ .form = .{ .action = "/save", .children = &.{
-            .{ .select = .{ .id = 1, .name = "absent", .label = "Absent", .options = &.{} } },
-            .{ .select = .{ .id = 2, .name = "needed", .label = "Needed", .required = true, .options = &.{} } },
-            .{ .select = .{ .id = 3, .name = "blank", .label = "Blank", .options = &.{.{ .label = "None", .value = "" }} } },
-            .{ .submit = .{ .id = 4, .name = "save", .label = "Save", .value = "yes" } },
-        } } },
-    } }} };
+    const app = @import("application").app;
     var state: ui.State = .{};
     var buf: [16384]u8 = undefined;
     var out = std.Io.Writer.fixed(&buf);

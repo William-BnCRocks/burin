@@ -226,6 +226,8 @@ widget does not automatically turn into a GPU surface.
 ## Submissions
 
 The browser handles constraint validation and selects the submit button.
+A select with no options skips Tab and contributes no form entry, but still
+blocks submission when required.
 Component forms opt into local navigation for same-origin URL-encoded
 submissions. Use an endpoint that returns
 **303 See Other** to a local URL. This preserves the shell on successful
