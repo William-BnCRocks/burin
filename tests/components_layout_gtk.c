@@ -943,6 +943,9 @@ static guint assert_links(GtkWidget *row) {
 
 static GtkWidget *mount_crowded(int width) {
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    // Measure the requested client width even when a title bar would impose
+    // a larger minimum, as it does on Broadway.
+    gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
     GtkWidget *root = burin_component_view(NULL);
     gtk_container_add(GTK_CONTAINER(window), root);
     gtk_widget_show_all(window);
