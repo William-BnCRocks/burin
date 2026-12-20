@@ -721,7 +721,9 @@ const Frame = struct {
         if (self.paint and self.visible(top, bounds.height)) {
             const r: Rect = .{ x, top, w, bounds.height };
             try self.decorate(r, s, id);
-            if (id != 0 and try self.target(id, label, caps, checked, r)) {
+            var name: @FieldType(Item, "label") = undefined;
+            const action_label = if (node == .select) selectLabel(&name, label, value) else label;
+            if (id != 0 and try self.target(id, action_label, caps, checked, r)) {
                 self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
@@ -826,14 +828,26 @@ const Frame = struct {
         return h;
     }
 
+    // Match the widget projection's "field: option". Share space when both
+    // are long so a long field name cannot hide the current selection.
+    fn selectLabel(buf: *@FieldType(Item, "label"), field: Text, option: Text) Text {
+        const separator = ": ";
+        const room = buf.len - separator.len;
+        const n = a11y.utf8SafePrefixLen(field, room - @min(room / 2, option.len));
+        const m = a11y.utf8SafePrefixLen(option, room - n);
+        @memcpy(buf[0..n], field[0..n]);
+        @memcpy(buf[n..][0..separator.len], separator);
+        const start = n + separator.len;
+        @memcpy(buf[start..][0..m], option[0..m]);
+        return buf[0 .. start + m];
+    }
+
     fn target(self: *Frame, id: u32, label: Text, caps: u16, checked: bool, r: Rect) !bool {
         const hit = kit.intersectRects(self.clip, r);
         if (hit[2] <= 0 or hit[3] <= 0) return false;
         if (self.count == self.items.len) return error.TooManyActions;
-        var end = @min(label.len, 64);
-        while (end > 0 and end < label.len and label[end] & 0xc0 == 0x80) end -= 1;
         if (id == self.state.focus) self.next.focus_visible = hit[3] >= r[3] - 0.01;
-        self.items[self.count] = Item.initWithCaps(id, label[0..end], caps, true, hit);
+        self.items[self.count] = Item.initWithCaps(id, label, caps, true, hit);
         self.items[self.count].checked = checked;
         self.count += 1;
         return true;
@@ -2240,6 +2254,65 @@ test "opt-in app name uses ordinary text before full-width navigation" {
     try t.expectEqual(72, nav[1]);
     try t.expectEqual(0, nav[0]);
     try t.expectEqual(nav[1] + nav[3], actions.findById(2).?.rect[1]);
+}
+
+test "canvas select announces the displayed option across activation and redraw" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Choices", .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .select = .{ .id = 17, .name = "size", .label = "Size", .options = &.{
+                .{ .value = "s", .label = "Small" },
+                .{ .value = "l", .label = "Large", .selected = true },
+            } } },
+            .{ .select = .{ .id = 18, .name = "empty", .label = "Empty", .options = &.{} } },
+        } } },
+    } }} };
+    try ui.validate(app);
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    const vp = try viewport.ViewportMetrics.desktop(800, 600, 1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    const before = actions.findById(17).?.*;
+    const generation = actions.generation;
+    try t.expectEqualStrings("Size: Large", before.labelSlice());
+    try t.expectEqualStrings("Empty: ", actions.findById(18).?.labelSlice());
+    try t.expectEqual(Item.DEFAULT_UI_BUTTON_CAPS | Item.CAP_SELECT, before.capabilities_mask);
+    try t.expect(!before.checked and !before.focused);
+
+    var inbox: a11y.ActionInbox(2) = .{};
+    _ = try actions.invokeById(17, .uia_invoke, &inbox);
+    const invocation = inbox.popValidated(&actions).?;
+    try t.expectEqual(17, invocation.action_id);
+    try t.expect(try state.activate(app, invocation.action_id) == .none);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    const after = actions.findById(17).?;
+    try t.expectEqualStrings("Size: Small", after.labelSlice());
+    try t.expectEqualStrings("Empty: ", actions.findById(18).?.labelSlice());
+    try t.expectEqual(17, actions.focused_action_id);
+    try t.expect(after.focused and !after.checked);
+    try t.expectEqual(before.capabilities_mask, after.capabilities_mask);
+    try t.expectEqual(before.rect, after.rect);
+    try t.expectEqual(before.node_incarnation, after.node_incarnation);
+    try t.expectEqual(generation, actions.generation);
+}
+
+test "canvas select shares the action label budget at UTF-8 boundaries" {
+    const t = std.testing;
+    var buf: @FieldType(Item, "label") = undefined;
+    const prefix: [30]u8 = @splat('x');
+    const field = prefix ++ "猫" ++ prefix ++ "猫";
+    const option = prefix ++ "🌊" ++ prefix ++ "🌊";
+    try t.expectEqualStrings(prefix ++ "猫" ++ prefix[0..25] ++ ": 🌊", Frame.selectLabel(&buf, field, "🌊"));
+    try t.expectEqualStrings("猫: " ++ prefix ++ "🌊" ++ prefix[0..25], Frame.selectLabel(&buf, "猫", option));
+    const both = Frame.selectLabel(&buf, field, option);
+    try t.expectEqualStrings(prefix ++ ": " ++ prefix, both);
+    try t.expect(std.unicode.utf8ValidateSlice(both));
 }
 
 test "typed choice actions publish their real checked state and capabilities" {

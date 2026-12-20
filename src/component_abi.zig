@@ -1874,7 +1874,11 @@ test "one nested form drives script-free HTML, widget choices and canvas actions
             try t.expectEqual(0, selectOption(example, 4, 1));
         } else {
             for ([_]Text{ "Show grid", "Grid size", "Help" }, 3..) |label, id| {
-                try t.expectEqualStrings(label, actions.findById(@intCast(id)).?.labelSlice());
+                const canvas_label = if (id == 4)
+                    (if (step == .edited) "Grid size: Large" else "Grid size: Small")
+                else
+                    label;
+                try t.expectEqualStrings(canvas_label, actions.findById(@intCast(id)).?.labelSlice());
                 if (id == 5) continue;
                 try t.expectEqual(1, burin_ui_choice(@intCast(id), &choice));
                 try t.expectEqualStrings(label, choice.label.?[0..choice.label_len]);
