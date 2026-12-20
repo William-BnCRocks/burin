@@ -737,6 +737,8 @@ static NSString *SecureValue(NSSecureTextField *field) {
                         [button setAccessibilityLabel:text];
                         [button setAccessibilityValue:state];
                         [button setAccessibilityExpanded:state.boolValue];
+                    } else {
+                        [button setAccessibilityRole:NSAccessibilityButtonRole];
                     }
                 }
                 BurinApplyStyle(button, e);
