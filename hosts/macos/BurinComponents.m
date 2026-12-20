@@ -257,7 +257,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
         [super layout];
         return;
     }
-    [self reprojectViewport];
+    [self reprojectKeepingHiddenFocus:YES];
     [super layout];
     // AppKit can reset the clip origin when it lays out the replacement document.
     [_scroll layoutSubtreeIfNeeded];
@@ -274,11 +274,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
     return NO;
 }
 
-- (void)reprojectViewport {
+// Resizing can temporarily hide an editor. Closing a disclosure should
+// release it, while leaving a visible sibling's selection intact.
+- (void)reprojectKeepingHiddenFocus:(BOOL)keepHidden {
     NSResponder *first = self.window.firstResponder;
     NSTextView *editor = [first isKindOfClass:NSTextView.class] ? (NSTextView *)first : nil;
     id focused = editor.isFieldEditor ? (id)editor.delegate : first;
-    if ([_fields containsObject:focused] || [_secureFields containsObject:focused]) {
+    BOOL editing = [_fields containsObject:focused] || [_secureFields containsObject:focused];
+    if (editing) {
         _focusTarget = (uint32_t)[focused tag];
         _focusSelection = editor.selectedRange;
     } else if ([focused isKindOfClass:NSView.class] && focused != self && [focused isDescendantOf:self]) {
@@ -293,12 +296,13 @@ static NSString *SecureValue(NSSecureTextField *field) {
     for (NSSecureTextField *field in _rejectedSecure) _dormant[@(field.tag)] = [SecureValue(field) copy];
     [self render];
     [self restoreDrafts];
+    if (!keepHidden && !editing) return;
     NSView *target = nil;
     for (BurinEditor *field in _fields)
         if (_focusTarget && field.elementID == _focusTarget) target = field;
     for (NSSecureTextField *field in _secureFields)
         if (_focusTarget && field.tag == _focusTarget) target = field;
-    // A hidden target is remembered until another control takes focus.
+    if (!target && !keepHidden) _focusTarget = 0;
     if (!target || ![self.window makeFirstResponder:target]) return;
     NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
         (NSTextView *)((NSSecureTextField *)target).currentEditor;
@@ -522,8 +526,12 @@ static NSString *SecureValue(NSSecureTextField *field) {
             _viewportWidth = width;
             _refusedWidth = 0;
         }
-        [self render];
-        [self restoreDrafts];
+        if ([_snapshot choice:identity] || [_snapshot disclosureState:identity]) {
+            [self reprojectKeepingHiddenFocus:NO];
+        } else {
+            [self render];
+            [self restoreDrafts];
+        }
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");

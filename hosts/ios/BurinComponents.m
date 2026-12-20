@@ -205,7 +205,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
 }
 
 - (void)layoutSubviews {
-    if ([self adoptViewportWidth]) [self reprojectViewport];
+    if ([self adoptViewportWidth]) [self reprojectKeepingHiddenFocus:YES];
     [super layoutSubviews];
 }
 
@@ -214,9 +214,12 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     [self setNeedsLayout];
 }
 
-- (void)reprojectViewport {
+// Resizing can temporarily hide an editor. Closing a disclosure should
+// release it, while leaving a visible sibling's selection intact.
+- (void)reprojectKeepingHiddenFocus:(BOOL)keepHidden {
     UIView *focused = CommandResponder(self);
-    if ([_fields containsObject:(UITextView *)focused]) {
+    BOOL editing = [_fields containsObject:(UITextView *)focused];
+    if (editing) {
         _focusTarget = (uint32_t)focused.tag;
         _focusSelection = ((UITextView *)focused).selectedRange;
     } else if (focused && focused != self) {
@@ -231,11 +234,12 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     [self render];
     if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;
     [self restoreDrafts];
+    if (!keepHidden && !editing) return;
     UITextView *target = nil;
     for (UITextView *field in _fields)
         if (_focusTarget && (uint32_t)field.tag == _focusTarget) target = field;
-    // A hidden target is remembered until another control takes focus.
     if (!target) {
+        if (!keepHidden) _focusTarget = 0;
         if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
         return;
     }
@@ -456,8 +460,12 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
             _viewportWidth = width;
             _refusedWidth = 0;
         }
-        [self render];
-        [self restoreDrafts];
+        if ([_snapshot choice:identity] || [_snapshot disclosureState:identity]) {
+            [self reprojectKeepingHiddenFocus:NO];
+        } else {
+            [self render];
+            [self restoreDrafts];
+        }
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");

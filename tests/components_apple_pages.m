@@ -434,9 +434,11 @@ static BOOL CheckScrollRow(BOOL tracked) {
 #if TARGET_OS_IOS
 typedef UIButton TestButton;
 typedef UITextField TestSearch;
+typedef UITextView TestEditor;
 #else
 typedef NSButton TestButton;
 typedef NSSearchField TestSearch;
+typedef NSTextView TestEditor;
 #endif
 
 static void Click(TestButton *button) {
@@ -457,6 +459,11 @@ static BOOL CheckDisclosure(void) {
     tree[2].id = 91;
     Push(BURIN_SUBMIT, "詳細");
     tree[3].id = 92;
+    // Neither opening nor closing the disclosure hides this editor.
+    Push(BURIN_TEXTAREA, "Note");
+    tree[4].id = 3;
+    memcpy(noteValue, "draft", sizeof("draft"));
+    tree[4].value = noteValue;
     Push(BURIN_END, "");
     Push(BURIN_END, "");
     expanded = NO;
@@ -467,24 +474,33 @@ static BOOL CheckDisclosure(void) {
     window.contentView = host;
 #endif
     Resize(host, 540, 520);
+    NSRange selection = NSMakeRange(1, 3);
     for (int step = 0; step < 3; ++step) {
         TestButton *button = (TestButton *)[host viewWithTag:91];
         TestButton *submit = (TestButton *)[host viewWithTag:92];
+        TestEditor *editor = (TestEditor *)[host viewWithTag:3];
+        if (![editor isKindOfClass:[TestEditor class]]) return NO;
         if (!button || !submit || expanded != (step == 1) ||
             ![button.accessibilityLabel isEqual:@"詳細"] || ![submit.accessibilityLabel isEqual:@"詳細"]) return NO;
 #if TARGET_OS_IOS
+        if (!step && ![editor becomeFirstResponder]) return NO;
+        if (!editor.isFirstResponder) return NO;
         NSString *value = expanded ? NSLocalizedString(@"Expanded", @"Disclosure state") :
             NSLocalizedString(@"Collapsed", @"Disclosure state");
         if (![button.configuration.attributedTitle.string isEqual:@"詳細"] ||
             ![submit.configuration.attributedTitle.string isEqual:@"詳細"] ||
             ![button.accessibilityValue isEqual:value] || submit.accessibilityValue.length) return NO;
 #else
+        if (!step && ![window makeFirstResponder:editor]) return NO;
+        if (window.firstResponder != editor) return NO;
         if (![button.title isEqual:@"詳細"] || ![submit.title isEqual:@"詳細"] ||
             ![button.accessibilityRole isEqual:NSAccessibilityDisclosureTriangleRole] ||
             ![button.accessibilityValue isEqual:@(expanded)] ||
             button.isAccessibilityExpanded != expanded ||
             ![submit.accessibilityRole isEqual:NSAccessibilityButtonRole]) return NO;
 #endif
+        if (!step) editor.selectedRange = selection;
+        if (!NSEqualRanges(editor.selectedRange, selection)) return NO;
         Click(step < 2 ? button : submit);
     }
     return activated == 92 && !expanded;
@@ -606,12 +622,6 @@ static BOOL CheckCommands(void) {
     [(NSTimer *)[surface valueForKey:@"expiry"] fire];
     return !sequence && surface.hidden;
 }
-
-#if TARGET_OS_IOS
-typedef UITextView TestEditor;
-#else
-typedef NSTextView TestEditor;
-#endif
 
 static void Type(TestEditor *field, NSString *text) {
 #if TARGET_OS_IOS
