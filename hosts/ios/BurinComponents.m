@@ -64,10 +64,10 @@ static void Cap(UIStackView *root, UIView *view, uint16_t limit) {
     [NSLayoutConstraint activateConstraints:@[fill, [view.widthAnchor constraintLessThanOrEqualToConstant:limit]]];
 }
 
-static UILabel *Label(const BurinElement *element) {
+static UILabel *Label(const BurinElement *element, NSString *text) {
     BurinElement e = *element;
     UILabel *label = [UILabel new];
-    label.text = String(e.text);
+    label.text = text;
     label.numberOfLines = 0;
     label.font = Font(element);
     label.textColor = Color(e.foreground);
@@ -77,7 +77,7 @@ static UILabel *Label(const BurinElement *element) {
     return label;
 }
 
-@interface BurinComponentView : UIView <UITextViewDelegate>
+@interface BurinComponentView : UIView <UITextViewDelegate, UIPickerViewDataSource, UIPickerViewDelegate>
 @property(nonatomic, copy) BurinEffect effect;
 - (void)activateControl:(uint32_t)identity;
 @end
@@ -372,6 +372,40 @@ static UILabel *Label(const BurinElement *element) {
     if (_viewportPending) [self setNeedsLayout];
 }
 
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)picker {
+    (void)picker;
+    return 1;
+}
+
+- (NSInteger)pickerView:(UIPickerView *)picker numberOfRowsInComponent:(NSInteger)component {
+    (void)component;
+    return [_snapshot choice:(uint32_t)picker.tag].options.count;
+}
+
+- (NSString *)pickerView:(UIPickerView *)picker titleForRow:(NSInteger)row forComponent:(NSInteger)component {
+    (void)component;
+    NSArray *options = [_snapshot choice:(uint32_t)picker.tag].options;
+    return (NSUInteger)row < options.count ? options[row] : nil;
+}
+
+- (void)pickerView:(UIPickerView *)picker didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
+    if (!_root || ![picker isDescendantOfView:_root]) return;
+    BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)picker.tag];
+    if (![choice selectIndex:row]) {
+        if (choice.selected < choice.options.count)
+            [picker selectRow:choice.selected inComponent:component animated:NO];
+        [self showRefusal:YES];
+    } else if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+    if (choice.selected < choice.options.count) picker.accessibilityValue = choice.options[choice.selected];
+}
+
+- (void)toggle:(UISwitch *)sender {
+    if (!_root || ![sender isDescendantOfView:_root]) return;
+    // Restore the committed state if activation is blocked by an editor.
+    [self activateControl:(uint32_t)sender.tag];
+    if ([sender isDescendantOfView:_root]) sender.on = [_snapshot choice:(uint32_t)sender.tag].checked;
+}
+
 - (void)activate:(UIButton *)sender {
     if (!_root || ![sender isDescendantOfView:_root]) return;
     [self activateControl:(uint32_t)sender.tag];
@@ -510,7 +544,8 @@ static UILabel *Label(const BurinElement *element) {
             parent = Stack((BurinElement){ .role = BURIN_COLUMN });
             [group addSlot:parent track:layout element:e];
         }
-        NSString *text = String(e.text);
+        BurinChoiceSnapshot *choice = e.role == BURIN_SUBMIT ? [next choice:e.id] : nil;
+        NSString *text = choice.label ?: String(e.text);
         switch (e.role) {
             case BURIN_END:
                 [parents removeLastObject];
@@ -531,7 +566,7 @@ static UILabel *Label(const BurinElement *element) {
                 break;
             }
             case BURIN_TEXTAREA: {
-                [parent addArrangedSubview:Label(&items[i])];
+                [parent addArrangedSubview:Label(&items[i], text)];
                 UITextView *field = [UITextView new];
                 field.tag = e.id;
                 if (burin_ui_password(e.id)) {
@@ -557,6 +592,37 @@ static UILabel *Label(const BurinElement *element) {
                 break;
             }
             case BURIN_LINK: case BURIN_SUBMIT: {
+                if (choice) {
+                    UIStackView *box = Stack(e);
+                    UILabel *label = Label(&items[i], text);
+                    label.isAccessibilityElement = NO;
+                    [box addArrangedSubview:label];
+                    if (choice.kind == BURIN_CHECKBOX) {
+                        box.axis = UILayoutConstraintAxisHorizontal;
+                        box.alignment = UIStackViewAlignmentCenter;
+                        UISwitch *toggle = [UISwitch new];
+                        toggle.tag = e.id;
+                        toggle.on = choice.checked;
+                        toggle.accessibilityLabel = text;
+                        [toggle addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];
+                        [box addArrangedSubview:toggle];
+                    } else {
+                        UIPickerView *picker = [UIPickerView new];
+                        picker.tag = e.id;
+                        picker.accessibilityLabel = text;
+                        picker.dataSource = self;
+                        picker.delegate = self;
+                        picker.userInteractionEnabled = choice.options.count > 0;
+                        if (!choice.options.count) picker.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
+                        if (choice.selected < choice.options.count) {
+                            [picker selectRow:choice.selected inComponent:0 animated:NO];
+                            picker.accessibilityValue = choice.options[choice.selected];
+                        }
+                        [box addArrangedSubview:picker];
+                    }
+                    [parent addArrangedSubview:box];
+                    break;
+                }
                 UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
                 config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
                 config.background.cornerRadius = e.radius;
@@ -577,7 +643,7 @@ static UILabel *Label(const BurinElement *element) {
             }
             default: {
                 UIStackView *box = Stack(e);
-                [box addArrangedSubview:Label(&items[i])];
+                [box addArrangedSubview:Label(&items[i], text)];
                 [parent addArrangedSubview:box];
                 break;
             }
