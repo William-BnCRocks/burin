@@ -72,6 +72,8 @@ pub const State = struct {
     // A projection can temporarily remove the row. Keep its identity while
     // exposing the result count as the no-selection index.
     selected_id: u32 = 0,
+    // Only a search with no matches may acquire its first selection on resize.
+    awaiting_match: bool = false,
     opener: u32 = 0,
     popup: u32 = 0,
     activation: u32 = 0,
@@ -160,8 +162,14 @@ pub const State = struct {
         if (page_changed) self.visibility_count = 0 else self.keepProjectedReports(app, old_width);
         if (self.activation != 0 and !state.hasControl(app, self.activation)) self.activation = 0;
         if (self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
-        if (page_changed) self.selected_id = 0;
-        if (self.mode == 1) _ = self.rebuild(app, self.query[0..self.query_len]);
+        if (page_changed) {
+            self.selected_id = 0;
+            self.awaiting_match = false;
+        }
+        if (self.mode == 1) {
+            _ = self.rebuild(app, self.query[0..self.query_len]);
+            if (self.awaiting_match) return self.selectNext(app, 0, false);
+        }
         self.restoreSelection(app);
     }
 
@@ -249,12 +257,14 @@ pub const State = struct {
             if (self.get(app, 4, i) != 0) {
                 self.selected = i;
                 self.selected_id = self.results(app)[i];
+                self.awaiting_match = false;
                 return;
             }
         }
     }
     fn filter(self: *State, app: ui.App, query: Text) u32 {
         if (self.rebuild(app, query) == 0) return 0;
+        self.awaiting_match = self.count == 0;
         self.selectNext(app, 0, false);
         return 1;
     }
@@ -295,6 +305,7 @@ pub const State = struct {
         self.popup = 0;
         self.selected = 0;
         self.selected_id = 0;
+        self.awaiting_match = false;
         self.query_len = 0;
     }
     fn syncToast(self: *State) void {
@@ -395,6 +406,7 @@ pub const State = struct {
                 if (self.get(app, 4, arg) == 0) return 0;
                 self.selected = arg;
                 self.selected_id = self.results(app)[arg];
+                self.awaiting_match = false;
             },
             // Hosts can report native focus before a shortcut, including no control.
             9 => {
@@ -595,6 +607,83 @@ test "resizing removes hidden targets from open search and shortcuts" {
     try t.expectEqual(2, c.activation);
     c.resize(app, &state, 599);
     try t.expectEqual(0, c.activation);
+}
+
+test "initially empty search selects its first eligible match on resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &.{
+            .{ .link = .{ .id = 5, .label = "Compact", .path = "/" } },
+        } }),
+    } }}, .commands = &.{.{ .id = 10, .title = "Toggle compact", .action = .{ .activate = 5 } }} };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{};
+    c.resize(app, &state, 901);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "compact"));
+    try t.expectEqual(0, c.count);
+    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+    c.resize(app, &state, 899);
+    try t.expectEqual(1, c.event(app, &state, 11, 5, ""));
+    try t.expectEqual(10, c.get(app, 15, c.selected));
+    c.resize(app, &state, 599);
+    try t.expectEqual(0, c.count);
+    c.resize(app, &state, 600);
+    try t.expectEqual(10, c.get(app, 15, c.selected));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(5, c.activation);
+
+    // A disabled match is still a result. Losing it must not arm a new selection.
+    try t.expectEqual(1, c.event(app, &state, 10, 5, ""));
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "compact"));
+    try t.expectEqual(1, c.count);
+    try t.expectEqual(0, c.get(app, 4, 0));
+    c.resize(app, &state, 599);
+    c.resize(app, &state, 600);
+    try t.expectEqual(1, c.get(app, 4, 0));
+    try t.expectEqual(c.count, c.selected);
+    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+}
+
+test "initially empty search cannot activate unseen results or follow a page change" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{
+            ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                    .{ .link = .{ .id = 2, .label = "Hidden", .path = "/" } },
+                } } },
+                .{ .link = .{ .id = 3, .label = "Visible", .path = "/" } },
+            } }),
+        } },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 3 } },
+    } };
+    try ui.validate(app);
+    for ([_]bool{ false, true }) |change_page| {
+        var state: ui.State = .{};
+        var c: State = .{};
+        c.resize(app, &state, 599);
+        try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+        try t.expectEqual(1, c.event(app, &state, 2, 0, "Open"));
+        try t.expectEqual(0, c.count);
+        if (change_page) {
+            state.page = 1;
+            c.resize(app, &state, 599);
+            state.page = 0;
+            c.resize(app, &state, 599);
+        }
+        state.setViewportWidth(app, 600);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(0, c.activation);
+        try t.expectEqual(0, c.get(app, 4, 0));
+        try t.expectEqual(1, c.get(app, 4, 1));
+        try t.expectEqual(@as(u32, if (change_page) 0 else 11), c.get(app, 15, c.selected));
+    }
 }
 
 test "hidden matches cannot crowd out visible commands or restore stale focus" {

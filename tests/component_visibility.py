@@ -70,11 +70,20 @@ def commands(page):
     page.keyboard.press("Enter")
     expect(query).to_be_focused()
     assert not compact.is_checked()
+    assert query.get_attribute("aria-activedescendant") is None
+
+    def expect_compact_selected():
+        expect(option).to_be_enabled()
+        expect(option).to_have_attribute("aria-selected", "true")
+        expect(query).to_have_attribute("aria-activedescendant", option.get_attribute("id"))
+
     resize(page, 899)
-    expect(option).to_be_enabled()
+    expect_compact_selected()
     resize(page, 599)
     expect(option).to_have_count(0)
+    assert query.get_attribute("aria-activedescendant") is None
     resize(page, 600)
+    expect_compact_selected()
     page.keyboard.press("Enter")
     expect(compact).to_be_checked()
     page.keyboard.press("Control+j")
