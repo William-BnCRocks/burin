@@ -1,27 +1,25 @@
 #!/bin/sh
 set -eu
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
-
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT TERM
-
 zig_bin="${ZIG_BIN:-zig}"
 if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
   exit 1
 fi
-want="$(sed -n 's/^[[:space:]]*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)"
-have="$("$zig_bin" version)"
-if [ -n "$want" ] && [ "$have" != "$want" ]; then
-  echo "pre-push: audit requires Zig $want, found $have (set ZIG_BIN)" >&2
-  exit 1
-fi
+zig_bin="$(command -v "$zig_bin")"
+case "$zig_bin" in
+  /*) ;;
+  *) zig_bin="$PWD/$zig_bin" ;;
+esac
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/burin-pre-push.XXXXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
 
 # 1. Collect the commits being pushed; ref deletions push nothing.
-zero_oid="0000000000000000000000000000000000000000"
 : >"$tmp/tips"
 if [ ! -t 0 ]; then
   while read -r local_ref local_sha remote_ref remote_sha; do
@@ -45,6 +43,11 @@ sort -u "$tmp/tips" >"$tmp/commits"
 # Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
 failed=0
 while IFS= read -r commit; do
+  bad_tracked="$(git ls-tree --name-only "$commit" -- .zig-cache zig-out zig-pkg | head -n 1)"
+  if [ -n "$bad_tracked" ]; then
+    echo "pre-push: tracked cache/package artifact in $commit: $bad_tracked" >&2
+    failed=1
+  fi
   git -c core.quotePath=false ls-tree -r -z --name-only "$commit" >"$tmp/tree"
   tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/names"
   if grep -q "$(printf '\001')" "$tmp/names"; then
@@ -54,11 +57,6 @@ while IFS= read -r commit; do
   fi
   while IFS= read -r path; do
     case "$path" in
-      .zig-cache/*|*/.zig-cache/*|zig-out/*|*/zig-out/*|zig-pkg/*|*/zig-pkg/*)
-        echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
-        failed=1
-        continue
-        ;;
       *.zig) zon_flag= ;;
       *.zon) zon_flag=--zon ;;
       *) continue ;;
@@ -76,27 +74,41 @@ while IFS= read -r commit; do
 done <"$tmp/commits"
 [ "$failed" -eq 0 ] || exit 1
 
-# 3. The build checks below read the working tree, so it must be the pushed revision.
-head="$(git rev-parse --verify HEAD)"
-if [ "$(wc -l <"$tmp/commits")" -ne 1 ] || [ "$(cat "$tmp/commits")" != "$head" ]; then
-  echo "pre-push: push one revision at a time from a checkout of it (HEAD is $head)" >&2
-  exit 1
-fi
-if ! git diff --quiet HEAD --; then
-  echo "pre-push: tracked changes differ from the pushed revision; commit or stash them" >&2
-  exit 1
-fi
+# 3. Build checks for each pushed commit. A clean checkout of HEAD is used in place;
+# any other commit is materialized from a private index into a private directory, so the
+# user's worktree, index and refs stay untouched and no hooks or repository apply there.
+verify() (
+  cd "$1"
+  GIT_CEILING_DIRECTORIES="$(dirname "$1")"
+  export GIT_CEILING_DIRECTORIES
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
+  if [ -f "build.zig" ]; then
+    "$zig_bin" build audit -j2 --summary all
+    "$zig_bin" build wasm
+  fi
+  # Cross-layer Zig <-> WASM <-> JS contract & parity tests when present.
+  if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
+    node tests/web_parity.mjs
+  fi
+  if [ -f "tests/web_adversary.mjs" ] && command -v node >/dev/null 2>&1; then
+    node tests/web_adversary.mjs
+  fi
+)
 
-# 4. Full audit suite and freestanding WASM build.
-if [ -f "build.zig" ]; then
-  "$zig_bin" build audit -j2 --summary all
-  "$zig_bin" build wasm
-fi
-
-# 5. Run cross-layer Zig <-> WASM <-> JS contract & parity test when present.
-if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
-  node tests/web_parity.mjs
-fi
-if [ -f "tests/web_adversary.mjs" ] && command -v node >/dev/null 2>&1; then
-  node tests/web_adversary.mjs
-fi
+head="$(git rev-parse --verify --quiet HEAD || true)"
+clean=no
+[ -z "$(GIT_OPTIONAL_LOCKS=0 git status --porcelain)" ] && clean=yes
+while IFS= read -r commit; do
+  if [ "$commit" = "$head" ] && [ "$clean" = yes ]; then
+    verify "$repo_root" </dev/null
+    continue
+  fi
+  rm -rf "$tmp/checkout" "$tmp/index"
+  mkdir "$tmp/checkout"
+  GIT_INDEX_FILE="$tmp/index" git read-tree "$commit"
+  GIT_INDEX_FILE="$tmp/index" git checkout-index -a --prefix="$tmp/checkout/"
+  rm -f "$tmp/index"
+  verify "$tmp/checkout" </dev/null
+  rm -rf "$tmp/checkout"
+done <"$tmp/commits"

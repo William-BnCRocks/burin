@@ -1525,15 +1525,18 @@ pub fn build(b: *std.Build) void {
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
 
-    // Tracked hooks run against throwaway repositories with the building compiler.
-    const run_githooks = b.addSystemCommand(&.{"sh"});
-    run_githooks.addFileArg(b.path("tests/githooks.sh"));
-    run_githooks.setEnvironmentVariable("ZIG_BIN", b.graph.zig_exe);
-    run_githooks.setCwd(b.path("."));
-    audit_boundaries_step.dependOn(&run_githooks.step);
+    // The POSIX hooks run against throwaway repositories with the building compiler's formatter.
+    const host_is_windows = b.graph.host.result.os.tag == .windows;
+    if (!host_is_windows) {
+        const run_githooks = b.addSystemCommand(&.{"sh"});
+        run_githooks.addFileArg(b.path("tests/githooks.sh"));
+        run_githooks.setEnvironmentVariable("ZIG_BIN", b.graph.zig_exe);
+        run_githooks.setCwd(b.path("."));
+        audit_boundaries_step.dependOn(&run_githooks.step);
+    }
 
     // One-source component contract: no platform UI forks, optional tokens and styles.
-    const run_component_contract = b.addSystemCommand(&.{ "python3", "-I", "-B" });
+    const run_component_contract = b.addSystemCommand(&.{ if (host_is_windows) "python" else "python3", "-I", "-B" });
     run_component_contract.addFileArg(b.path("tests/component_contract.py"));
     run_component_contract.setCwd(b.path("."));
 

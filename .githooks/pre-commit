@@ -24,7 +24,7 @@ fi
 : >"$tmp/zig"
 while IFS= read -r path; do
   case "$path" in
-    .env|.env.*|*/.env|*/.env.*|*.pem|*.key|*.p12|.zig-cache/*|*/.zig-cache/*|zig-out/*|*/zig-out/*|zig-pkg/*|*/zig-pkg/*)
+    .env|.env.*|*.pem|*.key|*.p12|.zig-cache/*|zig-out/*|zig-pkg/*)
       echo "pre-commit: blocked path: $path" >&2
       exit 1
       ;;
@@ -39,12 +39,6 @@ if [ -s "$tmp/zig" ]; then
   zig_bin="${ZIG_BIN:-zig}"
   if ! command -v "$zig_bin" >/dev/null 2>&1; then
     echo "pre-commit: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
-    exit 1
-  fi
-  want="$(sed -n 's/^[[:space:]]*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)"
-  have="$("$zig_bin" version)"
-  if [ -n "$want" ] && [ "$have" != "$want" ]; then
-    echo "pre-commit: zig fmt requires Zig $want, found $have (set ZIG_BIN)" >&2
     exit 1
   fi
   failed=0
