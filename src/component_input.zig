@@ -36,7 +36,8 @@ const Controls = struct {
             .fragment => |f| self.walk(f.children),
             .form => |form| self.walk(form.children),
             inline .textarea, .input => |field| self.add(field.id, .field),
-            inline .select, .checkbox => |field| self.add(field.id, .command),
+            .select => |field| if (field.options.len != 0) self.add(field.id, .command),
+            .checkbox => |field| self.add(field.id, .command),
             // An identified summary is a command whose children exist only
             // while it is open. Anonymous children are always reachable.
             .disclosure => |d| {

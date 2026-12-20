@@ -835,40 +835,9 @@ pub fn validate(app: App) !void {
     try interactions.validate(app);
 }
 
-// `hidden` follows declared disclosure state. With a State, `gated` marks a
-// control inside an identified disclosure and `closed` one that it hides.
-const Control = struct { node: Node, form: ?Form = null, hidden: bool = false, gated: bool = false, closed: bool = false };
-fn find(nodes: []const Node, id: u32, form: ?Form, width: ?f32, state: ?*const State) ?Control {
-    for (nodes) |raw| {
-        const n = raw.viewportContent(width) orelse continue;
-        switch (n) {
-            .styled => unreachable,
-            .card, .column, .row, .list, .list_row => |children| if (find(children, id, form, width, state)) |hit| return hit,
-            .fragment => |f| if (find(f.children, id, form, width, state)) |hit| return hit,
-            .disclosure => |d| {
-                if (d.id != 0 and d.id == id) return .{ .node = n, .form = form };
-                if (find(d.children, id, form, width, state)) |hit| {
-                    var child = hit;
-                    child.hidden = child.hidden or !d.open;
-                    if (d.id != 0) if (state) |s| {
-                        child.gated = true;
-                        child.closed = child.closed or !s.isOpen(d);
-                    };
-                    return child;
-                }
-            },
-            .form => |f| if (find(f.children, id, f, width, state)) |hit| return hit,
-            .link => |l| if (l.id == id) return .{ .node = n },
-            .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .input => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .select => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
-            inline .submit, .palette_button => |b| if (b.id == id) return .{ .node = n, .form = form },
-            else => {},
-        }
-    }
-    return null;
-}
+const control_lookup = @import("component_control.zig");
+const Control = control_lookup.Control;
+const find = control_lookup.find;
 
 /// A single select initially uses its last selected option, or its first
 /// option when none is selected, matching the HTML single-select default.
@@ -943,20 +912,16 @@ pub const State = struct {
     }
     /// Commands can only invoke controls on the active page or persistent shell.
     pub fn canActivate(app: App, page: usize, id: u32) bool {
-        return activationVisibility(app, page, id) orelse false;
+        const hit = control_lookup.target(app, page, id, null) orelse return false;
+        return !hit.hidden and control_lookup.enabled(hit.node);
     }
     /// Null means the control is not an activation target on this page.
     pub fn activationVisibility(app: App, page: usize, id: u32) ?bool {
         return activationVisibilityAt(app, page, id, null);
     }
     pub fn activationVisibilityAt(app: App, page: usize, id: u32, width: ?f32) ?bool {
-        if (id == 0 or page >= app.pages.len) return null;
-        for (app.navigation) |l| if (l.id == id) return true;
-        const hit = find(app.pages[page].children, id, null, width, null) orelse find(app.panel, id, null, width, null) orelse return null;
-        return switch (hit.node) {
-            .link, .checkbox, .select, .submit, .disclosure => !hit.hidden,
-            else => null,
-        };
+        const hit = control_lookup.target(app, page, id, width) orelse return null;
+        return !hit.hidden;
     }
     pub fn hasControl(self: *const State, app: App, id: u32) bool {
         return self.visible(app, id) != null;
@@ -1095,8 +1060,11 @@ pub const State = struct {
             .submit => |b| {
                 const form = hit.form orelse return error.MissingForm;
                 if (b.validate) if (self.required(form.children)) |field| {
-                    // Never focus a control the current viewport hides.
-                    self.focus = if (self.visible(app, field) != null) field else id;
+                    // Keep focus on the submitter for hidden or disabled fields.
+                    self.focus = id;
+                    if (self.visible(app, field)) |invalid| {
+                        if (control_lookup.enabled(invalid.node)) self.focus = field;
+                    }
                     return error.Required;
                 };
                 self.focus = id;

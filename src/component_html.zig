@@ -226,6 +226,8 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 if (field.required) try out.writeAll(" required");
+                // Native disabled would exempt a required select from validation.
+                if (field.options.len == 0) try out.writeAll(if (field.required) " aria-disabled=\"true\" tabindex=\"-1\"" else " disabled");
                 try out.writeAll(">");
                 const edited = if (state) |s| s.edited(field.id) else null;
                 for (field.options) |option| {

@@ -213,12 +213,14 @@ pub const State = struct {
     }
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
         if (!c.enabled or c.action != .activate) return c.enabled;
-        const visible = ui.State.activationVisibilityAt(app, self.page, c.action.activate, self.viewport_width) orelse return false;
+        const controls = @import("component_control.zig");
+        const hit = controls.target(app, self.page, c.action.activate, self.viewport_width) orelse return false;
+        if (!controls.enabled(hit.node)) return false;
         if (std.mem.findScalar(u32, self.closed[0..self.closed_count], c.action.activate) != null) return false;
         for (self.visibility[0..self.visibility_count]) |report| {
             if (report.target == c.action.activate) return report.visible;
         }
-        return self.native_projection or visible;
+        return self.native_projection or !hit.hidden;
     }
     fn targets(app: ui.App, id: u32) bool {
         for (app.commands) |cmd| {

@@ -10,6 +10,7 @@
 //! Layout uses the first usable fold pane and up to 2048 boxes per frame.
 const std = @import("std");
 const ui = @import("components.zig");
+const controls = @import("component_control.zig");
 const kit = @import("kit.zig");
 const atlas = @import("atlas.zig");
 const theme = @import("theme.zig");
@@ -212,7 +213,9 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     actions.publish(f.items[0..f.count]);
     actions.component_width = f.viewport_clip[2];
     actions.clearFocus();
-    if (actions.findById(state.focus) != null) try actions.focusById(state.focus);
+    if (actions.findById(state.focus)) |item| {
+        if (item.canFocus()) try actions.focusById(state.focus);
+    }
     f.next.root = .{ .offset = scroll, .max_offset = limit };
     if (retained) |old| {
         if (old.page == state.page) f.next.retire(old);
@@ -723,7 +726,7 @@ const Frame = struct {
             try self.decorate(r, s, id);
             var name: @FieldType(Item, "label") = undefined;
             const action_label = if (node == .select) selectLabel(&name, label, value) else label;
-            if (id != 0 and try self.target(id, action_label, caps, checked, r)) {
+            if (id != 0 and try self.target(id, action_label, caps, checked, controls.enabled(node), r)) {
                 self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
@@ -760,7 +763,7 @@ const Frame = struct {
     fn toggle(self: *Frame, head: Summary, s: ui.Resolved, r: Rect) !f32 {
         if (self.paint and self.visible(r[1], r[3])) {
             try self.b.rectId(r[0], r[1], r[2], r[3], rgba(0), rgba(0), 0, dp(s.radius), head.id);
-            if (try self.target(head.id, head.label, Item.DEFAULT_UI_TOGGLE_CAPS, head.open, r)) {
+            if (try self.target(head.id, head.label, Item.DEFAULT_UI_TOGGLE_CAPS, head.open, true, r)) {
                 self.b.registerCursor(r[0], r[1], r[2], r[3], .pointer);
                 if (head.id == self.state.focus) try self.b.focusRing(r[0], r[1], r[2], r[3], dp(s.radius), self.focus_color);
             }
@@ -842,15 +845,15 @@ const Frame = struct {
         return buf[0 .. start + m];
     }
 
-    fn target(self: *Frame, id: u32, label: Text, caps: u16, checked: bool, r: Rect) !bool {
+    fn target(self: *Frame, id: u32, label: Text, caps: u16, checked: bool, enabled: bool, r: Rect) !bool {
         const hit = kit.intersectRects(self.clip, r);
         if (hit[2] <= 0 or hit[3] <= 0) return false;
         if (self.count == self.items.len) return error.TooManyActions;
         if (id == self.state.focus) self.next.focus_visible = hit[3] >= r[3] - 0.01;
-        self.items[self.count] = Item.initWithCaps(id, label, caps, true, hit);
+        self.items[self.count] = Item.initWithCaps(id, label, caps, enabled, hit);
         self.items[self.count].checked = checked;
         self.count += 1;
-        return true;
+        return enabled;
     }
 };
 
