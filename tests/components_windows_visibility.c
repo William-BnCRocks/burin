@@ -99,8 +99,11 @@ static void check(View *v, int width, unsigned expected) {
     HWND option = command_target(v, 5);
     assert(!!option == (band(width) == 1));
     if (option) {
-        assert(GetWindowTextW(option, label, 32) &&
-               !wcscmp(label, compact ? L"Compact: [x]" : L"Compact: [ ]"));
+        LONG type = GetWindowLongW(option, GWL_STYLE) & BS_TYPEMASK;
+        assert(type == BS_CHECKBOX || type == BS_AUTOCHECKBOX);
+        assert(IsWindowEnabled(option));
+        assert(GetWindowTextW(option, label, 32) && !wcscmp(label, L"Compact"));
+        assert(SendMessageW(option, BM_GETCHECK, 0, 0) == (compact ? BST_CHECKED : BST_UNCHECKED));
     }
     // The hidden workspace entry is metadata only and never becomes a control.
     unsigned controls = 0;
