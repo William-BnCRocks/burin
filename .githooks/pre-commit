@@ -24,7 +24,7 @@ fi
 : >"$tmp/zig"
 while IFS= read -r path; do
   case "$path" in
-    .env|.env.*|*.pem|*.key|*.p12|.zig-cache/*|zig-out/*|zig-pkg/*)
+    .env|.env.*|*.pem|*.key|*.p12|.zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
       echo "pre-commit: blocked path: $path" >&2
       exit 1
       ;;

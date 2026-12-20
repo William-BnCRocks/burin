@@ -8,6 +8,8 @@ real_zig=${ZIG_BIN:-zig}
 command -v "$real_zig" >/dev/null 2>&1 || { echo "githooks: zig not found (set ZIG_BIN)" >&2; exit 1; }
 real_zig=$(command -v "$real_zig")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/burin-githooks.XXXXXXXX")
+# mktemp keeps a trailing-slash TMPDIR verbatim while $PWD is normalized; compare canonical paths.
+tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
@@ -73,8 +75,17 @@ expect() { # expect pass|fail "name" command...
 }
 says() { check "output names $1" grep -qF -- "$1" "$tmp/out"; }
 builds() { check "$1 audit runs" [ "$(grep -c '|build audit ' "$log")" -eq "$1" ]; }
-built_in_place() { check "built in the checkout" grep -q "^$repo|build audit -j2 --summary all|GIT_DIR=|repo$" "$log"; }
-built_privately() { check "built $1 private checkouts" [ "$(grep -c "^$TMPDIR/burin-pre-push\.[^/]*/checkout|build audit -j2 --summary all|GIT_DIR=|none$" "$log")" -eq "$1" ]; }
+built_in_place() { check "built in the checkout" grep -qxF "$repo|build audit -j2 --summary all|GIT_DIR=|repo" "$log"; }
+private_builds() {
+  n=0
+  while IFS= read -r line; do
+    case "$line" in
+      "$TMPDIR"/burin-pre-push.*/checkout"|build audit -j2 --summary all|GIT_DIR=|none") n=$((n + 1)) ;;
+    esac
+  done <"$log"
+  echo "$n"
+}
+built_privately() { check "built $1 private checkouts" [ "$(private_builds)" -eq "$1" ]; }
 state() { # everything a push must leave alone
   git rev-parse HEAD
   git symbolic-ref -q HEAD || true
@@ -166,12 +177,23 @@ git add -A
 expect fail "missing zig blocks staged Zig" env ZIG_BIN="$tmp/no-zig" git commit -q -m nozig
 git reset -q --hard
 
-mkdir zig-pkg
-printf 'x\n' >zig-pkg/dep.zig
+for artifact in zig-pkg/dep.zig examples/consumer_smoke/zig-out/bad.txt \
+  "examples/nested pkg/zig-pkg/dep/x.zig" tests/app/.zig-cache/o/x; do
+  mkdir -p "$(dirname "$artifact")"
+  printf 'x\n' >"$artifact"
+  git add -A
+  expect fail "cache or package artifact $artifact" commit cache
+  says "$artifact"
+  git reset -q --hard
+  git clean -qfdx
+done
+
+mkdir -p docs/my-zig-out "examples/zig-out notes"
+printf 'x\n' >docs/my-zig-out/a.txt
+printf 'x\n' >"examples/zig-out notes/b.txt"
+printf 'x\n' >docs/zig-pkg.md
 git add -A
-expect fail "package cache" commit cache
-git reset -q --hard
-git clean -qfdx
+expect pass "names that only resemble caches" commit lookalike
 
 printf '%s\n// %s\n' "$good" "hack around it" >"dir with space/a.zig"
 git add -A
@@ -227,6 +249,15 @@ says "dir with space/c.zon"
 
 side_branch artifact zig-out/out.txt "x"
 expect fail "tracked build output" push artifact
+side_branch nested examples/consumer_smoke/zig-out/bad.txt "x"
+expect fail "tracked nested package output" push nested
+says "examples/consumer_smoke/zig-out/bad.txt"
+side_branch nested-pkg "examples/nested pkg/zig-pkg/dep/x.txt" "x"
+expect fail "tracked nested package cache" push nested-pkg
+says "examples/nested pkg/zig-pkg/dep/x.txt"
+side_branch lookalike docs/my-zig-out/a.txt "x"
+expect pass "pushed names that only resemble caches" push lookalike
+built_privately 1
 
 side_branch failing fail-build "x"
 expect fail "failing build of a private checkout" push failing

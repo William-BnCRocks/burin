@@ -1507,8 +1507,9 @@ pub fn build(b: *std.Build) void {
     const audit_map_step = b.step("audit-map", "Print live file-to-test-target map across src/, hosts/, shaders/, and blueprints/ (informational line counts)");
     audit_map_step.dependOn(&run_audit_map.step);
 
-    // Every first-party Zig/ZON file, including new files and nested packages.
-    // `zig fmt` skips dot-directories (.git, .zig-cache); build outputs and fetched packages are excluded.
+    // Every first-party Zig/ZON file, including new files and nested packages, without needing git.
+    // `zig fmt` skips dot-directories, so CI also checks the git-listed paths; build outputs and
+    // fetched packages are excluded.
     const fmt_check = b.addFmt(.{
         .paths = &.{b.path(".")},
         .exclude_paths = &.{

@@ -16,6 +16,7 @@ repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/burin-pre-push.XXXXXXXX")"
+tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
@@ -39,15 +40,10 @@ fi
 [ -s "$tmp/tips" ] || exit 0
 sort -u "$tmp/tips" >"$tmp/commits"
 
-# 2. Check every pushed snapshot: no tracked caches, and every Zig/ZON blob is zig fmt clean.
+# 2. Check every pushed snapshot: no tracked caches at any depth, and every Zig/ZON blob is zig fmt clean.
 # Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
 failed=0
 while IFS= read -r commit; do
-  bad_tracked="$(git ls-tree --name-only "$commit" -- .zig-cache zig-out zig-pkg | head -n 1)"
-  if [ -n "$bad_tracked" ]; then
-    echo "pre-push: tracked cache/package artifact in $commit: $bad_tracked" >&2
-    failed=1
-  fi
   git -c core.quotePath=false ls-tree -r -z --name-only "$commit" >"$tmp/tree"
   tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/names"
   if grep -q "$(printf '\001')" "$tmp/names"; then
@@ -57,6 +53,11 @@ while IFS= read -r commit; do
   fi
   while IFS= read -r path; do
     case "$path" in
+      .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
+        echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
+        failed=1
+        continue
+        ;;
       *.zig) zon_flag= ;;
       *.zon) zon_flag=--zon ;;
       *) continue ;;
