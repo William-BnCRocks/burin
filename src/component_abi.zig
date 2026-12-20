@@ -1787,3 +1787,128 @@ test "identified disclosures project a toggle and gate children, commands and ed
     try t.expectEqual(0, try Palette.enabled(example));
     try t.expectEqual(0, c.activation);
 }
+
+test "one nested form drives script-free HTML, widget choices and canvas actions" {
+    const t = std.testing;
+    const burin = @import("burin");
+    const src = "/tests/fixtures/dot.png";
+    const example: ui.App = .{ .name = "Settings", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                .{ .disclosure = .{ .id = 2, .summary = "Display", .children = &.{
+                    .{ .checkbox = .{ .id = 3, .name = "grid", .label = "Show grid" } },
+                    .{ .select = .{ .id = 4, .name = "size", .label = "Grid size", .options = &.{
+                        .{ .value = "s", .label = "Small" },
+                        .{ .value = "l", .label = "Large" },
+                    } } },
+                    .{ .link = .{ .id = 5, .label = "Help", .path = "/" } },
+                    .{ .image = .{ .src = src, .alt = "Blue dot" } },
+                } } },
+            } } },
+        } } },
+    } }} };
+    try ui.validate(example);
+    burin_ui_reset();
+    defer burin_ui_reset();
+
+    var html: [8192]u8 = undefined;
+    var out = std.Io.Writer.fixed(&html);
+    try ui.web.documentWithOptions(example, &state, &out, .{ .navigation = false });
+    try t.expect(std.mem.find(u8, out.buffered(), "<script") == null);
+    for ([_]Text{
+        "<details><summary data-burin-id=\"1\">More</summary><details><summary data-burin-id=\"2\">Display</summary>",
+        "<input type=\"checkbox\" data-burin-id=\"3\" name=\"grid\" value=\"on\">Show grid</label>",
+        "Grid size<select data-burin-id=\"4\" name=\"size\">",
+        "<option value=\"l\">Large</option>",
+        "<a href=\"/\" data-burin-id=\"5\">Help</a>",
+        "<img data-burin-fit=\"contain\" src=\"" ++ src ++ "\" alt=\"Blue dot\"></details></details>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    // This exact 1x1 RGBA PNG has one stored DEFLATE block and filter None.
+    // Check the entire file before taking its literal pixel from the scanline.
+    var bytes: [74]u8 = undefined;
+    const png = try std.Io.Dir.cwd().readFile(t.io, src[1..], &bytes);
+    try t.expectEqual(73, png.len);
+    try t.expectEqual(0x962bc134, std.hash.Crc32.hash(png));
+    const images = try t.allocator.create(burin.image_atlas.ImageAtlas);
+    defer t.allocator.destroy(images);
+    images.* = .{};
+    const assets = [_]ui.draw.ImageAsset{.{ .src = src, .entry = (try images.uploadRgba(1, 1, png[49..53])).* }};
+    const glyphs = try t.allocator.create(burin.atlas.GlyphAtlas);
+    defer t.allocator.destroy(glyphs);
+    glyphs.initInPlace();
+    const vp = try burin.ViewportMetrics.desktop(600, 800, 1);
+    var buf: [512]burin.instance.Instance = undefined;
+    var actions = burin.a11y.ActionSurface.init(1);
+    var choice: Choice = undefined;
+    const Stage = enum { closed, outer_open, both_open, edited, reclosed };
+    for ([_]Stage{ .closed, .outer_open, .both_open, .edited, .reclosed }) |step| {
+        try build(example);
+        var b = burin.kit.DrawBuilder.init(&buf, &burin.theme.LIGHT, glyphs);
+        _ = try ui.draw.drawWithImages(example, &state, vp, &b, &actions, null, &assets);
+        const visible = step == .both_open or step == .edited;
+        const outer_open = step == .outer_open or visible;
+        try t.expectEqual(outer_open, actions.findById(1).?.checked);
+        if (outer_open) {
+            try t.expectEqual(visible, actions.findById(2).?.checked);
+        } else {
+            try t.expect(actions.findById(2) == null);
+            try t.expectError(error.UnknownControl, activate(example, 2));
+        }
+        var quads: usize = 0;
+        for (b.slice()) |inst| {
+            if (inst.kind == @backingInt(burin.instance.Kind.image)) quads += 1;
+        }
+        try t.expectEqual(@intFromBool(visible), quads);
+        // The C widget stream offers a text description only.
+        var description = false;
+        var help = false;
+        for (items[0..used]) |item| {
+            if (item.role == .link and item.id == 5) help = std.mem.eql(u8, std.mem.span(item.text), "Help");
+            if (item.role == .text and std.mem.eql(u8, std.mem.span(item.text), "Blue dot")) description = true;
+            if (!visible) try t.expect(item.id < 3);
+        }
+        try t.expectEqual(visible, description);
+        try t.expectEqual(visible, help);
+        if (!visible) {
+            for ([_]u32{ 3, 4, 5 }) |id| {
+                try t.expect(actions.findById(id) == null);
+                try t.expectError(error.UnknownControl, activate(example, id));
+            }
+            try t.expectEqual(0, burin_ui_choice(3, &choice));
+            try t.expectEqual(0, selectOption(example, 4, 1));
+        } else {
+            for ([_]Text{ "Show grid", "Grid size", "Help" }, 3..) |label, id| {
+                try t.expectEqualStrings(label, actions.findById(@intCast(id)).?.labelSlice());
+                if (id == 5) continue;
+                try t.expectEqual(1, burin_ui_choice(@intCast(id), &choice));
+                try t.expectEqualStrings(label, choice.label.?[0..choice.label_len]);
+                try t.expectEqual(@intFromBool(step == .edited), if (id == 3) choice.checked else choice.selected);
+            }
+            var len: usize = undefined;
+            const label = burin_ui_option_label(4, 1, &len).?;
+            try t.expectEqualStrings("Large", label[0..len]);
+            try t.expect(actions.findById(4).?.capabilities_mask & burin.a11y.ActionItem.CAP_SELECT != 0);
+            try t.expectEqual(step == .edited, actions.findById(3).?.checked);
+        }
+        switch (step) {
+            .closed => try t.expectEqual(1, try activate(example, 1)),
+            .edited => {
+                out = std.Io.Writer.fixed(&html);
+                try ui.web.documentWithOptions(example, &state, &out, .{ .navigation = false });
+                for ([_]Text{
+                    "<details open><summary data-burin-id=\"2\">Display</summary>",
+                    " checked>Show grid</label>",
+                    "<option value=\"l\" selected>Large</option>",
+                }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+                try t.expectEqual(1, try activate(example, 1));
+            },
+            .outer_open => try t.expectEqual(1, try activate(example, 2)),
+            .both_open => {
+                try t.expectEqual(1, try activate(example, 3));
+                try t.expectEqual(1, selectOption(example, 4, 1));
+            },
+            .reclosed => {},
+        }
+    }
+}

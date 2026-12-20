@@ -283,14 +283,43 @@ Give each option in a select a distinct value. Input defaults, option values and
 must fit `ui.max_value_bytes` (4096 bytes). A select without options is omitted
 from submission. For a required select, an empty first option is a placeholder.
 An empty value later in the list is a valid choice.
-A `.disclosure` can contain a submit button. Opening the disclosure alone never
-submits. Use `.alert` for urgent messages and `.status` for routine updates.
-These roles accept the same tokens, role rules and per-node styles as other controls.
+Use one typed tree for HTML, native widgets and canvas. Give each
+`.disclosure.id` a stable, unique nonzero control ID for a toggle on all
+three targets. For example, put this node in a page's `.children`.
 
-The native adapters currently show disclosure content expanded, use their
-existing text editor for single-line data and offer buttons to cycle choices
-and toggle checkboxes. Browser email validation and live-region announcements
-are HTML features. Validate data in the receiving application on every target.
+```zig
+const ui = @import("burin").ui;
+const settings: ui.Node = .{ .form = .{ .action = "/save", .children = &.{
+    .{ .disclosure = .{ .id = 1, .summary = "Display", .children = &.{
+        .{ .checkbox = .{ .id = 2, .name = "grid", .label = "Show grid" } },
+        .{ .select = .{ .id = 3, .name = "size", .label = "Grid size", .options = &.{
+            .{ .value = "s", .label = "Small" },
+            .{ .value = "l", .label = "Large" },
+        } } },
+    } } },
+    .{ .submit = .{ .id = 4, .label = "Save", .name = "intent", .value = "save" } },
+} } };
+```
+
+`.open` sets the initial state. Script-free HTML keeps the children in
+`<details>` and the browser toggles them through `<summary>`. On canvas and
+widgets, closing a disclosure hides descendant controls and their actions
+while retaining edits for submission. Toggling never submits the form.
+Each nonzero disclosure ID shares the app's `ui.max_fields` budget (64)
+with inputs, textareas, checkboxes and selects. Omit the ID or use zero for
+browser-owned details that stay expanded on canvas and widgets.
+
+After `burin_ui_elements`, widget hosts can query `burin_ui_choice` for the
+original label and checked or selected state. Read option labels with
+`burin_ui_option_label`, select by zero-based index with `burin_ui_select`
+and toggle a checkbox with `burin_ui_activate`. Rebuild the projection after
+visibility changes. Hosts using only the legacy submit buttons cycle through
+options. Canvas publishes toggle and select actions. The widget ABI exposes
+image descriptions as text. Canvas needs a matching image atlas entry.
+
+Use `.alert` for urgent messages and `.status` for routine updates. Browser
+email validation and live-region announcements are HTML features. Validate
+data in the receiving application on every target.
 
 ### Dense content, forms and choices
 
