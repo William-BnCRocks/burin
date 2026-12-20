@@ -102,7 +102,12 @@ int main(void) {
     assert(command_target(v, 2) == combo && GetFocus() == combo && edits == 2);
     assert(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0);
     assert(!command_target(v, 3) && !IsWindow(empty));
-    assert(command_target(v, 4) == note && IsWindowVisible(note));
+    // A noninteractive desktop can hide the whole top-level test window.
+    // The host and retained editor must remain shown whenever its parent is.
+    assert(command_target(v, 4) == note);
+    assert(GetWindowLongW(note, GWL_STYLE) & WS_VISIBLE);
+    assert(GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE);
+    assert(!!IsWindowVisible(note) == !!IsWindowVisible(parent));
     caption(command_target(v, 4), L"draft");
     DWORD start, end;
     SendMessageW(note, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
