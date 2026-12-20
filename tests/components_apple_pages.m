@@ -884,6 +884,73 @@ static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
 }
 
 #if TARGET_OS_IOS
+// A capped row follows UIKit's reading direction. Two links stay on
+// the first line and the third wraps to the same leading edge.
+static BOOL CheckMirroredRow(uint32_t role) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = 360;
+    const uint16_t inset = 24, padding = 10, gap = 8;
+    Push(BURIN_APP, "Example");
+    tree[0].padding = inset;
+    Push(BURIN_PAGE, "Account");
+    Push(role, "");
+    tree[used - 1].padding = padding;
+    tree[used - 1].gap = gap;
+    const char *names[] = { "Home", "Docs", "Help" };
+    for (int i = 0; i < 3; ++i) {
+        Push(BURIN_LINK, names[i]);
+        tree[used - 1].id = 6 + i;
+    }
+    for (int i = 0; i < 3; ++i) Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+    Resize(host, 600, 400);
+    View *row = Slot([host viewWithTag:6]).superview;
+    if (!row) return NO;
+    CGFloat narrow = 0;
+    CGRect wide[3];
+    for (int step = 0; step < 4; ++step) {
+        BOOL rtl = step < 3, wrapped = step == 1;
+        // Exercise inherited direction on the navigation bar and an
+        // explicit direction on the ordinary row, even at unchanged size.
+        BOOL inherited = NO;
+        if (@available(iOS 17.0, *)) {
+            if (role == BURIN_NAV) {
+                host.traitOverrides.layoutDirection = rtl ? UITraitEnvironmentLayoutDirectionRightToLeft
+                                                          : UITraitEnvironmentLayoutDirectionLeftToRight;
+                inherited = YES;
+            }
+        }
+        if (!inherited)
+            row.semanticContentAttribute = rtl ? UISemanticContentAttributeForceRightToLeft
+                                               : UISemanticContentAttributeForceLeftToRight;
+        Resize(host, wrapped ? narrow : 600, 400);
+        CGFloat width = row.bounds.size.width;
+        if ((!wrapped && width != maxWidth) ||
+            row.effectiveUserInterfaceLayoutDirection != (rtl ? UIUserInterfaceLayoutDirectionRightToLeft
+                                                              : UIUserInterfaceLayoutDirectionLeftToRight)) return NO;
+        CGFloat leading = padding;
+        for (int i = 0; i < 3; ++i) {
+            View *slot = Slot([host viewWithTag:6 + i]);
+            if (slot.superview != row || !Bounded(slot.frame, row.bounds.size)) return NO;
+            CGRect frame = slot.frame;
+            if (wrapped && i == 2) {
+                leading = padding;
+                if (CGRectGetMinY(frame) < CGRectGetMaxY(wide[0]) + gap - 0.5) return NO;
+            } else if (frame.origin.y != padding) return NO;
+            CGFloat start = rtl ? width - CGRectGetMaxX(frame) : CGRectGetMinX(frame);
+            if (fabs(start - leading) > 0.01) return NO;
+            if (step == 0) wide[i] = frame;
+            if (step == 2 && !CGRectEqualToRect(wide[i], frame)) return NO;
+            leading += frame.size.width + gap;
+        }
+        if (step == 0)
+            narrow = 2 * (inset + padding) + wide[0].size.width + gap + wide[1].size.width + ceil(wide[2].size.width / 2);
+    }
+    maxWidth = 0;
+    return YES;
+}
+
 int BurinCheckComponentPages(UIView *stage) {
     pageStage = stage;
 #else
@@ -907,6 +974,9 @@ int main(void) {
         if (!CheckCappedRow(0, NO)) return 14;
         if (!CheckPaddedRow(NO, NO) || !CheckPaddedRow(YES, NO) ||
             !CheckPaddedRow(NO, YES) || !CheckPaddedRow(YES, YES)) return 15;
+#if TARGET_OS_IOS
+        if (!CheckMirroredRow(BURIN_NAV) || !CheckMirroredRow(BURIN_ROW)) return 16;
+#endif
         return 0;
     }
 }

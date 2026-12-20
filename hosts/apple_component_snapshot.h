@@ -369,8 +369,15 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     // A zero width requests the natural size. A positive width can
     // leave no content space after padding. Stack those slots in bounds.
     BOOL empty = width > 0 && inner == 0;
-    CGFloat left = empty ? width / 2 : _padding;
+    CGFloat leading = empty ? width / 2 : _padding;
     if (place) [self suppress:wrap && empty];
+#if TARGET_OS_IOS
+    // Match the native stack's leading edge on every wrapped line.
+    BOOL mirror = place && wrap && !_layout.arranged &&
+        self.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionRightToLeft;
+#else
+    BOOL mirror = NO;
+#endif
     NSUInteger first = 0;
     CGFloat lineWidth = 0, lineHeight = 0, lineTop = _padding;
     CGFloat cross = 0, extent = gap + 2 * _padding;
@@ -397,7 +404,8 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
                 itemHeight = Measure(slot, itemWidth).height;
             }
             if (lineWidth) lineWidth += _gap;
-            if (place) slot.frame = CGRectMake(left + lineWidth, lineTop, itemWidth, itemHeight);
+            CGFloat x = leading + lineWidth;
+            if (place) slot.frame = CGRectMake(mirror ? width - x - itemWidth : x, lineTop, itemWidth, itemHeight);
             lineWidth += itemWidth;
             lineHeight = MAX(lineHeight, itemHeight);
             cross = lineTop - _padding + lineHeight;
@@ -457,6 +465,13 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
 }
 
 #if TARGET_OS_IOS
+// Setting an explicit reading direction on the row changes neither
+// its bounds nor its inherited traits. Reposition its slots as well.
+- (void)setSemanticContentAttribute:(UISemanticContentAttribute)attribute {
+    [super setSemanticContentAttribute:attribute];
+    [self setNeedsLayout];
+}
+
 - (void)layoutSubviews {
     [super layoutSubviews];
 #else
