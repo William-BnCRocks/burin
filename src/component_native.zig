@@ -420,7 +420,10 @@ const Frame = struct {
         return self.groupWithSummary(children, role, overrides, x, y, w, null, null);
     }
 
-    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Text, arrangement: ?ui.Layout) anyerror!f32 {
+    // An identified summary is a toggle and anonymous ones are plain text.
+    const Summary = struct { label: Text, id: u32 = 0, open: bool = false };
+
+    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Summary, arrangement: ?ui.Layout) anyerror!f32 {
         const s = ui.resolve(self.app, role, overrides);
         const bounds = try self.box();
         if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
@@ -505,7 +508,10 @@ const Frame = struct {
         self.track_index += slots;
         var focus_child: usize = 0;
         var offset: f32 = 0;
-        var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
+        var h: f32 = if (summary) |head| try self.paragraph(head.label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
+        if (summary) |head| if (head.id != 0) {
+            h = try self.toggle(head, s, .{ x, y, w, @max(44, pad + h) }) - pad;
+        };
         var seen = summary != null;
         for (children, 0..) |child, i| {
             if (!self.groupChildVisible(child, mask, i)) {
@@ -643,7 +649,13 @@ const Frame = struct {
             .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
-            .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary, null),
+            .disclosure => |d| {
+                const head: Summary = .{ .label = d.summary, .id = d.id, .open = d.id == 0 or self.state.isOpen(d) };
+                // Closed panes keep later anonymous scroll offsets stable.
+                if (!head.open and self.previous != null and !self.paint) self.ordinal += scrollports(node);
+                const shown: []const ui.Node = if (head.open) d.children else &.{};
+                return self.groupWithSummary(shown, role, overrides, x, y, w, head, null);
+            },
             .form => |form| return self.group(form.children, role, overrides, x, y, w),
             else => {},
         }
@@ -718,6 +730,24 @@ const Frame = struct {
             self.reveal = top + bounds.height + 8 - self.clip[1] - self.clip[3];
         }
         return top - y + bounds.height;
+    }
+
+    // Publish a disclosure summary like any other control and return its height.
+    fn toggle(self: *Frame, head: Summary, s: ui.Resolved, r: Rect) !f32 {
+        if (self.paint and self.visible(r[1], r[3])) {
+            try self.b.rectId(r[0], r[1], r[2], r[3], rgba(0), rgba(0), 0, dp(s.radius), head.id);
+            if (try self.target(head.id, head.label, Item.DEFAULT_UI_TOGGLE_CAPS, head.open, r)) {
+                self.b.registerCursor(r[0], r[1], r[2], r[3], .pointer);
+                if (head.id == self.state.focus) try self.b.focusRing(r[0], r[1], r[2], r[3], dp(s.radius), self.focus_color);
+            }
+        }
+        if (!self.paint and head.id == self.state.focus) {
+            self.focus_measured = true;
+            self.focus_top = r[1];
+            self.focus_bottom = r[1] + r[3];
+            self.reveal = r[1] + r[3] + 8 - self.clip[1] - self.clip[3];
+        }
+        return r[3];
     }
 
     fn visible(self: *Frame, y: f32, h: f32) bool {
@@ -2270,4 +2300,75 @@ test "typed choice actions publish their real checked state and capabilities" {
     }
     try t.expect(!actions.findById(4).?.checked);
     try t.expectEqual(toggle_caps, actions.findById(4).?.capabilities_mask);
+}
+
+test "identified disclosures publish a summary toggle and only open children" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Disclose", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }}, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        links(20),
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                .{ .link = .{ .id = 2, .label = "Inner", .path = "/" } },
+                .{ .checkbox = .{ .id = 3, .name = "c", .label = "C" } },
+                .{ .disclosure = .{ .id = 5, .summary = "Nested", .open = true, .children = &.{.{ .link = .{ .id = 6, .label = "Deep", .path = "/" } }} } },
+            } } },
+            .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .link = .{ .id = 4, .label = "Old", .path = "/" } }} } },
+        } } },
+    } }} };
+    try ui.validate(app);
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    var inbox: a11y.ActionInbox(8) = .{};
+    var state: ui.State = .{ .focus = 1 };
+    const vp = try viewport.ViewportMetrics.desktop(500, 240, 1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    // Focus reveals the summary below the fold.
+    const root = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(root.offset > 0);
+    const summary = actions.findById(1).?.*;
+    try t.expectEqualStrings("More", summary.labelSlice());
+    try t.expectEqual(Item.DEFAULT_UI_TOGGLE_CAPS, summary.capabilities_mask);
+    try t.expect(!summary.checked and summary.focused);
+    try t.expectEqual(44, summary.rect[3]);
+    try t.expect(summary.rect[1] >= 0 and summary.rect[1] + 44 <= 240);
+    for ([_]u32{ 2, 3, 5, 6 }) |id| try t.expect(actions.findById(id) == null);
+    // The anonymous disclosure keeps its always-expanded legacy projection.
+    try t.expect(actions.findById(4) != null);
+    const closed = try t.allocator.dupe(@import("instance.zig").Instance, b.slice());
+    defer t.allocator.free(closed);
+    const generation = actions.generation;
+
+    // An idle redraw replays the same frame and actions.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(closed), std.mem.sliceAsBytes(b.slice()));
+    try t.expectEqual(generation, actions.generation);
+
+    _ = try actions.invokeFocused(.keyboard, &inbox);
+    while (inbox.popValidated(&actions)) |inv| _ = try state.activate(app, inv.action_id);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(actions.findById(1).?.checked and actions.focused_action_id == 1);
+    try t.expectEqual(summary.node_incarnation, actions.findById(1).?.node_incarnation);
+    try t.expect(actions.generation != generation);
+    // Children appear below the summary once scrolled into view.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawScrolled(app, &state, try viewport.ViewportMetrics.desktop(500, 2000, 1), &b, &actions, 0);
+    for ([_]u32{ 2, 3, 5, 6 }) |id| try t.expect(actions.findById(id).?.rect[1] > actions.findById(1).?.rect[1]);
+    try t.expect(actions.findById(5).?.checked);
+
+    // A queued action from an open child goes stale once the summary closes.
+    _ = try actions.invokeById(2, .keyboard, &inbox);
+    _ = try state.activate(app, 1);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(inbox.popValidated(&actions) == null);
+    try t.expectError(error.UnknownControl, state.activate(app, 2));
+    try t.expect(!actions.findById(1).?.checked and actions.findById(2) == null);
+    // Toggled twice, the frame is the original one again.
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(closed), std.mem.sliceAsBytes(b.slice()));
 }

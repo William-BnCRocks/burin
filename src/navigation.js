@@ -284,7 +284,10 @@
         }
 
         function reachable(node) {
-            return node && node.getClientRects().length && !node.closest("[inert], details:not([open])") &&
+            // A summary stays reachable while its own disclosure is closed.
+            const scope = node?.localName === "summary" ? node.parentElement : node;
+            return node && node.getClientRects().length && !node.closest("[inert]") &&
+                !scope?.parentElement?.closest("details:not([open])") &&
                 !node.matches(":disabled") && getComputedStyle(node).visibility === "visible";
         }
         function syncTargets() {

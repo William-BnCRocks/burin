@@ -176,9 +176,16 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .textarea => |f| try emit(.textarea, f.id, f.label, state.fieldValue(n), style),
             // Existing platform adapters can project these controls without new ABI tags.
             .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, if (routing and f.kind == .password) "" else state.fieldValue(n), style),
-            .disclosure => |d| {
+            // Anonymous disclosures stay expanded. An identified summary
+            // projects as a button whose value is "open" or empty, and its
+            // children follow only while it is open.
+            .disclosure => |d| if (d.id == 0) {
                 try emitStyled(.title, .disclosure, 0, &.{d.summary}, "", style);
                 try walk(d.children);
+            } else {
+                const open = state.isOpen(d);
+                try emitStyled(.submit, .disclosure, d.id, &.{d.summary}, if (open) "open" else "", style);
+                if (open) try walk(d.children);
             },
             inline .alert, .status => |s, tag| try emitStyled(.text, @field(ui.Role, @tagName(tag)), 0, &.{s}, "", style),
             inline .checkbox, .select => |f, tag| {
@@ -226,6 +233,18 @@ fn build(application: ui.App) !void {
     try ui.validate(application);
     try project(application);
     projection_fit = .{ .page = state.page, .bytes = pos };
+    disclose(application);
+}
+// Report command targets that identified disclosures hide or show, through
+// the same events a host uses for its own disclosure state.
+fn disclose(application: ui.App) void {
+    // Reports never consume a pending activation that remains reachable.
+    const pending = command_host.current.activation;
+    defer command_host.current.activation = if (state.hasControl(application, pending)) pending else 0;
+    for (application.commands) |c| if (c.action == .activate) {
+        const shown = state.disclosedVisibility(application, c.action.activate) orelse continue;
+        _ = command_host.current.event(application, &state, if (shown) 11 else 10, c.action.activate, "");
+    };
 }
 fn project(application: ui.App) error{Capacity}!void {
     used = 0;
@@ -257,7 +276,8 @@ fn changed(nodes: []const ui.Node, old: ?f32, width: f32) bool {
         const n = content orelse continue;
         const children = switch (n) {
             .column, .row, .card, .list, .list_row => |nodes_in_group| nodes_in_group,
-            inline .fragment, .disclosure, .form => |v| v.children,
+            .disclosure => |d| if (d.id == 0 or state.isOpen(d)) d.children else continue,
+            inline .fragment, .form => |v| v.children,
             else => continue,
         };
         if (changed(children, old, width)) return true;
@@ -292,6 +312,7 @@ fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     if (dirty or old == null or fittedBytes() == null) try fits(application, width);
     command_host.current.resize(application, &state, width);
     if (dirty) choice_count = 0;
+    disclose(application);
     return @intFromBool(dirty);
 }
 fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
@@ -504,6 +525,12 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
         try changeField(application, id, null);
         return 1;
     }
+    if (state.isDisclosure(application, id)) {
+        try changeField(application, id, null);
+        choice_count = 0;
+        disclose(application);
+        return 1;
+    }
     // A page that cannot project at the current width is refused like a
     // width, so that width keeps fitting the page it reports for.
     const resized = if (width) |w| std.math.isFinite(w) and w > 0 else false;
@@ -555,6 +582,7 @@ fn activationAt(application: ui.App, id: u32, width: ?f32) c_int {
     const old_page = state.page;
     defer if (state.page != old_page) {
         command_host.reset();
+        disclose(application);
     };
     return activateAt(application, id, width) catch |err| {
         body[0] = 0;
@@ -1685,4 +1713,77 @@ test "palette query names projected palette buttons by ID without side effects" 
     try t.expectEqual(1, q(example, 0, 0));
     try t.expectEqual(1, q(example, 13, 0));
     try t.expectEqual(0, q(example, 17, 4));
+}
+
+test "identified disclosures project a toggle and gate children, commands and edits" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Disclose", .commands = &.{.{ .id = 1, .title = "Note", .action = .{ .activate = 5 } }}, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 3, .summary = "More", .children = &.{
+                .{ .input = .{ .id = 4, .name = "note", .label = "Note", .value = "kept" } },
+                .{ .checkbox = .{ .id = 5, .name = "flag", .label = "Flag" } },
+            } } },
+            .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .text = "Shown" }} } },
+            .{ .submit = .{ .id = 6, .label = "Save", .name = "do", .value = "save" } },
+        } } },
+    } }} };
+    const Seen = struct {
+        fn find(id: u32) ?Element {
+            for (items[0..used]) |item| if (item.id == id) return item;
+            return null;
+        }
+    };
+    _ = setViewportWidth(example, 600);
+    try build(example);
+    const summary = Seen.find(3).?;
+    try t.expectEqual(ui.Role.submit, summary.role);
+    try t.expectEqualStrings("More", std.mem.span(summary.text));
+    try t.expectEqualStrings("", std.mem.span(summary.value));
+    try t.expect(Seen.find(4) == null and Seen.find(5) == null);
+    // Anonymous summaries stay titles with their children expanded.
+    var legacy = false;
+    for (items[0..used], 0..) |item, i| if (item.role == .title and std.mem.eql(u8, std.mem.span(item.text), "Legacy")) {
+        legacy = std.mem.eql(u8, std.mem.span(items[i + 1].text), "Shown");
+    };
+    try t.expect(legacy);
+    const c = &command_host.current;
+    const Palette = struct {
+        fn enabled(application: ui.App) !u32 {
+            if (command_host.current.event(application, &state, 1, 0, "") != 1) return error.PaletteClosed;
+            defer _ = command_host.current.event(application, &state, 4, 0, "");
+            return command_host.current.get(application, 4, 0);
+        }
+    };
+    try t.expectEqual(0, try Palette.enabled(example));
+    try t.expectEqual(0, edit(example, 4, "x", 1));
+    try t.expectError(error.UnknownControl, activate(example, 5));
+
+    try t.expectEqual(1, try activate(example, 3));
+    try build(example);
+    try t.expectEqualStrings("open", std.mem.span(Seen.find(3).?.value));
+    var choice: Choice = undefined;
+    try t.expectEqual(1, burin_ui_choice(5, &choice));
+    try t.expectEqual(0, choice.checked);
+    try t.expectEqualStrings("kept", std.mem.span(Seen.find(4).?.value));
+    try t.expectEqual(3, state.focus);
+    try t.expectEqual(1, try Palette.enabled(example));
+    try t.expectEqual(1, edit(example, 4, "draft", 5));
+    try t.expectEqual(1, try activate(example, 5));
+    // Closing keeps edits, which the form still submits.
+    try t.expectEqual(1, try activate(example, 3));
+    try t.expectEqual(0, burin_ui_choice(5, &choice));
+    try t.expectEqual(0, try Palette.enabled(example));
+    try build(example);
+    try t.expect(Seen.find(4) == null);
+    const count = used;
+    try build(example);
+    try t.expectEqual(count, used);
+    try t.expectEqual(3, try activate(example, 6));
+    try t.expectEqualStrings("note=draft&flag=on&do=save", std.mem.span(burin_ui_body()));
+    // A resize keeps the hidden report for the closed target.
+    try t.expectEqual(0, setViewportWidth(example, 700));
+    try t.expectEqual(0, try Palette.enabled(example));
+    try t.expectEqual(0, c.activation);
 }
