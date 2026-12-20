@@ -1272,6 +1272,9 @@ test "canvas commands follow identified disclosure state for shortcuts, palette 
     _ = try c.event(&in, 99, 0, "");
     try t.expectEqualStrings("Hidden", c.commands.text(app, 2, 0));
     try t.expectEqual(0, c.commands.get(app, 4, 0));
+    try t.expect(try c.event(&in, 5, 13, "") == null);
+    try t.expectEqual(0, c.commands.activation);
+    _ = try c.event(&in, 5, 40, "");
     try t.expectEqualStrings("Always", c.commands.text(app, 2, c.commands.selected));
     try t.expect((try c.event(&in, 5, 13, "")).? == .navigate);
     try t.expectEqual(3, c.commands.activation);

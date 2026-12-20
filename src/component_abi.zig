@@ -358,6 +358,37 @@ const Choice = extern struct {
     label_len: usize,
 };
 
+export fn burin_ui_disclosure_state(id: u32) c_int {
+    return disclosureState(app, id);
+}
+
+fn disclosureState(application: ui.App, id: u32) c_int {
+    if (id == 0 or state.page >= application.pages.len) return -1;
+    const open = projectedDisclosure(application.pages[state.page].children, id) orelse
+        projectedDisclosure(application.panel, id) orelse return -1;
+    return @intFromBool(open);
+}
+
+// Consult the typed tree even between activation and the next element build.
+// A legacy submit may have exactly the same text and value as a summary.
+fn projectedDisclosure(nodes: []const ui.Node, id: u32) ?bool {
+    for (nodes) |raw| {
+        const node = raw.viewportContent(state.viewport_width) orelse continue;
+        const children = switch (node) {
+            .column, .row, .card, .list, .list_row => |group| group,
+            inline .fragment, .form => |f| f.children,
+            .disclosure => |d| blk: {
+                if (d.id == id) return state.isOpen(d);
+                if (d.id != 0 and !state.isOpen(d)) continue;
+                break :blk d.children;
+            },
+            else => continue,
+        };
+        if (projectedDisclosure(children, id)) |open| return open;
+    }
+    return null;
+}
+
 export fn burin_ui_choice(id: u32, output: ?*Choice) c_int {
     const out = output orelse return 0;
     out.* = std.mem.zeroes(Choice);
@@ -1898,4 +1929,47 @@ test "one nested form drives script-free HTML, widget choices and canvas actions
             .reclosed => {},
         }
     }
+}
+
+test "disclosure state distinguishes matching submits and follows current projection" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Details", .pages = &.{
+        .{ .path = "/", .title = "Home", .children = &.{
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                    ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                        .{ .disclosure = .{ .id = 2, .summary = "More", .open = true, .children = &.{} } },
+                    } }),
+                } } },
+                .{ .submit = .{ .id = 3, .label = "More", .name = "action", .value = "open" } },
+                .{ .submit = .{ .id = 4, .label = "More", .name = "action", .value = "" } },
+            } } },
+            .{ .link = .{ .id = 5, .label = "Next", .path = "/next" } },
+        } },
+        .{ .path = "/next", .title = "Next", .children = &.{} },
+    }, .panel = &.{.{ .disclosure = .{ .summary = "Legacy", .children = &.{
+        .{ .disclosure = .{ .id = 6, .summary = "Panel", .open = true, .children = &.{} } },
+    } } }} };
+    try ui.validate(example);
+    _ = try resize(example, 600);
+    try build(example);
+    try t.expectEqual(-1, burin_ui_disclosure_state(0));
+    for ([_]u32{ 0, 2, 3, 4, 5, 99 }) |id| try t.expectEqual(-1, disclosureState(example, id));
+    try t.expectEqual(0, disclosureState(example, 1));
+    try t.expectEqual(1, try activate(example, 1));
+    try t.expectEqual(1, disclosureState(example, 1));
+    try t.expectEqual(1, disclosureState(example, 2));
+    try t.expectEqual(-1, disclosureState(example, 3));
+    try t.expectEqual(1, try resize(example, 599));
+    try t.expectEqual(-1, disclosureState(example, 2));
+    try t.expectEqual(1, try resize(example, 600));
+    try t.expectEqual(1, try activate(example, 2));
+    try t.expectEqual(0, disclosureState(example, 2));
+    try t.expectEqual(1, try activate(example, 1));
+    try t.expectEqual(-1, disclosureState(example, 2));
+    try t.expectEqual(1, try activate(example, 5));
+    try t.expectEqual(-1, disclosureState(example, 1));
+    try t.expectEqual(1, disclosureState(example, 6));
 }

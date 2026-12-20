@@ -160,12 +160,11 @@ pub const State = struct {
         if (self.mode == 1) {
             const selected = if (self.selected < self.count) self.ids[self.selected] else 0;
             _ = self.filter(app, self.query[0..self.query_len]);
+            self.selected = self.count;
             if (std.mem.findScalar(u32, self.ids[0..self.count], selected)) |i| {
                 if (self.get(app, 4, @intCast(i)) != 0) self.selected = @intCast(i);
             }
-        } else if (self.mode == 2 and self.get(app, 4, self.selected) == 0) {
-            self.selectNext(app, 0, false);
-        }
+        } else self.invalidateSelection(app);
     }
 
     /// A width-only change keeps host reports for targets projected at both
@@ -183,10 +182,14 @@ pub const State = struct {
     }
 
     /// Apply identified disclosure state after the component state changes
-    /// outside an event, keeping the selection on an enabled result.
+    /// outside an event. The result count means no selection. Never move
+    /// Enter to another command without a new user selection.
     pub fn sync(self: *State, app: ui.App, state: *const ui.State) void {
         self.disclose(app, state);
-        if (self.mode != 0 and self.get(app, 4, self.selected) == 0) self.selectNext(app, self.selected, false);
+        self.invalidateSelection(app);
+    }
+    fn invalidateSelection(self: *State, app: ui.App) void {
+        if (self.mode != 0 and self.get(app, 4, self.selected) == 0) self.selected = self.get(app, 2, 0);
     }
     fn disclose(self: *State, app: ui.App, state: *const ui.State) void {
         self.closed_count = 0;
@@ -237,7 +240,7 @@ pub const State = struct {
     }
     fn selectNext(self: *State, app: ui.App, first: u32, reverse: bool) void {
         const n = self.get(app, 2, 0);
-        self.selected = 0;
+        self.selected = n;
         for (0..n) |step| {
             const delta: u32 = @intCast(step);
             const i = (first + if (reverse) n - delta else delta) % n;
@@ -351,7 +354,8 @@ pub const State = struct {
                         27 => self.close(state),
                         13 => return self.event(app, state, 3, self.selected, ""),
                         38, 40 => if (n != 0) {
-                            self.selectNext(app, self.selected + if (k == 38) n - 1 else @as(u32, 1), k == 38);
+                            const first = if (k == 38) self.selected + n - 1 else if (self.selected < n) self.selected + 1 else 0;
+                            self.selectNext(app, first, k == 38);
                         },
                         else => return 0,
                     }
@@ -388,6 +392,7 @@ pub const State = struct {
             10, 11 => {
                 if (app.commands.len > fuzzy.MAX_COMMANDS) return 0;
                 self.reportVisibility(app, arg, kind == 11);
+                if (kind == 10) self.invalidateSelection(app);
             },
             else => return 0,
         }
@@ -543,10 +548,13 @@ test "filtered command identity is independent of title and index" {
     try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
     try t.expectEqual(10, c.get(app, 15, 0));
     try t.expectEqual(11, c.get(app, 15, 1));
+    try t.expectEqual(1, c.event(app, &state, 8, 1, ""));
     c.resize(app, &state, 599);
     try t.expectEqualStrings("Open", c.text(app, 2, 0));
     try t.expectEqual(11, c.get(app, 15, 0));
     try t.expectEqual(0, c.get(app, 15, 1));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(3, c.activation);
 }
 
 test "resizing removes hidden targets from open search and shortcuts" {
@@ -598,6 +606,8 @@ test "hidden matches cannot crowd out visible commands or restore stale focus" {
         try t.expectEqual(1, c.count);
         try t.expectEqualStrings("Find more", c.text(app, 2, 0));
     }
+    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(1, c.event(app, &state, 8, 0, ""));
     try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
     try t.expectEqual(8, c.activation);
     try t.expectEqual(0, state.focus);
@@ -699,4 +709,46 @@ test "identified disclosure state gates native commands without touching host re
     try t.expectEqual(1, web.event(app, &state, 11, 2, ""));
     try t.expectEqual(1, web.event(app, &state, 1, 0, ""));
     try t.expectEqual(1, web.get(app, 4, 0));
+}
+
+test "stale Enter cannot choose a replacement after visibility reports or responsive rebuilds" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .link = .{ .id = 1, .label = "Other", .path = "/" } },
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Wide", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Menu", .action = .{ .popover = .{ .title = "Menu", .items = &.{ 10, 11 } } } },
+    } };
+    try ui.validate(app);
+    for (0..5) |variant| {
+        var state: ui.State = .{};
+        var c: State = .{ .native_projection = variant != 0 };
+        c.resize(app, &state, 700);
+        try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+        if (variant == 4) try t.expectEqual(1, c.event(app, &state, 3, 2, ""));
+        try t.expectEqual(1, c.event(app, &state, 8, 1, ""));
+        switch (variant) {
+            0, 1 => {
+                try t.expectEqual(1, c.event(app, &state, 10, 2, ""));
+                if (variant == 1) c.resize(app, &state, 650);
+            },
+            2 => c.resize(app, &state, 500),
+            else => state.setViewportWidth(app, 500),
+        }
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(0, c.activation);
+        try t.expectEqual(@as(u32, if (variant == 4) 2 else 1), c.mode);
+        try t.expectEqual(c.get(app, 2, 0), c.selected);
+        c.resize(app, &state, 700);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        if (variant == 0) {
+            try t.expectEqual(1, c.event(app, &state, 8, 0, ""));
+        } else {
+            try t.expectEqual(1, c.event(app, &state, 5, 40, ""));
+        }
+        try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(1, c.activation);
+    }
 }
