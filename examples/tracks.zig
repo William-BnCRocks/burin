@@ -40,7 +40,6 @@ const light = ui.Style{ .foreground = 0xffffffff };
 
 pub const app: ui.App = .{
     .name = "Proof room",
-    .show_name = false,
     .tokens = .{ .ink = 0x192132ff, .paper = 0xf3f4f7ff, .accent = 0x394764ff },
     .styles = &.{
         .{ .role = .app, .style = .{ .padding = 0 } },

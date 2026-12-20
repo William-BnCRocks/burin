@@ -38,15 +38,12 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         try out.print(" data-burin-wasm=\"sha256-{s}\"", .{std.base64.standard.Encoder.encode(&encoded, &digest)});
     }
     try out.writeAll(">");
-    if (app.show_name or app.navigation.len != 0) {
-        try out.writeAll("<header>");
-        if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "b", app.name);
-        if (app.navigation.len != 0) {
-            try out.writeAll("<nav>");
-            for (app.navigation) |item| try link(out, item, options.navigation);
-            try out.writeAll("</nav>");
-        }
-        try out.writeAll("</header>");
+    // Apps author every visible control. These legacy fields are plain content.
+    if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "p", app.name);
+    if (app.navigation.len != 0) {
+        try out.writeAll("<nav>");
+        for (app.navigation) |item| try link(out, item, options.navigation);
+        try out.writeAll("</nav>");
     }
     try out.writeAll(if (options.fragments) "<div class=\"workspace\"><main>" else "<div class=\"workspace\"><main data-burin-view>");
     var cursor = Cursor{ .scope = state.page, .navigation = options.navigation };
@@ -135,8 +132,27 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
             inline .row, .column => |items, tag| {
                 try out.writeAll("<div class=\"" ++ @tagName(tag) ++ "\"");
                 try item.attributeStyle(out);
+                const slides = if (item.layout) |layout| layout.slides else null;
+                if (slides) |projection| {
+                    try attribute(out, "data-burin-layer", @tagName(projection));
+                    if (projection == .clock) try out.print(" data-burin-clock=\"{d},{d}\"", .{ projection.clock.count, projection.clock.interval_ms });
+                }
                 try out.writeAll(">");
-                try nodes(out, items, state, cursor);
+                if (slides != null and slides.? == .dots) {
+                    for (items, 0..) |label, index| {
+                        _ = cursor.next(label);
+                        try out.writeAll("<span>");
+                        // Alternate two native targets so selecting the last manually
+                        // chosen slide again after an automatic advance restarts it.
+                        for (0..2) |bank| {
+                            try out.print("<label><input type=\"radio\" data-burin-slide name=\"burin-slide\" value=\"{d}\"", .{index * 2 + bank});
+                            try attribute(out, "aria-label", label.caption);
+                            if (bank == 0 and slides.?.dots.initial != null and slides.?.dots.initial.? == index) try out.writeAll(" checked");
+                            try out.writeAll("></label>");
+                        }
+                        try out.writeAll("</span>");
+                    }
+                } else try nodes(out, items, state, cursor);
                 try out.writeAll("</div>");
             },
             .link => |l| try link(out, l, cursor.navigation),
@@ -166,6 +182,15 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 if (value.len != 0 and (value[0] == '\n' or value[0] == '\r')) try out.writeAll("\n");
                 try escape(out, value);
                 try out.writeAll("</textarea></label>");
+            },
+            // Navigation reveals it once the command UI can open.
+            .palette_button => |button| {
+                try out.writeAll("<button type=\"button\" data-burin-palette");
+                try item.attributeStyle(out);
+                try identity(out, button.id);
+                try out.writeAll(" aria-haspopup=\"dialog\" hidden>");
+                try escape(out, button.label);
+                try out.writeAll("</button>");
             },
             .submit => |button| {
                 try out.writeAll("<button type=\"submit\"");
@@ -335,6 +360,7 @@ fn escape(out: *Writer, value: Text) !void {
 test "document and routed view share escaped main content and keep the shell separate" {
     const app: ui.App = .{
         .name = "A&B",
+        .show_name = true,
         .tokens = .{ .paper = 0x0c0914ff },
         .navigation = &.{
             .{ .id = 1, .path = "/", .label = "Home" },
@@ -365,7 +391,7 @@ test "document and routed view share escaped main content and keep the shell sep
     const content = "<h1>A &lt; B</h1><div class=\"column\"><div class=\"row\"><article><small>C</small><h2>D</h2><p>E &amp; F</p></article></div></div>";
     for ([_]Text{
         "<title>A &lt; B</title>",
-        "class=\"burin\"><header><b>A&amp;B</b><nav>",
+        "class=\"burin\"><p>A&amp;B</p><nav>",
         "data-burin-id=\"1\" data-burin-nav>Home",
         "href=\"https://example.org/other.html?a=1&amp;b=2\" data-burin-id=\"2\" data-burin-reload>&lt;Other&gt;",
         "<main data-burin-view>" ++ content ++ "</main><aside>",
@@ -462,21 +488,17 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         try out.writeAll(if (face.italic) ";font-style:italic;" else ";font-style:normal;");
         try out.writeAll("font-display:swap;}\n");
     }
-    const brand = ui.typography(app, .heading, .{});
-    if (brand.family != null or brand.letter_spacing != null) {
-        try out.writeAll(".burin header b{");
-        try writeTypography(out, brand);
-        try out.writeAll("}\n");
-    }
-    if (app.max_width) |width| {
-        try out.writeAll(".burin :is(header,.workspace){width:100%;");
-        if (width > 0) try out.print("max-width:{d}px;", .{width});
+    const limit = app.max_width orelse 0;
+    if (app.max_width != null) {
+        try out.writeAll(".burin>:is(p,nav,.workspace){width:100%;");
+        if (limit > 0) try out.print("max-width:{d}px;", .{limit});
         try out.writeAll("}\n");
     }
     if (app.panel_width) |width| {
-        if (width > 0 and app.panel.len > 0) {
+        const gap = ui.resolve(app, .app, .{}).gap;
+        // As on native, content narrower than both columns never splits.
+        if (width > 0 and app.panel.len > 0 and (limit == 0 or limit > @as(u32, width) + gap)) {
             const start = app.panel_side == .start;
-            const gap = ui.resolve(app, .app, .{}).gap;
             const at = @max(app.panel_collapse_below, @as(u32, width) + gap + 2 * @as(u32, ui.resolve(app, .app, .{}).padding) + 1);
             try out.print("@media (min-width:{d}px){{.burin .workspace{{grid-template-columns:", .{at});
             if (!start) try out.writeAll("minmax(0,1fr) ");
@@ -485,8 +507,6 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
             try out.writeAll("}}\n");
         }
     }
-    const palette = app.tokens orelse ui.Tokens{};
-    try out.print(".burin :focus-visible{{outline-color:#{x:0>8};}}\n", .{palette.focusColor()});
     inline for (.{
         .{ ui.Role.app, ".burin" },                           .{ ui.Role.nav, ".burin nav" },
         .{ ui.Role.page, ".burin main" },                     .{ ui.Role.panel, ".burin aside" },
@@ -501,7 +521,10 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         .{ ui.Role.status, ".burin [role=\"status\"]" },
     }) |entry| {
         try out.writeAll(entry[1]);
-        try declarations(app, out, entry[0], .{});
+        if (try declarations(app, out, entry[0], .{})) |hover| {
+            try out.print(":is({s}):hover", .{entry[1]});
+            try hoverDeclarations(out, entry[0], hover);
+        }
     }
     try checkboxLabel(app, out, null, .{});
     for (app.navigation) |l| try linkStyle(app, out, l, .{});
@@ -526,9 +549,20 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             try out.writeAll(".burin [");
             try keyAttribute(out, key);
             try out.writeAll("]");
-            try declarations(app, out, role, item.style);
+            if (try declarations(app, out, role, item.style)) |hover| {
+                try styleSelector(out, key);
+                try out.writeAll(":hover");
+                try hoverDeclarations(out, role, hover);
+            }
             if (item.node == .checkbox) try checkboxLabel(app, out, key, item.style);
-            if (item.layout) |layout| try writeLayout(out, key, role, layout);
+            if (item.layout) |layout| {
+                try writeLayout(out, key, role, layout);
+                if (layout.slides) |slides| try slideStyles(out, key, slides, switch (item.node) {
+                    .row, .column => |items| items,
+                    else => &.{},
+                }, cursor.*, (app.tokens orelse ui.Tokens{}).accent);
+                try writeVisibility(out, key, layout);
+            }
         }
         switch (item.node) {
             .row, .column, .card, .list, .list_row => |items| try styles(app, out, items, cursor),
@@ -537,6 +571,132 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             .disclosure => |disclosure| try styles(app, out, disclosure.children, cursor),
             else => {},
         }
+    }
+}
+
+fn styleSelector(out: *Writer, key: Cursor) !void {
+    try out.writeAll(".burin [");
+    try keyAttribute(out, key);
+    try out.writeAll("]");
+}
+
+fn slideState(out: *Writer, index: usize, active: bool) !void {
+    try out.print("--burin-visibility-{d}:{s};--burin-pointer-{d}:{s};", .{
+        index, if (active) "visible" else "hidden", index, if (active) "auto" else "none",
+    });
+}
+
+fn slideKeyframes(out: *Writer, name: Cursor, group: ?usize, choice: usize, n: usize) !void {
+    try out.print("@keyframes burin-cycle-{d}-{d}", .{ name.scope, name.ordinal });
+    if (group) |ordinal| try out.print("-{d}", .{ordinal});
+    try out.print("-{d}{{", .{choice});
+    for (0..n + 1) |i| {
+        const percent = @as(f64, @floatFromInt(100 * i)) / @as(f64, @floatFromInt(n));
+        const current = (i + choice / 2) % n;
+        try out.print("{d}%{{--burin-step:{d};", .{ percent, current });
+        // Only the outgoing and incoming layers change at a tick.
+        // Visibility also removes nested links from the tab order.
+        try slideState(out, (current + n - 1) % n, false);
+        try slideState(out, current, true);
+        try out.writeAll("}");
+    }
+    try out.writeAll("}");
+}
+
+/// Emits the clock choices for every dot group below the clock. Each group
+/// names its own timelines, so a group choosing the slide another group
+/// had checked still restarts the clock.
+fn slideChoices(out: *Writer, key: Cursor, n: usize, children: []const ui.Node, cursor: *Cursor) !void {
+    for (children) |child| {
+        const item = cursor.next(child);
+        if (item.layout) |layout| if (layout.slides) |slides| if (slides == .dots) {
+            const group = item.key.?.ordinal;
+            for (0..2 * n) |choice| {
+                try styleSelector(out, key);
+                try out.print(":has([data-burin-style=\"{d}-{d}\"] input[data-burin-slide][value=\"{d}\"]:checked){{--burin-step:{d};animation-name:burin-cycle-{d}-{d}-{d}-{d};", .{ key.scope, group, choice, choice / 2, key.scope, key.ordinal, group, choice });
+                try slideState(out, choice / 2, true);
+                try out.writeAll("}");
+                try slideKeyframes(out, key, group, choice, n);
+            }
+        };
+        switch (item.node) {
+            .row, .column, .card, .list, .list_row => |items| try slideChoices(out, key, n, items, cursor),
+            .fragment => |f| try slideChoices(out, key, n, f.children, cursor),
+            .form => |form| try slideChoices(out, key, n, form.children, cursor),
+            .disclosure => |disclosure| try slideChoices(out, key, n, disclosure.children, cursor),
+            else => {},
+        }
+    }
+}
+
+fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, children: []const ui.Node, cursor: Cursor, accent: u32) !void {
+    const count = children.len;
+    switch (slides) {
+        .clock => |clock| {
+            // Styles for all pages share one stylesheet. Keyframe names must
+            // distinguish clocks with different periods and slide counts.
+            const n: usize = clock.count;
+            const duration = @as(u64, clock.count) * clock.interval_ms;
+            try styleSelector(out, key);
+            try out.print("{{--burin-fade:{d}ms;animation:burin-cycle-{d}-{d}-1 {d}ms steps(1,end) infinite;", .{ clock.fade_ms, key.scope, key.ordinal, duration });
+            for (0..n) |i| try slideState(out, i, false);
+            try out.writeAll("}");
+
+            // Without a checked radio start in the alternate bank so the
+            // first explicit choice of zero also restarts the timeline.
+            try styleSelector(out, key);
+            try out.writeAll(":not(:has(input[data-burin-slide]:checked)){--burin-step:0;");
+            try slideState(out, 0, true);
+            try out.writeAll("}");
+            try slideKeyframes(out, key, null, 1, n);
+            var groups = cursor;
+            try slideChoices(out, key, n, children, &groups);
+            // Keyboard navigation reflects the actual radio selection. Hold
+            // the current frame while focus is inside its interactive content.
+            try styleSelector(out, key);
+            try out.writeAll(":has(input[data-burin-slide]:focus-visible){animation:none!important}");
+            try styleSelector(out, key);
+            try out.writeAll(":has(:is([data-burin-layer=images],[data-burin-layer=captions]):focus-within){animation-play-state:paused}");
+            try out.writeAll("@media(prefers-reduced-motion:reduce){");
+            try styleSelector(out, key);
+            try out.writeAll("{animation:none!important;--burin-fade:0ms}}");
+        },
+        .images, .captions, .dots => {
+            try styleSelector(out, key);
+            if (slides == .dots) {
+                try out.writeAll("{display:flex;justify-content:center;gap:0}");
+                try styleSelector(out, key);
+                try out.writeAll(">span{display:grid;position:relative;width:44px;height:44px;place-items:center}");
+                try styleSelector(out, key);
+                try out.writeAll(">span>label,");
+                try styleSelector(out, key);
+                try out.writeAll(">span>label>input{appearance:none;padding:0;position:absolute;inset:0;cursor:pointer;opacity:0;width:100%;height:100%;margin:0}");
+                try styleSelector(out, key);
+                try out.writeAll(">span:has(:focus-visible){outline:2px solid currentColor;border-radius:50%}");
+                // Expose exactly one native radio per dot. An empty label
+                // over the checked dot can still activate the other bank
+                // without adding a duplicate to keyboard or screen reader order.
+                try styleSelector(out, key);
+                try out.writeAll(">span:not(:has(:checked))>label:nth-child(2){display:none}");
+                try styleSelector(out, key);
+                try out.writeAll(">span:has(:checked)>label>input:not(:checked){display:none}");
+                try styleSelector(out, key);
+                try out.writeAll(">span>label:has(:checked){pointer-events:none}");
+            } else {
+                try out.writeAll("{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;}");
+            }
+            for (0..count) |i| {
+                try styleSelector(out, key);
+                try out.print(">:nth-child({d})", .{i + 1});
+                if (slides == .dots) try out.print("::before{{content:'';width:12px;height:12px;border-radius:50%;background:#{x:0>8};pointer-events:none;", .{accent}) else {
+                    try out.print("{{grid-area:1/1;visibility:var(--burin-visibility-{d});pointer-events:var(--burin-pointer-{d});", .{ i, i });
+                    if (slides == .images) try out.writeAll("width:100%;height:100%;min-height:0;");
+                }
+                try out.print("--burin-delta:calc(var(--burin-step,0) - {d});--burin-on:max(0,1 - max(var(--burin-delta),0 - var(--burin-delta)));", .{i});
+                try out.writeAll(if (slides == .dots) "opacity:calc(.28 + .72 * var(--burin-on));" else "opacity:var(--burin-on);");
+                try out.writeAll("transition:opacity var(--burin-fade) ease}");
+            }
+        },
     }
 }
 
@@ -589,6 +749,20 @@ fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !voi
         try out.writeAll("}");
     }
     if (layout.collapse_below > 0) try out.writeAll("}");
+}
+
+// Visibility must win over every display rule, including slide grids and dots.
+fn writeVisibility(out: *Writer, key: Cursor, layout: ui.Layout) !void {
+    if (layout.visible_from) |min| {
+        try out.print("@media not all and (min-width:{d}px){{.burin [", .{min});
+        try keyAttribute(out, key);
+        try out.writeAll("]{display:none}}");
+    }
+    if (layout.visible_below) |max| {
+        try out.print("@media (min-width:{d}px){{.burin [", .{max});
+        try keyAttribute(out, key);
+        try out.writeAll("]{display:none}}");
+    }
     try out.writeAll("\n");
 }
 
@@ -596,7 +770,10 @@ fn linkStyle(app: ui.App, out: *Writer, l: ui.Link, overrides: ui.Style) !void {
     const style = ui.linkOverrides(app, l, overrides);
     if (std.meta.eql(style, ui.Style{})) return;
     try out.print(".burin [data-burin-id=\"{d}\"]", .{l.id});
-    try declarations(app, out, .link, style);
+    if (try declarations(app, out, .link, style)) |hover| {
+        try out.print(".burin [data-burin-id=\"{d}\"]:hover", .{l.id});
+        try hoverDeclarations(out, .link, hover);
+    }
 }
 
 fn writeTypography(out: *Writer, font: ui.Typography) Writer.Error!void {
@@ -620,7 +797,20 @@ fn checkboxLabel(app: ui.App, out: *Writer, key: ?Cursor, overrides: ui.Style) !
     try out.writeAll("}\n");
 }
 
-fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !void {
+fn underlineDeclaration(out: *Writer, underline: ?bool) Writer.Error!void {
+    if (underline) |enabled| try out.writeAll(if (enabled) "text-decoration-line:underline;" else "text-decoration-line:none;");
+}
+
+fn hoverDeclarations(out: *Writer, role: ui.Role, hover: ui.Hover) Writer.Error!void {
+    try out.writeAll("{");
+    if (role == .submit) try out.writeAll("box-shadow:none;");
+    if (hover.foreground) |color| try out.print("color:#{x:0>8};", .{color});
+    if (hover.background) |color| try out.print("background-color:#{x:0>8};", .{color});
+    try underlineDeclaration(out, hover.underline);
+    try out.writeAll("}\n");
+}
+
+fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !?ui.Hover {
     const r = ui.resolve(app, role, overrides);
     try out.print("{{color:#{x:0>8};background-color:#{x:0>8};border:{d}px solid #{x:0>8};", .{
         r.foreground, r.background, r.border_width, r.border,
@@ -629,11 +819,15 @@ fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !
         r.font_size, r.weight, r.padding, r.gap, r.radius, r.min_height, @tagName(r.alignment),
     });
     try writeTypography(out, ui.typography(app, role, overrides));
+    const style = ui.cascadedStyle(app, role, overrides);
+    try underlineDeclaration(out, style.underline);
     switch (role) {
+        .app => try out.print("--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px;", .{(app.tokens orelse ui.Tokens{}).focusColor()}),
         .row, .nav, .link => try out.print("justify-content:{s};", .{@tagName(r.alignment)}),
         else => {},
     }
     try out.writeAll("}\n");
+    return style.hover;
 }
 
 test "app font assets, role families and per-node tracking are optional" {
@@ -666,7 +860,7 @@ test "app font assets, role families and per-node tracking are optional" {
     try t.expectEqual(0, out.buffered().len);
 }
 
-test "sidebar headings yield to custom typography, tokens propagate with precedence and invalid spacing fails cleanly" {
+test "base headings, captions and cards carry no demo typography; tokens propagate with precedence and invalid spacing fails cleanly" {
     const t = std.testing;
     var buf: [24000]u8 = undefined;
     var out = Writer.fixed(&buf);
@@ -677,8 +871,16 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(default_app, &out);
     const base_css = out.buffered();
-    try t.expect(std.mem.find(u8, base_css, ".burin :where(aside > h2) { font-family: Georgia, serif }") != null);
-    try t.expect(std.mem.find(u8, base_css, ".burin aside > h2") == null);
+    for ([_]Text{ "Georgia", "aside > h2", "letter-spacing: -.", "letter-spacing: .085em", "#102b28", "margin-bottom: .5rem" }) |demo| {
+        try t.expect(std.mem.find(u8, base_css, demo) == null);
+    }
+    for ([_]Text{
+        ".burin :is(h1, h2, p) { margin: 0 }",
+        ".burin h1 { line-height: 1.15 }",
+        ".burin h2 { line-height: 1.3 }",
+        ".burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }",
+        ".burin :focus-visible { outline: var(--burin-focus-ring",
+    }) |kept| try t.expect(std.mem.find(u8, base_css, kept) != null);
     const default_h2_pos = std.mem.find(u8, base_css, ".burin h2{") orelse return error.MissingStyle;
     const default_h2 = std.mem.sliceTo(base_css[default_h2_pos..], '}');
     try t.expect(std.mem.find(u8, default_h2, "font-family:") == null);
@@ -692,7 +894,9 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(body_only, &out);
     const body_css = out.buffered();
-    for ([_]Text{ ".burin{", ".burin header b{", ".burin h1{", ".burin h2{", ".burin p{" }) |selector| {
+    try t.expectEqual(1, std.mem.count(u8, body_css, ".burin{"));
+    try t.expectEqual(1, std.mem.count(u8, body_css, "--burin-focus-ring:3px solid #"));
+    for ([_]Text{ ".burin{", ".burin h1{", ".burin h2{", ".burin p{" }) |selector| {
         const pos = std.mem.find(u8, body_css, selector) orelse return error.MissingStyle;
         const rule = std.mem.sliceTo(body_css[pos..], '}');
         try t.expect(std.mem.find(u8, rule, "font-family:\"Book\",system-ui,sans-serif;") != null);
@@ -718,13 +922,12 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(app, &out);
     const css = out.buffered();
-    const sidebar_default_pos = std.mem.find(u8, css, ".burin :where(aside > h2) { font-family: Georgia, serif }") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, css, "Georgia") == null);
     const h2_pos = std.mem.find(u8, css, ".burin h2{") orelse return error.MissingStyle;
     const override_pos = std.mem.find(u8, css, ".burin [data-burin-style=\"1-1\"]{") orelse return error.MissingStyle;
-    try t.expect(sidebar_default_pos < h2_pos and h2_pos < override_pos);
+    try t.expect(h2_pos < override_pos);
 
     const expected = [_][2]Text{
-        .{ ".burin header b{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
         .{ ".burin h1{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
         .{ ".burin h2{", "font-family:\"Editorial\",system-ui,sans-serif;letter-spacing:0.02em;" },
         .{ ".burin p{", "font-family:\"Book\",system-ui,sans-serif;" },
@@ -1214,4 +1417,323 @@ test "command document intent survives an omitted digest" {
     plain.commands = &.{};
     try document(plain, &.{}, &out);
     try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui") == null);
+}
+
+test "script-free slideshow emits a shared clock and stable accessible controls" {
+    const labels = [_]ui.Node{ .{ .caption = "A & B" }, .{ .caption = "Other" } };
+    const app: ui.App = .{ .name = "Slides", .pages = &.{.{ .title = "Slides", .path = "/", .children = &.{
+        ui.arrange(.{ .slides = .{ .clock = .{ .count = 2 } } }, .{ .column = &.{
+            ui.arrange(.{ .slides = .captions, .visible_below = 860 }, .{ .column = &labels }),
+            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 1 } }, .visible_from = 600 }, .{ .row = &labels }),
+        } }),
+    } }} };
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try documentWithOptions(app, &.{}, &out.writer, .{});
+    const t = std.testing;
+    try t.expect(std.mem.find(u8, out.written(), "<script") == null);
+    try t.expectEqual(1, std.mem.count(u8, out.written(), "data-burin-layer=\"clock\" data-burin-clock=\"2,6000\""));
+    try t.expectEqual(1, std.mem.count(u8, out.written(), "data-burin-layer=\"captions\""));
+    try t.expectEqual(1, std.mem.count(u8, out.written(), "data-burin-layer=\"dots\""));
+    try t.expectEqual(1, std.mem.count(u8, out.written(), " checked"));
+    try t.expect(std.mem.find(u8, out.written(), "value=\"2\" aria-label=\"Other\" checked></label>") != null);
+    // Two radio banks per dot share one label.
+    try t.expectEqual(2, std.mem.count(u8, out.written(), "aria-label=\"A &amp; B\""));
+    try stylesheet(app, &out.writer);
+    try t.expect(std.mem.find(u8, out.written(), ":has([data-burin-style=\"0-3\"] input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;") != null);
+    try t.expect(std.mem.find(u8, out.written(), "transition:opacity") != null);
+    const grid = std.mem.find(u8, out.written(), "{display:grid;grid-template-columns:minmax(0,1fr)") orelse return error.MissingGrid;
+    const dots = std.mem.find(u8, out.written(), "{display:flex;justify-content:center;gap:0}") orelse return error.MissingDots;
+    const below = std.mem.find(u8, out.written(), "@media (min-width:860px)") orelse return error.MissingUpperBound;
+    const from = std.mem.find(u8, out.written(), "@media not all and (min-width:600px)") orelse return error.MissingLowerBound;
+    try t.expect(grid < below and below < dots and dots < from);
+}
+
+test "slideshow controls are native radios only and preserve style ordinals" {
+    const labels = [_]ui.Node{ .{ .caption = "First" }, .{ .caption = "Last" } };
+    const dots = comptime ui.arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &labels });
+    const app: ui.App = .{ .name = "Gallery", .pages = &.{.{ .title = "Gallery", .path = "/", .children = &.{
+        ui.arrange(.{ .slides = .{ .clock = .{ .count = 2 } } }, .{ .column = &.{
+            dots,
+            ui.arrange(.{ .slides = .captions }, .{ .column = &.{
+                .{ .link = .{ .id = 1, .path = "/", .label = "Home" } },
+                .{ .column = &.{.{ .link = .{ .id = 2, .path = "/", .label = "Return" } }} },
+            } }),
+            dots,
+            ui.styled(.{ .padding = 17 }, .{ .text = "After" }),
+        } }),
+    } }} };
+    const t = std.testing;
+    var markup = std.Io.Writer.Allocating.init(t.allocator);
+    defer markup.deinit();
+    _ = try view(app, "/", &markup.writer);
+    try t.expectEqual(0, std.mem.count(u8, markup.written(), " checked"));
+    // Each dot carries two radios and no link, target or hidden anchor.
+    try t.expectEqual(2, std.mem.count(u8, markup.written(), "data-burin-layer=\"dots\""));
+    try t.expectEqual(8, std.mem.count(u8, markup.written(), "name=\"burin-slide\""));
+    try t.expectEqual(2, std.mem.count(u8, markup.written(), "<a "));
+    for ([_]Text{ "burin-frame", "href=\"#", " id=", "<i " }) |gone| try t.expect(std.mem.find(u8, markup.written(), gone) == null);
+    try t.expect(std.mem.find(u8, markup.written(), "data-burin-style=\"0-5\">After") != null);
+
+    var css = std.Io.Writer.Allocating.init(t.allocator);
+    defer css.deinit();
+    try stylesheet(app, &css.writer);
+    for ([_]Text{
+        ".burin [data-burin-style=\"0-1\"]:has([data-burin-style=\"0-2\"] input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-2-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
+        ".burin [data-burin-style=\"0-1\"]:has([data-burin-style=\"0-4\"] input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-4-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
+        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide]:focus-visible){animation:none!important}",
+        "[data-burin-style=\"0-3\"]>:nth-child(2){grid-area:1/1;visibility:var(--burin-visibility-1);pointer-events:var(--burin-pointer-1)",
+        "[data-burin-style=\"0-4\"]>span:has(:focus-visible){outline:",
+        "[data-burin-style=\"0-4\"]>span:has(:checked)>label>input:not(:checked){display:none}",
+        "[data-burin-style=\"0-4\"]>span>label:has(:checked){pointer-events:none}",
+        "[data-burin-style=\"0-5\"]{color:",
+        ":has(:is([data-burin-layer=images],[data-burin-layer=captions]):focus-within){animation-play-state:paused}",
+    }) |rule| try t.expect(std.mem.find(u8, css.written(), rule) != null);
+    for ([_]Text{ ":target", "burin-frame", ">a{", ":is(label,a)" }) |gone| try t.expect(std.mem.find(u8, css.written(), gone) == null);
+    try t.expect(std.mem.find(u8, css.written(), ".burin input[data-burin-slide]") == null);
+    try t.expect(std.mem.find(u8, css.written(), "input:checked{display:none}") == null);
+}
+
+test "slide controls ignore same-name fields and image layers keep image choices" {
+    const labels = [_]ui.Node{ .{ .caption = "First" }, .{ .caption = "Last" } };
+    const app: ui.App = .{ .name = "Gallery", .pages = &.{.{ .title = "Gallery", .path = "/", .children = &.{
+        ui.arrange(.{ .slides = .{ .clock = .{ .count = 2 } } }, .{ .column = &.{
+            ui.arrange(.{ .slides = .images }, .{ .column = &.{
+                .{ .image = .{ .src = "a.png", .alt = "A", .fit = .cover } },
+                .{ .image = .{ .src = "b.png", .alt = "B" } },
+            } }),
+            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 1 } } }, .{ .row = &labels }),
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .checkbox = .{ .id = 1, .name = "burin-slide", .label = "Pick", .value = "0", .checked = true } },
+                .{ .input = .{ .id = 2, .name = "burin-slide", .label = "Note" } },
+            } } },
+        } }),
+    } }} };
+    const t = std.testing;
+    var markup = std.Io.Writer.Allocating.init(t.allocator);
+    defer markup.deinit();
+    _ = try view(app, "/", &markup.writer);
+    // Only the generated radios carry the marker; caller fields keep their names.
+    try t.expectEqual(4, std.mem.count(u8, markup.written(), "data-burin-slide"));
+    try t.expectEqual(4, std.mem.count(u8, markup.written(), "<input type=\"radio\" data-burin-slide name=\"burin-slide\""));
+    try t.expect(std.mem.find(u8, markup.written(), "<input type=\"checkbox\" data-burin-id=\"1\" name=\"burin-slide\" value=\"0\" checked>") != null);
+    try t.expect(std.mem.find(u8, markup.written(), "value=\"2\" aria-label=\"Last\" checked></label>") != null);
+    try t.expect(std.mem.find(u8, markup.written(), "data-burin-fit=\"cover\" src=\"a.png\"") != null);
+
+    var css = std.Io.Writer.Allocating.init(t.allocator);
+    defer css.deinit();
+    try stylesheet(app, &css.writer);
+    const sheet = css.written();
+    for ([_]Text{
+        ".burin [data-burin-style=\"0-1\"]:not(:has(input[data-burin-slide]:checked)){--burin-step:0;",
+        ".burin [data-burin-style=\"0-1\"]:has([data-burin-style=\"0-3\"] input[data-burin-slide][value=\"0\"]:checked){--burin-step:0;",
+        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide]:focus-visible){animation:none!important}",
+        "[data-burin-style=\"0-2\"]{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;}",
+        "[data-burin-style=\"0-2\"]>:nth-child(1){grid-area:1/1;visibility:var(--burin-visibility-0);pointer-events:var(--burin-pointer-0);width:100%;height:100%;min-height:0;--burin-delta:",
+    }) |rule| try t.expect(std.mem.find(u8, sheet, rule) != null);
+    // A caller field named burin-slide can neither stop nor select a slide.
+    try t.expect(std.mem.find(u8, sheet, "name=burin-slide") == null);
+    // Fit and blend come only from each image's own data-burin-fit and data-burin-blend.
+    try t.expectEqual(1, std.mem.count(u8, sheet, "mix-blend-mode"));
+    try t.expectEqual(2, std.mem.count(u8, sheet, "object-fit"));
+    try t.expect(std.mem.find(u8, sheet, ".burin [data-burin-blend=\"multiply\"] { mix-blend-mode: multiply }") != null);
+    try t.expect(std.mem.find(u8, sheet, ".burin [data-burin-fit=\"cover\"] { object-fit: cover }") != null);
+}
+
+test "slide clocks keep separate timelines and use wide durations" {
+    var css = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer css.deinit();
+    const labels = [_]ui.Node{ .{ .caption = "One" }, .{ .caption = "Two" }, .{ .caption = "Three" }, .{ .caption = "Four" } };
+    const dots = comptime ui.arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &labels });
+    for (0..2) |scope| {
+        try slideStyles(&css.writer, .{ .scope = scope, .ordinal = 1 }, .{ .clock = .{
+            .count = if (scope == 0) 2 else 4,
+            .interval_ms = std.math.maxInt(u32),
+        } }, &.{dots}, .{ .scope = scope, .ordinal = 1 }, 0);
+    }
+    for ([_]Text{
+        "burin-cycle-0-1-1 8589934590ms",
+        "burin-cycle-1-1-1 17179869180ms",
+        "[data-burin-style=\"1-2\"] input[data-burin-slide][value=\"6\"]:checked){--burin-step:3;animation-name:burin-cycle-1-1-2-6;",
+        "[data-burin-style=\"1-2\"] input[data-burin-slide][value=\"7\"]:checked){--burin-step:3;animation-name:burin-cycle-1-1-2-7;",
+        "@keyframes burin-cycle-1-1-2-7{0%{--burin-step:3;",
+        "25%{--burin-step:0;--burin-visibility-3:hidden;--burin-pointer-3:none;--burin-visibility-0:visible;--burin-pointer-0:auto;",
+        "100%{--burin-step:3;",
+        "@media(prefers-reduced-motion:reduce){.burin [data-burin-style=\"1-1\"]{animation:none!important;--burin-fade:0ms}}",
+    }) |rule| try std.testing.expect(std.mem.find(u8, css.written(), rule) != null);
+}
+
+/// The clock timeline a checked slide radio selects, as its animation-name.
+fn slideTimeline(sheet: Text, clock: Text, group: Text, value: usize) !Text {
+    var buf: [256]u8 = undefined;
+    const rule = try std.fmt.bufPrint(&buf, ".burin [data-burin-style=\"{s}\"]:has([data-burin-style=\"{s}\"] input[data-burin-slide][value=\"{d}\"]:checked){{", .{ clock, group, value });
+    try std.testing.expectEqual(1, std.mem.count(u8, sheet, rule));
+    const body = sheet[std.mem.find(u8, sheet, rule).? + rule.len ..];
+    const start = (std.mem.find(u8, body, "animation-name:") orelse return error.MissingTimeline) + "animation-name:".len;
+    const name = body[start..][0..std.mem.findScalar(u8, body[start..], ';').?];
+    // Each timeline has exactly one definition.
+    const keyframes = try std.fmt.bufPrint(&buf, "@keyframes {s}{{", .{name});
+    try std.testing.expectEqual(1, std.mem.count(u8, sheet, keyframes));
+    return name;
+}
+
+test "slide dot groups across a breakpoint restart the one clock with their own timelines" {
+    const labels = [_]ui.Node{ .{ .caption = "One" }, .{ .caption = "Two" }, .{ .caption = "Three" } };
+    const app: ui.App = .{ .name = "Slides", .pages = &.{.{ .title = "Slides", .path = "/", .children = &.{
+        ui.arrange(.{ .slides = .{ .clock = .{ .count = 3 } } }, .{ .column = &.{
+            ui.arrange(.{ .slides = .captions }, .{ .column = &labels }),
+            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 0 } }, .visible_from = 700 }, .{ .row = &labels }),
+            ui.arrange(.{ .slides = .{ .dots = .{} }, .visible_below = 700 }, .{ .row = &labels }),
+        } }),
+    } }} };
+    const t = std.testing;
+    var markup = std.Io.Writer.Allocating.init(t.allocator);
+    defer markup.deinit();
+    _ = try view(app, "/", &markup.writer);
+    const page = markup.written();
+    try t.expectEqual(1, std.mem.count(u8, page, "data-burin-clock="));
+    try t.expect(std.mem.find(u8, page, "<script") == null);
+    // Both groups share one radio name, so a choice in either unchecks the other.
+    try t.expectEqual(12, std.mem.count(u8, page, "<input type=\"radio\" data-burin-slide name=\"burin-slide\""));
+    try t.expectEqual(1, std.mem.count(u8, page, " checked"));
+    const wide = std.mem.find(u8, page, "data-burin-style=\"0-3\" data-burin-layer=\"dots\"") orelse return error.MissingWide;
+    const narrow = std.mem.find(u8, page, "data-burin-style=\"0-4\" data-burin-layer=\"dots\"") orelse return error.MissingNarrow;
+    const checked = std.mem.find(u8, page, "value=\"0\" aria-label=\"One\" checked>").?;
+    try t.expect(wide < checked and checked < narrow);
+
+    var css = std.Io.Writer.Allocating.init(t.allocator);
+    defer css.deinit();
+    try stylesheet(app, &css.writer);
+    const sheet = css.written();
+    try t.expect(std.mem.find(u8, sheet, "@media (min-width:700px)") != null);
+    try t.expect(std.mem.find(u8, sheet, "@media not all and (min-width:700px)") != null);
+    // The one clock declares its period once and no rule matches a radio by value alone.
+    try t.expectEqual(1, std.mem.count(u8, sheet, "animation:burin-cycle-"));
+    try t.expect(std.mem.find(u8, sheet, ":has(input[data-burin-slide][value=") == null);
+
+    // Replay the checked radio: the wide initial choice, a resize while the
+    // clock advances, then repeated clicks on the first dot of each group.
+    // A dot exposes its second bank only while its own group holds the check.
+    const Group = enum { wide, narrow };
+    var held: Group = .wide;
+    var value: usize = 0;
+    var playing = try slideTimeline(sheet, "0-1", "0-3", value);
+    try t.expectEqualStrings("burin-cycle-0-1-3-0", playing);
+    try t.expect(!std.mem.eql(u8, playing, "burin-cycle-0-1-1"));
+    for ([_]Group{ .narrow, .narrow, .narrow, .wide, .wide, .narrow }) |clicked| {
+        value = if (clicked == held) value ^ 1 else 0;
+        held = clicked;
+        const next = try slideTimeline(sheet, "0-1", if (held == .wide) "0-3" else "0-4", value);
+        // A new animation-name is what restarts the CSS clock at this slide.
+        try t.expect(!std.mem.eql(u8, playing, next));
+        var buf: [64]u8 = undefined;
+        const start = try std.fmt.bufPrint(&buf, "@keyframes {s}{{0%{{--burin-step:0;", .{next});
+        try t.expect(std.mem.find(u8, sheet, start) != null);
+        playing = next;
+    }
+}
+
+test "commands add no shell controls and an authored launcher is an ordinary node" {
+    const t = std.testing;
+    var app: ui.App = .{
+        .name = "Commands",
+        .pages = &.{.{ .path = "/", .title = "Home", .children = &.{.{ .text = "Only" }} }},
+        .commands = &.{.{ .id = 1, .title = "Notice", .binding = .{ .key = 'n' }, .action = .{ .toast = .{ .title = "Done" } } }},
+    };
+    var buf: [24000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui><div class=\"workspace\"><main data-burin-view><p>Only</p></main></div></div>") != null);
+    for ([_]Text{ "<header", "<nav", "<button", "data-burin-commands", ">Commands<" }) |absent|
+        try t.expect(std.mem.find(u8, out.buffered(), absent) == null);
+
+    app.pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .row = &.{ .{ .text = "Lead" }, ui.styled(.{ .radius = 3 }, .{ .palette_button = .{ .id = 4, .label = "<Run & \"go\">" } }) } },
+        .{ .form = .{ .action = "/save", .children = &.{.{ .palette_button = .{ .id = 5, .label = "Commands" } }} } },
+    } }};
+    out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    for ([_]Text{
+        "<div class=\"row\"><p>Lead</p><button type=\"button\" data-burin-palette data-burin-style=\"0-1\" data-burin-id=\"4\" aria-haspopup=\"dialog\" hidden>&lt;Run &amp; &quot;go&quot;&gt;</button></div>",
+        "data-burin-form=\"0-1\"><button type=\"button\" data-burin-palette data-burin-id=\"5\" aria-haspopup=\"dialog\" hidden>Commands</button></form>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+    out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    const css = out.buffered();
+    const pos = std.mem.find(u8, css, ".burin [data-burin-style=\"0-1\"]{") orelse return error.MissingStyle;
+    const rule = std.mem.sliceTo(css[pos..], '}');
+    const submit = ui.resolve(app, .submit, .{});
+    var expected: [64]u8 = undefined;
+    try t.expect(std.mem.find(u8, rule, try std.fmt.bufPrint(&expected, "background-color:#{x:0>8};", .{submit.background})) != null);
+    try t.expect(std.mem.find(u8, rule, "border-radius:3px;") != null);
+    try t.expect(std.mem.find(u8, css, "header") == null);
+}
+
+test "legacy name and navigation are plain content without a header" {
+    const t = std.testing;
+    var app: ui.App = .{
+        .name = "A&B <\"x\">",
+        .show_name = false,
+        .navigation = &.{.{ .id = 1, .path = "/", .label = "<Home>" }},
+        .pages = &.{.{ .path = "/", .title = "T", .children = &.{} }},
+    };
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "class=\"burin\"><nav><a href=\"/\" data-burin-id=\"1\" data-burin-nav>&lt;Home&gt;</a></nav><div class=\"workspace\">") != null);
+    try t.expect(std.mem.find(u8, out.buffered(), "A&amp;B") == null);
+    app.show_name = true;
+    app.navigation = &.{};
+    out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "class=\"burin\"><p>A&amp;B &lt;&quot;x&quot;&gt;</p><div class=\"workspace\">") != null);
+    try t.expect(std.mem.find(u8, out.buffered(), "<header") == null);
+}
+
+test "a content width too narrow for the side panel stays one column" {
+    const t = std.testing;
+    var app: ui.App = .{
+        .name = "Narrow",
+        .max_width = 300,
+        .panel_width = 280,
+        .panel_collapse_below = 200,
+        .styles = &.{.{ .role = .app, .style = .{ .gap = 20 } }},
+        .pages = &.{.{ .path = "/", .title = "T", .children = &.{} }},
+        .panel = &.{.{ .text = "Side" }},
+    };
+    var buf: [16384]u8 = undefined;
+    for ([_]u16{ 300, 301, 0 }) |width| {
+        app.max_width = width;
+        var out = Writer.fixed(&buf);
+        try stylesheet(app, &out);
+        try t.expect(std.mem.find(u8, out.buffered(), ".burin>:is(p,nav,.workspace){width:100%;") != null);
+        try t.expectEqual(width != 300, std.mem.find(u8, out.buffered(), "grid-template-columns:minmax(0,1fr) 280px") != null);
+    }
+}
+
+test "typed hover and underline styles preserve focus and unstyled host defaults" {
+    var buf: [32000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    const app: ui.App = .{
+        .name = "Catalogue",
+        .styles = &.{
+            .{ .role = .link, .style = .{ .underline = false, .hover = .{ .foreground = 0x117755ff, .underline = true } } },
+            .{ .role = .link, .style = .{ .hover = .{ .background = 0x00000000 } } },
+        },
+        .pages = &.{.{ .title = "Index", .path = "/", .children = &.{
+            .{ .link = .{ .id = 1, .path = "/", .label = "Index", .style = .{ .underline = true, .hover = .{ .foreground = 0x102030ff, .underline = false } } } },
+            .{ .form = .{ .action = "/save", .children = &.{
+                ui.styled(.{ .hover = .{ .background = 0xdeadbeff } }, .{ .submit = .{ .id = 2, .name = "save", .value = "1", .label = "Save" } }),
+            } } },
+        } }},
+    };
+    try stylesheet(app, &out);
+    for ([_]Text{
+        ":is(.burin a):hover{color:#117755ff;background-color:#00000000;text-decoration-line:underline;}",
+        "text-decoration-line:underline;",
+        "[data-burin-id=\"1\"]:hover{color:#102030ff;background-color:#00000000;text-decoration-line:none;}",
+        "[data-burin-style=\"0-1\"]:hover{box-shadow:none;background-color:#deadbeff;}",
+        "button:hover { box-shadow: 0 0 0 2px",
+        ".burin :focus-visible { outline: var(--burin-focus-ring,",
+    }) |fragment| try std.testing.expect(std.mem.find(u8, out.buffered(), fragment) != null);
 }

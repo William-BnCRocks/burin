@@ -11,6 +11,10 @@ import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.InputFilter;
+import android.text.NoCopySpan;
+import android.text.SpanWatcher;
+import android.text.Spannable;
+import android.text.Spanned;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -20,6 +24,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
@@ -64,8 +69,12 @@ public final class BurinComponents extends ScrollView {
     private native boolean render();
     private static native boolean password(int id);
     private static native boolean edit(int id, byte[] value);
+    private static native boolean submitsEditor(int submitId, int editorId);
     private static native int activate(int id);
+    private static native int activateAtWidth(int id, float width);
     private static native byte[] payload(boolean body);
+    private static native int viewport(float width);
+    private static native float acceptedViewport();
 
     private final Effects effects;
     private final ArrayDeque<Slot> parents = new ArrayDeque<>();
@@ -77,6 +86,50 @@ public final class BurinComponents extends ScrollView {
     private boolean rendering;
 
     private int viewportWidth, viewportHeight;
+    // Logical widths in dp. The model value is process-wide like the model;
+    // the rendered value is the bound this view's tree was projected with.
+    private static float modelWidth = Float.NaN;
+    private float renderedWidth = Float.NaN;
+    // A width the model refused because its projection overflowed. It is
+    // retried after an accepted edit or rebuild, not on every frame.
+    private static float refusedWidth = Float.NaN;
+    // Edits and navigations by any view advance the model. A view whose tree
+    // is older refreshes before its next draw; one behind a navigation remounts.
+    private static int generation, navigations;
+    private int renderedGeneration, renderedNavigations;
+    // A width that arrived while the focused editor was composing. The
+    // projection stays until composition ends, with or without a text change.
+    private boolean viewportPending;
+    private final SpanWatcher composition = new Composition();
+
+    private final class Composition implements SpanWatcher, NoCopySpan {
+        public void onSpanAdded(Spannable text, Object what, int start, int end) {}
+        public void onSpanChanged(Spannable text, Object what, int s, int e, int st, int en) {}
+        public void onSpanRemoved(Spannable text, Object what, int start, int end) {
+            if (viewportPending) invalidate();
+        }
+    }
+
+    private void watchComposition(Editable text) {
+        if (text.getSpanStart(composition) < 0)
+            text.setSpan(composition, 0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+    }
+
+    private boolean composing() {
+        View focus = findFocus();
+        return focus instanceof EditText
+                && BaseInputConnection.getComposingSpanStart(((EditText)focus).getText()) >= 0;
+    }
+
+    private boolean resizing;
+    // Editors outside the viewport, by ID, with their Editable and selection.
+    private final HashMap<Integer, Slot> retained = new HashMap<>();
+    // The outgoing tracks may briefly give a surviving field zero width.
+    // Android clears its focus during layout, before the pre-draw projection.
+    private View collapsedFocus;
+    private View restoreFocus;
+    // Measure only records the size. The tree changes before the next draw.
+    private final ViewTreeObserver.OnPreDrawListener fit = () -> !fitViewport();
 
     @Override protected void onMeasure(int width, int height) {
         int w = Math.max(0, MeasureSpec.getSize(width) - getPaddingLeft() - getPaddingRight());
@@ -88,6 +141,18 @@ public final class BurinComponents extends ScrollView {
             invalidateMeasures(this);
         }
         super.onMeasure(width, height);
+    }
+
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        View before = changed && live(this) ? findFocus() : null;
+        super.onLayout(changed, l, t, r, b);
+        if (before != null && before.getWidth() == 0 && !before.hasFocus())
+            collapsedFocus = before;
+        View restore = restoreFocus;
+        restoreFocus = null;
+        if (restore != null && live(restore) && mounted(restore) && restore.getWidth() > 0
+                && getRootView().findFocus() == null)
+            restore.requestFocus();
     }
 
     private static void invalidateMeasures(ViewGroup group) {
@@ -259,10 +324,12 @@ public final class BurinComponents extends ScrollView {
         BurinComponents previous = activeOwner.get();
         if (previous != null && previous != this) previous.retire();
         activeOwner = new WeakReference<>(this);
+        getViewTreeObserver().addOnPreDrawListener(fit);
         if (commands != null) post(commands::refresh);
     }
 
     @Override protected void onDetachedFromWindow() {
+        getViewTreeObserver().removeOnPreDrawListener(fit);
         retire();
         super.onDetachedFromWindow();
     }
@@ -270,6 +337,7 @@ public final class BurinComponents extends ScrollView {
     private void retire() {
         if (activeOwner.get() != this) return;
         activeOwner.clear();
+        collapsedFocus = restoreFocus = null;
         if (commands != null) commands.detach();
     }
 
@@ -282,11 +350,14 @@ public final class BurinComponents extends ScrollView {
     // sibling keeps its native identity, selection and InputConnection.
     private static final class Slot {
         final int role, id;
-        final String label, value, fontFamily;
+        final String value;
+        String label, fontFamily;
         Typeface registeredFont;
         final int[] style;
         ViewGroup box;
+        View view;
         EditText editor;
+        boolean refused;
         int next;
 
         Slot(int role, int id, String label, String value, int[] style,
@@ -307,13 +378,20 @@ public final class BurinComponents extends ScrollView {
             return true;
         }
 
-        boolean matches(int role, int id, String label, String value, int[] style,
-                String fontFamily, Typeface registeredFont) {
-            return this.role == role && this.id == id && this.label.equals(label)
-                    && Objects.equals(this.fontFamily, fontFamily)
-                    && Objects.equals(this.registeredFont, registeredFont)
-                    && compatible(style)
-                    && (editor == null ? value.equals(this.value) : value.contentEquals(editor.getText()));
+        // A font change is presentation only. Keep the native input connection
+        // and apply the current registration even after the editor was hidden.
+        void updateFont(String family, Typeface registered) {
+            if (Objects.equals(fontFamily, family) && Objects.equals(registeredFont, registered)) return;
+            fontFamily = family;
+            registeredFont = registered;
+            if (editor != null) {
+                applyTypeface(editor, family, registered, style[WEIGHT]);
+                if (view != editor)
+                    applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
+                            family, registered, style[WEIGHT]);
+            } else if (view instanceof TextView) {
+                applyTypeface((TextView)view, family, registered, style[WEIGHT]);
+            }
         }
     }
 
@@ -356,10 +434,6 @@ public final class BurinComponents extends ScrollView {
 
     private void enter(Slot slot) {
         slot.next = 0;
-        if (slot.role == APP && commands != null) {
-            commands.mount(slot.box);
-            slot.next++;
-        }
         parents.push(slot);
     }
 
@@ -374,9 +448,9 @@ public final class BurinComponents extends ScrollView {
     // The Zig model owns filtering, enabled state, routing, shortcuts and timeouts.
     // Keep Android's input connection alive as results change under the query.
     private final class Commands {
-        private static final int OPEN = 1, QUERY = 2, CHOOSE = 3, DISMISS = 4,
+        private static final int QUERY = 2, CHOOSE = 3, DISMISS = 4,
                 KEY = 5, TICK = 6, DISMISS_NOTICE = 7;
-        private Button launcher, close;
+        private Button close;
         private View previousFocus;
         private PopupWindow popup, notice;
         private LinearLayout results;
@@ -398,17 +472,6 @@ public final class BurinComponents extends ScrollView {
 
         private String text(int kind, int index) {
             return new String(commandText(kind, index), UTF_8);
-        }
-
-        void mount(ViewGroup parent) {
-            if (launcher != null && launcher.getParent() == parent) return;
-            launcher = new Button(getContext());
-            launcher.setText(text(0, 0));
-            launcher.setAllCaps(false);
-            launcher.setOnClickListener(v -> {
-                if (live(v)) send(OPEN, 0, null);
-            });
-            parent.addView(launcher, 0, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
         }
 
         private View control(View view, int id) {
@@ -436,6 +499,17 @@ public final class BurinComponents extends ScrollView {
             return 0;
         }
 
+        // Apps place any number of openers in the tree, or none. Without a
+        // visible opener, use the focused control or the mounted view.
+        private View opener() {
+            int id = commandGet(9, 0);
+            View view = id == 0 ? null : control(BurinComponents.this, id);
+            if (canRestore(view)) return view;
+            view = findFocus();
+            if (view != null) return view;
+            return getChildCount() == 1 ? getChildAt(0) : BurinComponents.this;
+        }
+
         private boolean canRestore(View view) {
             return view != null && view.isAttachedToWindow() && view.isShown()
                     && view.isEnabled() && view.isFocusable();
@@ -451,7 +525,11 @@ public final class BurinComponents extends ScrollView {
             if (kind == KEY && mode == 0) commandEvent(9, nativeFocusId(findFocus()), null);
             int effect = commandEvent(kind, arg, data);
             if (effect == 0) return false;
-            if (effect == 2) perform(commandGet(10, 0));
+            if (effect == 2) {
+                int id = commandGet(10, 0);
+                View target = id == 0 ? null : control(BurinComponents.this, id);
+                if (target != null) perform(target);
+            }
             if (live(BurinComponents.this)) {
                 if (kind == DISMISS_NOTICE) updateNotice();
                 else if (kind == KEY && mode != 0 && ((arg & 255) == 38 || (arg & 255) == 40))
@@ -544,11 +622,10 @@ public final class BurinComponents extends ScrollView {
                 if (next != 0) {
                     openPopup();
                 } else {
-                    int id = commandGet(9, 0);
-                    View target = canRestore(previousFocus) ? previousFocus
-                            : id == 0 ? null : control(BurinComponents.this, id);
-                    if (!canRestore(target)) target = launcher;
-                    if (target != null) target.requestFocus();
+                    // Touch opens leave no native focus. Never let a container
+                    // pass focus to an arbitrary descendant such as an editor.
+                    View target = canRestore(previousFocus) ? previousFocus : opener();
+                    if (canRestore(target)) target.requestFocus();
                     previousFocus = null;
                 }
             }
@@ -621,7 +698,7 @@ public final class BurinComponents extends ScrollView {
             } else {
                 int id = commandGet(7, 0);
                 View anchor = id == 0 ? null : control(BurinComponents.this, id);
-                popup.showAsDropDown(anchor != null ? anchor : launcher);
+                popup.showAsDropDown(anchor != null && anchor.isShown() ? anchor : opener());
             }
         }
 
@@ -746,20 +823,7 @@ public final class BurinComponents extends ScrollView {
             View view = pending.pop();
             if (view.getTag() instanceof Slot) {
                 Slot slot = (Slot)view.getTag();
-                Typeface registered = registeredFont(slot.fontFamily);
-                if (slot.fontFamily != null && !Objects.equals(slot.registeredFont, registered)) {
-                    slot.registeredFont = registered;
-                    int weight = slot.style[WEIGHT];
-                    if (slot.editor != null) {
-                        applyTypeface(slot.editor, slot.fontFamily, registered, weight);
-                        // A labelled editor is mounted in a group led by its caption.
-                        if (view != slot.editor)
-                            applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
-                                    slot.fontFamily, registered, weight);
-                    } else if (view instanceof TextView) {
-                        applyTypeface((TextView)view, slot.fontFamily, registered, weight);
-                    }
-                }
+                slot.updateFont(slot.fontFamily, registeredFont(slot.fontFamily));
             }
             if (view instanceof ViewGroup) {
                 ViewGroup group = (ViewGroup)view;
@@ -782,12 +846,18 @@ public final class BurinComponents extends ScrollView {
             rendering = false;
         }
         if (fontsPending) restyleFonts();
+        // A failed projection is not retried on every frame.
+        renderedWidth = modelWidth;
+        refusedWidth = Float.NaN;
+        renderedGeneration = generation;
+        renderedNavigations = navigations;
         if (ok) {
             // The outer ScrollView survives navigation. Pane offsets are independent.
             if (!java.util.Objects.equals(previousPath, pagePath)) scrollTo(0, 0);
         } else {
             pagePath = null;
             rejected.clear();
+            retained.clear();
             parents.clear();
             removeAllViews();
             TextView error = new TextView(getContext());
@@ -796,18 +866,174 @@ public final class BurinComponents extends ScrollView {
         }
     }
 
-    private void perform(int id) {
-        if (!rejected.isEmpty()) {
+    // Zero means unchanged or refused, so read back the width the model kept.
+    private static int setViewport(float width) {
+        int changed = viewport(width);
+        readViewport();
+        return changed;
+    }
+
+    private static void readViewport() {
+        float accepted = acceptedViewport();
+        modelWidth = accepted > 0 ? accepted : Float.NaN;
+    }
+
+    private float logicalWidth() {
+        float density = getResources().getDisplayMetrics().density;
+        float width = density > 0 ? viewportWidth / density : 0;
+        return width > 0 && !Float.isInfinite(width) ? width : 0;
+    }
+
+    // This view's tree already shows the change, so only other views go stale.
+    private void advance(boolean navigation) {
+        if (renderedGeneration == generation) renderedGeneration++;
+        generation++;
+        // An accepted edit can free projection space without rebuilding this view.
+        refusedWidth = Float.NaN;
+        if (navigation) renderedNavigations = ++navigations;
+    }
+
+    private static boolean same(float a, float b) {
+        return a == b || Float.isNaN(a) && Float.isNaN(b);
+    }
+
+    // Runs before each draw of the active owner. Only a visibility change
+    // rebuilds, so ordinary resizes and IME insets keep the mounted tree.
+    private boolean fitViewport() {
+        View before = collapsedFocus;
+        collapsedFocus = null;
+        float width = logicalWidth();
+        if (!live(this) || width == 0) return false;
+        boolean current = renderedGeneration == generation;
+        if (current && width == renderedWidth && width == modelWidth) return false;
+        if (current && width == refusedWidth && same(renderedWidth, modelWidth)) return false;
+        viewportPending = composing();
+        if (viewportPending) return false;
+        if (renderedNavigations != navigations) {
+            // No control, draft or password of the page this view showed survives.
+            if (findFocus() instanceof EditText)
+                getContext().getSystemService(InputMethodManager.class)
+                        .hideSoftInputFromWindow(getWindowToken(), 0);
+            rejected.clear();
+            retained.clear();
+            removeAllViews();
+            pagePath = null;
+            before = null;
+        }
+        // Request this view's width once. A tree projected at another width,
+        // including another owner's or before any bound, cannot use the result
+        // and rebuilds from the width the model keeps.
+        boolean stale = !current || !same(renderedWidth, modelWidth);
+        boolean changed = setViewport(width) != 0;
+        if (width != modelWidth) {
+            // The model kept its previous width, focus and projection.
+            if (stale) resize(before);
+            refusedWidth = width;
+            return stale;
+        }
+        if (!changed && !stale) {
+            renderedWidth = width;
+            return false;
+        }
+        resize(before);
+        return true;
+    }
+
+    private boolean mounted(View view) {
+        while (view != null && view != this)
+            view = view.getParent() instanceof View ? (View)view.getParent() : null;
+        return view == this;
+    }
+
+    private void harvest(View view) {
+        Object tag = view.getTag();
+        if (tag instanceof Slot && ((Slot)tag).editor != null) {
+            Slot slot = (Slot)tag;
+            slot.refused = rejected.contains(slot.editor);
+            retained.put(slot.id, slot);
+        } else if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup)view;
+            for (int i = 0; i < group.getChildCount(); i++) harvest(group.getChildAt(i));
+        }
+    }
+
+    // Hidden editors leave without reserving space and return with their
+    // text, selection and refused edit. Hidden refusals block their own form submission.
+    private void resize(View before) {
+        View focus = findFocus();
+        if (before != null && mounted(before) && getRootView().findFocus() == null)
+            focus = before;
+        EditText focused = focus instanceof EditText ? (EditText)focus : null;
+        int start = focused == null ? -1 : focused.getSelectionStart();
+        int end = focused == null ? -1 : focused.getSelectionEnd();
+        harvest(this);
+        resizing = true;
+        try {
+            rebuild();
+        } finally {
+            resizing = false;
+        }
+        java.util.Iterator<Slot> it = retained.values().iterator();
+        while (it.hasNext()) {
+            Slot slot = it.next();
+            if (mounted(slot.editor)) it.remove();
+            else rejected.remove(slot.editor);
+        }
+        java.util.Iterator<EditText> fields = rejected.iterator();
+        while (fields.hasNext()) if (!mounted(fields.next())) fields.remove();
+        if (focused != null && !mounted(focused)) {
+            getContext().getSystemService(InputMethodManager.class)
+                    .hideSoftInputFromWindow(getWindowToken(), 0);
+        } else if (focus != null && mounted(focus) && !focus.hasFocus()) {
+            if (focus.getWidth() == 0) restoreFocus = focus;
+            else focus.requestFocus();
+        }
+        if (focused != null && mounted(focused)) {
+            int length = focused.length();
+            if (start >= 0 && end >= 0) focused.setSelection(Math.min(start, length), Math.min(end, length));
+        }
+        if (commands != null) commands.refresh();
+    }
+
+    private void perform(View target) {
+        if (!(target instanceof Button) || !live(target) || !mounted(target)
+                || !(target.getTag() instanceof Slot)) return;
+        Slot slot = (Slot)target.getTag();
+        if (slot.view != target || (slot.role != LINK && slot.role != SUBMIT)) return;
+        // A refused draft blocks every ordinary operation. The app's palette
+        // button may still open the palette, leaving the draft untouched.
+        if (!rejected.isEmpty() && commandGet(16, slot.id) == 0) {
             EditText field = rejected.iterator().next();
             field.requestFocus();
             field.setError("Could not save this edit.");
             return;
         }
-        int action = activate(id);
+        // A refused draft the viewport hid still belongs to its form. Never
+        // submit the last saved value in its place. Other actions proceed.
+        if (slot.role == SUBMIT && hiddenRefusal(slot.id)) {
+            Toast.makeText(getContext(), "A hidden field could not be saved.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        // The mounted page may have refused the width that fits the destination.
+        // Keep the mounted width while the IME is composing, just as fitViewport does.
+        float width = slot.role == LINK && !composing() ? logicalWidth() : 0;
+        int action = width > 0 ? activateAtWidth(slot.id, width) : activate(slot.id);
         switch (action) {
             case 0: return;
             case 1:
-                rebuild();
+                // A link may resolve to the page already mounted.
+                String previousPath = pagePath;
+                if (width > 0) readViewport();
+                boolean resized = width > 0 && !same(renderedWidth, modelWidth);
+                if (resized) resize(null);
+                else rebuild();
+                boolean navigation = slot.role == LINK && !Objects.equals(previousPath, pagePath);
+                advance(navigation);
+                if (!resized && commands != null) commands.refresh();
+                return;
+            case 4:
+                // A palette button opened the command UI without changing the tree.
                 if (commands != null) commands.refresh();
                 return;
             case 2: case 3:
@@ -816,9 +1042,15 @@ public final class BurinComponents extends ScrollView {
                 return;
             default:
                 Toast.makeText(getContext(), action == -2 ? "Complete all required fields."
-                        : action == -3 ? "Capacity exceeded." : "Invalid action.",
+                        : action == -3 ? "The content is too large." : "Invalid action.",
                         Toast.LENGTH_LONG).show();
         }
+    }
+
+    private boolean hiddenRefusal(int submitId) {
+        for (Slot slot : retained.values())
+            if (slot.refused && !mounted(slot.editor) && submitsEditor(submitId, slot.id)) return true;
+        return false;
     }
 
     private int dp(int points) {
@@ -922,6 +1154,7 @@ public final class BurinComponents extends ScrollView {
 
     private void attach(View child, Slot slot) {
         child.setTag(slot);
+        slot.view = child;
         Slot parent = parents.peek();
         if (parent == null) {
             addView(child, MATCH_PARENT, WRAP_CONTENT);
@@ -944,6 +1177,30 @@ public final class BurinComponents extends ScrollView {
         parent.box.addView(child, index, params);
     }
 
+    // A refused edit stays in its editor until the user changes it.
+    private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
+        // Choice controls project their current selection into the button label.
+        return old.role == role && old.id == id && old.compatible(s)
+                && (old.label.equals(label) || (role == SUBMIT && id != 0))
+                && (old.editor == null ? value.equals(old.value)
+                        : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
+    }
+
+    private void reuse(Slot old, String label, int[] s, String family, Typeface registered) {
+        View view = old.view;
+        old.updateFont(family, registered);
+        if (!old.label.equals(label)) {
+            old.label = label;
+            ((Button)view).setText(label);
+        }
+        if (!Arrays.equals(old.style, s)) {
+            System.arraycopy(s, 0, old.style, 0, s.length);
+            view.requestLayout();
+            if (old.box != null) old.box.requestLayout();
+        }
+        if (old.box != null) enter(old);
+    }
+
     // JNI supplies fresh arrays for every element. No native references escape.
     private void append(int role, int id, byte[] text, byte[] value, int[] s, byte[] fontFamily) {
         if (role == END) {
@@ -958,27 +1215,51 @@ public final class BurinComponents extends ScrollView {
         String family = isTextRole(role) && fontFamily != null && fontFamily.length > 0
                 ? normalizeFamily(new String(fontFamily, UTF_8)) : null;
         Typeface registered = registeredFont(family);
-        if (role == PAGE) pagePath = data;
+        if (role == PAGE) {
+            // Dormant editors belong to the page that hid them. Forget them
+            // before another page's controls, including the panel, can be restored.
+            if (!data.equals(pagePath)) retained.clear();
+            pagePath = data;
+        }
         Slot parent = parents.peek();
         ViewGroup container = parent == null ? this : parent.box;
         int index = parent == null ? 0 : parent.next++;
         View previous = container.getChildAt(index);
         if (previous != null) {
-            if (previous.getTag() instanceof Slot) {
-                Slot old = (Slot)previous.getTag();
-                if (old.matches(role, id, label, data, s, family, registered)) {
-                    if (!Arrays.equals(old.style, s)) {
-                        System.arraycopy(s, 0, old.style, 0, s.length);
-                        previous.requestLayout();
-                        if (old.box != null) old.box.requestLayout();
-                    }
-                    if (old.box != null) {
-                        enter(old);
-                    }
+            Slot old = previous.getTag() instanceof Slot ? (Slot)previous.getTag() : null;
+            boolean match = old != null && same(old, role, id, label, data, s);
+            // Siblings that left the viewport go; the next identical subtree
+            // stays mounted with its focus and input connection.
+            for (int j = index + 1; resizing && parent != null && !(match && Arrays.equals(old.style, s))
+                    && j < container.getChildCount(); j++) {
+                Object tag = container.getChildAt(j).getTag();
+                if (tag instanceof Slot && Arrays.equals(((Slot)tag).style, s)
+                        && same((Slot)tag, role, id, label, data, s)) {
+                    container.removeViews(index, j - index);
+                    reuse((Slot)tag, label, s, family, registered);
                     return;
                 }
             }
-            container.removeViewAt(index);
+            if (match) {
+                reuse(old, label, s, family, registered);
+                return;
+            }
+            // While resizing, a returning subtree is inserted before the
+            // previous child, which can still match a later record.
+            if (!resizing || parent == null) container.removeViewAt(index);
+        }
+        Slot kept = role == TEXTAREA && resizing ? retained.remove(id) : null;
+        if (kept != null && kept.label.equals(label) && kept.compatible(s)
+                && (kept.refused || data.contentEquals(kept.editor.getText()))) {
+            if (kept.view.getParent() != null) ((ViewGroup)kept.view.getParent()).removeView(kept.view);
+            System.arraycopy(s, 0, kept.style, 0, s.length);
+            kept.updateFont(family, registered);
+            if (kept.refused) {
+                rejected.add(kept.editor);
+                kept.editor.setError("Could not save this edit.");
+            }
+            attach(kept.view, kept);
+            return;
         }
         Slot slot = new Slot(role, id, label, data, s, family, registered);
         switch (role) {
@@ -1033,9 +1314,12 @@ public final class BurinComponents extends ScrollView {
                     public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
                     public void onTextChanged(CharSequence t, int start, int before, int count) {}
                     public void afterTextChanged(Editable t) {
+                        watchComposition(t);
+                        if (viewportPending) invalidate();
                         // Forward composing text without replacing the Editable or its spans.
-                        if (!live(field)) return;
+                        if (!live(field) || !mounted(field)) return;
                         if (edit(id, t.toString().getBytes(UTF_8))) {
+                            advance(false);
                             if (rejected.remove(field)) field.setError(null);
                         } else {
                             rejected.add(field);
@@ -1043,6 +1327,7 @@ public final class BurinComponents extends ScrollView {
                         }
                     }
                 });
+                watchComposition(field.getText());
                 if (label.isEmpty()) {
                     attach(field, slot);
                 } else {
@@ -1068,9 +1353,7 @@ public final class BurinComponents extends ScrollView {
                 button.setAllCaps(false);
                 button.setText(label);
                 style(button, s, family, registered);
-                button.setOnClickListener(v -> {
-                    if (live(v)) perform(id);
-                });
+                button.setOnClickListener(this::perform);
                 attach(button, slot);
                 return;
             case HEADING: case TITLE: case TEXT: case CAPTION:

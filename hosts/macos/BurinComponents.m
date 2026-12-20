@@ -94,6 +94,12 @@ static NSTextField *Label(const BurinElement *element) {
 - (BOOL)isFlipped { return YES; }
 @end
 
+// The field editor holds the value while the secure field is being edited.
+static NSString *SecureValue(NSSecureTextField *field) {
+    NSTextView *editor = (NSTextView *)field.currentEditor;
+    return editor ? editor.string : field.stringValue;
+}
+
 @interface BurinComponentView : NSView <NSTextViewDelegate, NSTextFieldDelegate>
 @property(nonatomic, copy) BurinEffect effect;
 - (void)activateControl:(uint32_t)identity;
@@ -107,14 +113,29 @@ static NSTextField *Label(const BurinElement *element) {
     NSMutableArray<BurinEditor *> *_fields;
     NSMutableSet<BurinEditor *> *_rejectedFields;
     NSMutableArray<NSSecureTextField *> *_secureFields;
+    NSMutableSet<NSSecureTextField *> *_rejectedSecure;
+    // Refused drafts of hidden editors by field ID, until they return, the
+    // user corrects them or the page changes.
+    NSMutableDictionary<NSNumber *, NSString *> *_dormant;
+    NSString *_pagePath;
     BOOL _showingEditError;
+    // The message shown says the last projection could not be displayed.
+    BOOL _showingDisplayError;
     BurinSnapshot *_snapshot;
     NSStackView *_page;
+    CGFloat _viewportWidth;
+    CGFloat _refusedWidth;
+    BOOL _viewportPending;
+    NSMutableSet<NSNumber *> *_composed;
+    uint32_t _focusTarget;
+    NSRange _focusSelection;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.wantsLayer = YES;
+    _dormant = [NSMutableDictionary dictionary];
+    _composed = [NSMutableSet set];
     _error = [NSTextField wrappingLabelWithString:@""];
     _error.textColor = NSColor.systemRedColor;
     _scroll = [[BurinViewport alloc] initWithFrame:CGRectZero];
@@ -144,7 +165,6 @@ static NSTextField *Label(const BurinElement *element) {
         _commands.controls = _scroll;
         __weak BurinComponentView *owner = self;
         _commands.activate = ^(uint32_t identity) { [owner activateControl:identity]; };
-        [layout insertArrangedSubview:_commands.launcher atIndex:0];
         _commands.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:_commands];
         [NSLayoutConstraint activateConstraints:@[
@@ -154,8 +174,152 @@ static NSTextField *Label(const BurinElement *element) {
             [_commands.bottomAnchor constraintEqualToAnchor:layout.bottomAnchor],
         ]];
     }
+    [self adoptViewportWidth];
     [self render];
     return self;
+}
+
+- (CGFloat)usableWidth {
+    NSEdgeInsets insets = self.safeAreaInsets;
+    return NSWidth(self.bounds) - insets.left - insets.right;
+}
+
+// Visibility bounds use the logical usable width. Nonzero means a bound was
+// crossed and the projection is stale; other resizes keep mounted controls.
+- (BOOL)adoptViewportWidth {
+    CGFloat width = [self usableWidth];
+    _viewportPending = NO;
+    // Leaving a refused width retires the refusal, so a later return offers it again.
+    if (width != _refusedWidth) _refusedWidth = 0;
+    BOOL offerWidth = width > 0 && width != _viewportWidth && width != _refusedWidth;
+    // Returning to the mounted width cancels the resize, but the editor
+    // can still finish composition without sending an edit notification.
+    if (!offerWidth && !_composed.count) return NO;
+    // Composition belongs to the mounted editor, so its control must stay
+    // available until it commits. Install the new bounds after that.
+    if ([self composing]) {
+        _viewportPending = YES;
+        for (BurinEditor *field in _fields) if (field.hasMarkedText) [_composed addObject:@(field.elementID)];
+        for (NSSecureTextField *field in _secureFields)
+            if (((NSTextView *)field.currentEditor).hasMarkedText) [_composed addObject:@(field.tag)];
+        [self awaitComposition];
+        return NO;
+    }
+    // A composition can end on the characters it showed, which reports no
+    // edit. Save them before the new bounds can hide their editor.
+    for (BurinEditor *field in _fields) if ([_composed containsObject:@(field.elementID)]) [self save:field];
+    for (NSSecureTextField *field in _secureFields) if ([_composed containsObject:@(field.tag)]) [self saveSecure:field];
+    [_composed removeAllObjects];
+    if (!offerWidth) return NO;
+    // Zero means unchanged or refused, so read back the width the model kept.
+    BOOL changed = burin_ui_set_viewport_width((float)width) != 0;
+    if (burin_ui_viewport_width() != (float)width) {
+        // An overflowing projection keeps the previous bounds and controls.
+        // This projection is not offered the same width again until the
+        // view leaves it or an edit frees space.
+        _refusedWidth = width;
+        return NO;
+    }
+    _viewportWidth = width;
+    _refusedWidth = 0;
+    return changed;
+}
+
+// Composition can end without changing its characters, so no edit reports
+// it. Look again until the deferred bounds can be installed.
+- (void)awaitComposition {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:_cmd object:nil];
+    if (!_viewportPending || !self.window) return;
+    if (![self composing]) self.needsLayout = YES;
+    else [self performSelector:_cmd withObject:nil afterDelay:0.1 inModes:@[NSRunLoopCommonModes]];
+}
+
+- (void)setFrameSize:(NSSize)size {
+    CGFloat previous = NSWidth(self.frame);
+    [super setFrameSize:size];
+    if (NSWidth(self.frame) != previous) self.needsLayout = YES;
+}
+
+- (void)layout {
+    NSPoint origin = _scroll.contentView.bounds.origin;
+    if (![self adoptViewportWidth]) {
+        [super layout];
+        return;
+    }
+    [self reprojectViewport];
+    [super layout];
+    // AppKit can reset the clip origin when it lays out the replacement document.
+    [_scroll layoutSubtreeIfNeeded];
+    if (!NSEqualPoints(origin, _scroll.contentView.bounds.origin)) {
+        [_scroll.contentView scrollToPoint:origin];
+        [_scroll reflectScrolledClipView:_scroll.contentView];
+    }
+}
+
+- (BOOL)composing {
+    for (BurinEditor *field in _fields) if (field.hasMarkedText) return YES;
+    for (NSSecureTextField *field in _secureFields)
+        if (((NSTextView *)field.currentEditor).hasMarkedText) return YES;
+    return NO;
+}
+
+- (void)reprojectViewport {
+    NSResponder *first = self.window.firstResponder;
+    NSTextView *editor = [first isKindOfClass:NSTextView.class] ? (NSTextView *)first : nil;
+    id focused = editor.isFieldEditor ? (id)editor.delegate : first;
+    if ([_fields containsObject:focused] || [_secureFields containsObject:focused]) {
+        _focusTarget = (uint32_t)[focused tag];
+        _focusSelection = editor.selectedRange;
+    } else if ([focused isKindOfClass:NSView.class] && focused != self && [focused isDescendantOf:self]) {
+        _focusTarget = 0;
+    }
+    // Committed values stay in the model while their controls are hidden.
+    // Each accepted edit was saved while its control was available; saving
+    // now would target the new bounds. Refused drafts follow their field ID
+    // to a replacement, or wait until their editor returns. A secure field
+    // can only leave with its whole form, and navigation discards its draft.
+    for (BurinEditor *field in _rejectedFields) _dormant[@(field.elementID)] = [field.string copy];
+    for (NSSecureTextField *field in _rejectedSecure) _dormant[@(field.tag)] = [SecureValue(field) copy];
+    [self render];
+    [self restoreDrafts];
+    NSView *target = nil;
+    for (BurinEditor *field in _fields)
+        if (_focusTarget && field.elementID == _focusTarget) target = field;
+    for (NSSecureTextField *field in _secureFields)
+        if (_focusTarget && field.tag == _focusTarget) target = field;
+    // A hidden target is remembered until another control takes focus.
+    if (!target || ![self.window makeFirstResponder:target]) return;
+    NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
+        (NSTextView *)((NSSecureTextField *)target).currentEditor;
+    NSUInteger length = restored.string.length;
+    NSUInteger location = MIN(_focusSelection.location, length);
+    restored.selectedRange = NSMakeRange(location, MIN(_focusSelection.length, length - location));
+    _focusTarget = 0;
+}
+
+// A projection that shows an editor again, after a resize or a link on the
+// same page, gives it back its refused draft.
+- (void)restoreDrafts {
+    BOOL returned = NO;
+    for (BurinEditor *field in _fields) {
+        NSString *draft = _dormant[@(field.elementID)];
+        if (!draft) continue;
+        field.string = draft;
+        [_rejectedFields addObject:field];
+        returned = YES;
+        [_dormant removeObjectForKey:@(field.elementID)];
+    }
+    for (NSSecureTextField *field in _secureFields) {
+        NSString *draft = _dormant[@(field.tag)];
+        if (!draft) continue;
+        field.stringValue = draft;
+        [_rejectedSecure addObject:field];
+        returned = YES;
+        [_dormant removeObjectForKey:@(field.tag)];
+    }
+    // A returning draft replaces any message about it being hidden.
+    if (returned) [self showRefusal:NO];
+    else [self updateRefusal];
 }
 
 - (BOOL)handleCommandKey:(NSEvent *)event {
@@ -190,10 +354,40 @@ static NSTextField *Label(const BurinElement *element) {
 
 - (void)feedback:(NSString *)message {
     _showingEditError = NO;
+    _showingDisplayError = NO;
     _error.stringValue = message ?: @"";
     _error.hidden = !message.length;
     if (message.length) NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
         @{NSAccessibilityAnnouncementKey: message, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
+}
+
+// A refusal that returns with its editor is shown again, not announced.
+- (void)showRefusal:(BOOL)announce {
+    NSString *message = @"Could not save this edit.";
+    if (announce) {
+        [self feedback:message];
+    } else {
+        _error.stringValue = message;
+        _error.hidden = NO;
+    }
+    _showingEditError = YES;
+    _showingDisplayError = NO;
+}
+
+- (void)updateRefusal {
+    if (_rejectedFields.count || _rejectedSecure.count) {
+        if (!_showingEditError) [self showRefusal:NO];
+    } else if (_showingEditError) {
+        [self feedback:nil];
+    }
+}
+
+// A hidden refused draft blocks only a submit whose form serializes that
+// editor, which would send its accepted value. Other actions stay available.
+- (BOOL)submitUsesHiddenRefusal:(uint32_t)identity {
+    for (NSNumber *field in _dormant)
+        if (burin_ui_submits_editor(identity, field.unsignedIntValue)) return YES;
+    return NO;
 }
 
 - (BOOL)save:(BurinEditor *)field {
@@ -203,35 +397,50 @@ static NSTextField *Label(const BurinElement *element) {
     BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit(field.elementID, bytes.bytes, (uint32_t)bytes.length);
     if (!saved) {
         [_rejectedFields addObject:field];
-        [self feedback:@"Could not save this edit."];
-        _showingEditError = YES;
+        [self showRefusal:YES];
     } else {
-        [_snapshot commit:field.string forField:field.elementID];
+        [self committed:bytes.length replacing:[_snapshot commit:field.string forField:field.elementID]];
         [_rejectedFields removeObject:field];
-        if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+        [self updateRefusal];
     }
     return saved;
+}
+
+// A shorter committed value frees projection space, so a width this
+// projection refused is offered again by the next layout.
+- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
+    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+        _refusedWidth = 0;
+        self.needsLayout = YES;
+    }
 }
 
 - (void)textDidChange:(NSNotification *)note {
     BurinEditor *field = note.object;
     [self save:field];
+    if (_viewportPending) self.needsLayout = YES;
 }
 
 - (BOOL)saveSecure:(NSSecureTextField *)field {
     if (![_secureFields containsObject:field] || ![field isDescendantOf:_root]) return NO;
-    NSTextView *editor = (NSTextView *)field.currentEditor;
-    if (editor.hasMarkedText) return NO;
-    NSString *value = editor ? editor.string : field.stringValue;
+    if (((NSTextView *)field.currentEditor).hasMarkedText) return NO;
+    NSString *value = SecureValue(field);
     NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
     if (!bytes || bytes.length > UINT32_MAX ||
-        !burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length)) return NO;
-    [_snapshot commit:value forField:(uint32_t)field.tag];
+        !burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length)) {
+        [_rejectedSecure addObject:field];
+        [self showRefusal:YES];
+        return NO;
+    }
+    [self committed:bytes.length replacing:[_snapshot commit:value forField:(uint32_t)field.tag]];
+    [_rejectedSecure removeObject:field];
+    [self updateRefusal];
     return YES;
 }
 
 - (void)controlTextDidChange:(NSNotification *)note {
     if ([note.object isKindOfClass:NSSecureTextField.class]) [self saveSecure:note.object];
+    if (_viewportPending) self.needsLayout = YES;
 }
 
 - (void)activate:(NSButton *)sender {
@@ -240,9 +449,23 @@ static NSTextField *Label(const BurinElement *element) {
 }
 
 - (void)activateControl:(uint32_t)identity {
+    // Opening the palette submits nothing, so like the palette key it leaves
+    // refused drafts and their error in place. Composition still blocks it.
+    if (_commands && burin_ui_is_palette_button(identity)) {
+        if ([self composing]) {
+            [self feedback:@"Finish composing text first."];
+            return;
+        }
+        if (!_showingEditError) [self feedback:nil];
+        int result = burin_ui_activate(identity);
+        if (result == 4) [_commands openedFrom:identity];
+        else if (result < 0) [self feedback:@"Invalid action."];
+        return;
+    }
     for (NSSecureTextField *field in _secureFields) {
         if (![self saveSecure:field]) {
-            [self feedback:@"Finish editing the secure field before continuing."];
+            if (((NSTextView *)field.currentEditor).hasMarkedText)
+                [self feedback:@"Finish editing the secure field before continuing."];
             return;
         }
     }
@@ -252,14 +475,29 @@ static NSTextField *Label(const BurinElement *element) {
             return;
         }
     }
+    if ([self submitUsesHiddenRefusal:identity]) {
+        [self feedback:@"A hidden field has an edit that could not be saved. Widen the view to correct it."];
+        _showingEditError = YES;
+        return;
+    }
     [self feedback:nil];
-    int result = burin_ui_activate(identity);
-    if (result == 1) [self render];
+    // A link's page is measured at the width the view has now, which this
+    // page may have refused, and installed together with that width.
+    CGFloat width = [self usableWidth];
+    int result = burin_ui_activate_at_width(identity, (float)width);
+    if (result == 1) {
+        if (width > 0 && burin_ui_viewport_width() == (float)width) {
+            _viewportWidth = width;
+            _refusedWidth = 0;
+        }
+        [self render];
+        [self restoreDrafts];
+    } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
     else if (result < 0)
         [self feedback:result == -2 ? @"Complete all required fields." :
-                       result == -3 ? @"Input is too long." : @"Invalid action."];
+                       result == -3 ? @"The content is too large." : @"Invalid action."];
 }
 
 - (void)render {
@@ -272,8 +510,10 @@ static NSTextField *Label(const BurinElement *element) {
     const BurinElement *items = burin_ui_elements(&count);
     if (!items || !count) {
         [self feedback:@"Unable to display content."];
+        _showingDisplayError = YES;
         return;
     }
+    if (_showingDisplayError) [self feedback:nil];
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;
@@ -285,18 +525,37 @@ static NSTextField *Label(const BurinElement *element) {
     NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
         ? [BurinFlow offsetsIn:_scroll] : nil;
     _snapshot = next;
+    // Refused drafts belong to the page that showed them.
+    NSString *path = nil;
+    for (uint32_t i = 0; i < count && !path; ++i)
+        if (items[i].role == BURIN_PAGE) path = String(items[i].value);
+    if (path != _pagePath && ![path isEqual:_pagePath]) {
+        [_dormant removeAllObjects];
+        _focusTarget = 0;
+    }
+    _pagePath = path;
+    // Another projection can fit a width the previous one overflowed.
+    if (_refusedWidth) {
+        _refusedWidth = 0;
+        self.needsLayout = YES;
+    }
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (NSSecureTextField *field in [_secureFields copy]) {
         if (pageOnly && ![field isDescendantOf:_page]) continue;
         field.delegate = nil;
         [_secureFields removeObject:field];
+        [_rejectedSecure removeObject:field];
     }
     for (BurinEditor *field in [_fields copy]) {
         if (pageOnly && ![field isDescendantOf:_page]) continue;
         field.delegate = nil;
         [_fields removeObject:field];
         [_rejectedFields removeObject:field];
+    }
+    // Weak entries can outlive a resize until the next autorelease pool drains.
+    for (NSView *group in _scroll.groups.allObjects) {
+        if (!pageOnly || [group isDescendantOf:_page]) [_scroll.groups removeObject:group];
     }
     if (pageOnly) {
         [_root removeArrangedSubview:_page];
@@ -307,6 +566,7 @@ static NSTextField *Label(const BurinElement *element) {
         _scroll.documentView = nil;
         _fields = [NSMutableArray array];
         _secureFields = [NSMutableArray array];
+        _rejectedSecure = [NSMutableSet set];
         _rejectedFields = [NSMutableSet set];
     }
     _page = nil;

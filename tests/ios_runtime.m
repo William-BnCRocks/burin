@@ -13,6 +13,8 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
 
+int BurinCheckComponentPages(UIView *stage);
+
 enum { FixtureWidth = 160, FixtureHeight = 96, GlyphSize = 1024, ImageSize = 512, FixtureCount = 11 };
 enum { ProbeWidth = 160, ProbeHeight = 96 };
 
@@ -555,6 +557,14 @@ static void AfterForeground(void) {
 
 - (void)runAll {
     UIView *root = self.window.rootViewController.view;
+    @autoreleasepool {
+        UIView *stage = [[UIView alloc] initWithFrame:root.safeAreaLayoutGuide.layoutFrame];
+        [root addSubview:stage];
+        int failed = BurinCheckComponentPages(stage);
+        [stage removeFromSuperview];
+        Expect(!failed, @"component-pages", failed ? [NSString stringWithFormat:@"case %d failed", failed] :
+            @"page replacement, independent scrolling, command controls and rejected drafts");
+    }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!Expect(device != nil, @"metal-device", @"")) Finish();
     Log(@"device=%@ os=%@", device.name, UIDevice.currentDevice.systemVersion);

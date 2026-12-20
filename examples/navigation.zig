@@ -23,8 +23,12 @@ pub const app: ui.App = .{
     .panel_collapse_below = 768,
     .tokens = .{ .paper = stationery.parchment, .panel = stationery.mint, .accent = stationery.stamp },
     .styles = &.{
+        .{ .role = .link, .style = .{ .underline = false, .hover = .{ .underline = true } } },
         .{ .role = .submit, .style = .{ .radius = 14 } },
-        .{ .role = .app, .style = .{ .padding = 20 } },
+        .{ .role = .app, .style = .{ .padding = 20, .gap = 16 } },
+        .{ .role = .heading, .style = .{ .letter_spacing = -0.045 } },
+        .{ .role = .title, .style = .{ .letter_spacing = -0.035 } },
+        .{ .role = .caption, .style = .{ .letter_spacing = 0.085 } },
         .{ .role = .panel, .style = .{ .radius = 18 } },
     },
     .navigation = &.{
@@ -44,7 +48,8 @@ pub const app: ui.App = .{
         .{ .path = "/account.html", .title = "Account", .children = &.{.{ .heading = "Account" }} },
     },
     .panel = &.{
-        .{ .title = "Compose" }, .{ .text = "Demo only. Delivery requires a POST endpoint." },
+        ui.styled(.{ .font_family = "Georgia", .letter_spacing = 0 }, .{ .title = "Compose" }),
+        .{ .text = "Demo only. Delivery requires a POST endpoint." },
         .{ .form = .{ .action = "/messages", .children = &.{
             .{ .textarea = .{ .id = 4, .name = "body", .label = "Message", .required = true } },
             .{ .row = &.{

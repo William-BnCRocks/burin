@@ -11,9 +11,12 @@
 #
 # Checks:
 #   components   tests/components_ios.m against the default component app
+#   visibility   tests/components_apple_visibility.m against examples/visibility.zig
+#   viewport   tests/components_apple_viewport.m against tests/components_apple_viewport.zig
 #   fonts        tests/components_fonts_apple.m against tests/components_fonts.zig
 #   font-render  tests/ios_runtime_fonts.m: registered face drawn, release, re-register
-#   app          tests/ios_runtime.m in a real app: host multiply pixel oracle,
+#   app          tests/components_apple_pages.m in a live UIKit window, then
+#                tests/ios_runtime.m for the host multiply pixel oracle,
 #                atlas mutation/unbind/release, real background/foreground
 #   fixture      Simulator readback vs `shader-parity --compare-multiply` oracle
 #
@@ -200,6 +203,12 @@ zig_build build.log lib -Doptimize=ReleaseSmall -Dtarget="$zig_target" --prefix 
     die "zig build lib failed, see $out/build.log"
 zig_build build.log components -Dtarget="$zig_target" -Doptimize=ReleaseSmall --prefix "$work/nav" ||
     die "zig build components failed, see $out/build.log"
+zig_build build.log components -Dcomponent-app=examples/visibility.zig -Dtarget="$zig_target" \
+    -Doptimize=ReleaseSmall --prefix "$work/visibility" ||
+    die "zig build components (visibility) failed, see $out/build.log"
+zig_build build.log components -Dcomponent-app=tests/components_apple_viewport.zig -Dtarget="$zig_target" \
+    -Doptimize=ReleaseSmall --prefix "$work/viewport" ||
+    die "zig build components (viewport) failed, see $out/build.log"
 zig_build build.log components -Dcomponent-app=tests/components_fonts.zig -Dtarget="$zig_target" \
     -Doptimize=ReleaseSmall --prefix "$work/fonts" ||
     die "zig build components (fonts) failed, see $out/build.log"
@@ -221,6 +230,12 @@ say "compiling simulator probes"
     cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_ios.m" \
         "$work/nav/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
         -o "$bin/components-ios" &&
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_apple_visibility.m" \
+        "$work/visibility/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/visibility-ios" &&
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_apple_viewport.m" \
+        "$work/viewport/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/viewport-ios" &&
     cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_fonts_apple.m" \
         "$work/fonts/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
         -o "$bin/fonts-apple" &&
@@ -231,7 +246,8 @@ say "compiling simulator probes"
 
 app="$work/BurinRuntimeHarness.app"
 mkdir -p "$app"
-cc_sim -I"$root/hosts/ios" "$root/tests/ios_runtime.m" "$work/host/lib/libburin.a" \
+cc_sim -I"$root/hosts/ios" "$root/tests/ios_runtime.m" "$root/hosts/ios/BurinComponents.m" \
+    "$root/tests/components_apple_pages.m" "$work/host/lib/libburin.a" \
     -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework Metal -framework MetalKit -framework QuartzCore \
     -o "$app/BurinRuntimeHarness" >>"$out/compile.log" 2>&1 ||
     die "app compile failed, see $out/compile.log"
@@ -333,6 +349,8 @@ spawn_check() {
 }
 
 spawn_check components "UIKit palette, navigation and submission passed" "$bin/components-ios"
+spawn_check visibility "Viewport visibility and retained edits passed" "$bin/visibility-ios"
+spawn_check viewport "Refused viewport edits and widths passed" "$bin/viewport-ios"
 # components_fonts_apple.m prints nothing on success; its exit status is the verdict.
 sim 180 spawn "$udid" "$bin/fonts-apple" "$font" >"$out/fonts.log" 2>&1
 status=$?
@@ -379,7 +397,9 @@ cp "$app_log" "$out/app.log" || die "missing runtime log"
 grep '^burin-ios: \(PASS\|FAIL\)' "$app_log" | while read -r _ verdict name detail; do
     echo "[burin-ios]   app $verdict $name${detail:+ - $detail}"
 done | tee -a "$summary"
-if grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
+if ! grep -Fq "burin-ios: PASS component-pages " "$app_log"; then
+    record app FAIL "page checks failed or did not run, see $app_log"
+elif grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
     record app PASS "$(grep -c '^burin-ios: PASS' "$app_log") checks"
 else
     record app FAIL "$(grep '^burin-ios: \(FAIL\|RESULT\)' "$app_log" | tr '\n' ';')"

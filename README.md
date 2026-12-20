@@ -4,14 +4,14 @@
 
 Instead of spinning up a browser or GPU to test an interface, Burin runs the entire UI, layout, and software rasterizer headlessly on the CPU — so you and your agents can run thousands of deterministic UI checks per second, inspect and control widgets directly, catch layout/contrast bugs automatically, and replay any session frame-by-frame.
 
-Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks.github.io/burin/)**
+**[Browse demos and runnable examples](examples/README.md)** · [Live four-view demo](https://william-bncrocks.github.io/burin/) · [Etch viewers and input](examples/README.md#etch-compositor-and-transport) · [Preview one UI at different sizes](examples/README.md#browser-previews)
 
 Try the [Zig authoring lab](examples/authoring/README.md) to compare poster designs, replay a layout failure, or get a tested example from the CLI.
 
 Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.
 Try [interactive option cards](examples/native_forms.md#offer-choices-in-a-discussion) for one-click replies, keyboard selection and optional partial HTML updates.
 
-[Create and style controls once in Zig](examples/navigation.md) for native HTML, Win32, GTK, AppKit, UIKit and Android. Try the [mail reader](examples/navigation.zig) or [departure board](examples/departures.zig). Browser navigation runs locally in Wasm with static HTML fallback.
+[Create and style controls once in Zig](examples/navigation.md) for native HTML, Win32, GTK, AppKit, UIKit and Android. Copy the [field journal template](examples/templates/workspace.md), or try the [mail reader](examples/navigation.zig) and [departure board](examples/departures.zig). Browser navigation runs locally in Wasm with static HTML fallback.
 
 ## Why Burin
 

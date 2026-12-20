@@ -1,6 +1,7 @@
 // Standalone GTK3 adapter test. Link with hosts/linux/burin_components_gtk.c
 // and pkg-config --cflags --libs gtk+-3.0. The ABI fixture checks solver inputs.
 #include <gtk/gtk.h>
+#include <math.h>
 #include <string.h>
 #include "burin_components.h"
 
@@ -28,7 +29,58 @@ static BurinLayout layouts[G_N_ELEMENTS(elements)];
 static int fixed = 180;
 static gboolean swapped;
 static guint activations;
+// A responsive page whose editor changes parent at the 600 pixel breakpoint.
+static BurinElement reflow[] = {
+    { .role = BURIN_APP },
+    { .role = BURIN_ROW },
+    { .role = BURIN_TEXTAREA, .text = "Note", .id = 1 },
+    { .role = BURIN_LINK, .text = "Other", .id = 2 },
+    {0}, {0}
+};
+static BurinLayout reflow_layouts[8];
+static gboolean crossing;
+static int model_width;
+static guint width_calls;
+static char *draft;
+// With room, a narrow page drops the link and fits only drafts this short.
+static gsize room;
+static char *secret;
+static BurinElement fitted[7];
+static gsize used(void) {
+    return strlen(draft ? draft : "") + strlen(secret ? secret : "");
+}
+int burin_ui_set_viewport_width(float width) {
+    if (!crossing) {
+        model_width = width;
+        return 0;
+    }
+    width_calls++;
+    if (room && width < 600 && used() > room) return 0;
+    gboolean wide = model_width >= 600;
+    model_width = width;
+    return wide != (width >= 600);
+}
+float burin_ui_viewport_width(void) { return model_width; }
+
 const BurinElement *burin_ui_elements(uint32_t *count) {
+    if (room) {
+        BurinElement *e = fitted;
+        *e++ = (BurinElement){ .role = BURIN_APP };
+        *e++ = (BurinElement){ .role = BURIN_ROW };
+        *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Note", .value = draft, .id = 1 };
+        *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Key", .value = secret, .id = 3 };
+        if (model_width >= 600) *e++ = (BurinElement){ .role = BURIN_LINK, .text = "Other", .id = 2 };
+        *e++ = (BurinElement){0};
+        *e++ = (BurinElement){0};
+        *count = e - fitted;
+        return fitted;
+    }
+    if (crossing) {
+        *count = G_N_ELEMENTS(reflow);
+        reflow[1].role = model_width >= 600 ? BURIN_ROW : BURIN_COLUMN;
+        reflow[2].value = draft;
+        return reflow;
+    }
     *count = G_N_ELEMENTS(elements);
     layouts[1] = (BurinLayout){ .arranged = 1, .viewport = 1, .collapse_below = 600 };
     layouts[2] = (BurinLayout){ .arranged = 1, .scroll = 1, .scroll_id = 1,
@@ -46,15 +98,39 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     }
     return elements;
 }
-const BurinLayout *burin_ui_layouts(void) { return layouts; }
+const BurinLayout *burin_ui_layouts(void) { return crossing ? reflow_layouts : layouts; }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
-    return id == 1 && strlen(text) == length;
+    if ((id != 1 && !(room && id == 3)) || strlen(text) != length || length > 4096) return 0;
+    if (crossing) {
+        char **kept = id == 1 ? &draft : &secret;
+        g_free(*kept);
+        *kept = g_strdup(text);
+    }
+    return 1;
+}
+// In the capacity fixture, link 2 opens a page that fits at any width. The
+// destination is measured at the supplied width, then page and width commit
+// together. Anything else keeps the ordinary activation.
+static guint navigations;
+static float navigated_at;
+int burin_ui_activate_at_width(uint32_t id, float width) {
+    if (!room || id != 2 || !(width > 0) || !isfinite(width)) return burin_ui_activate(id);
+    navigations++;
+    navigated_at = width;
+    model_width = width;
+    return 1;
 }
 const char *burin_ui_path(void) { return NULL; }
 const char *burin_ui_body(void) { return NULL; }
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
+    (void)submit_id;
+    (void)editor_id;
+    return 0;
+}
 int burin_ui_activate(uint32_t id) {
+    if (id == 3) return burin_ui_command_event(1, id, NULL, 0) ? 4 : -1;
     g_assert_cmpuint(id, ==, 2);
     activations++;
     if (swapped) {
@@ -115,7 +191,7 @@ static void resize(GtkWidget *window, int width) {
     }
 }
 
-static guint mode, sequence, pushed, remaining, selected, last_key;
+static guint mode, sequence, pushed, remaining, selected, last_key, opener, focused;
 static gboolean enabled;
 static guint key_events;
 static char *query;
@@ -131,10 +207,11 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t i) {
     case 6: return 1;
     case 7: return mode == 2 ? 2 : 0;
     case 8: return remaining;
-    case 9: return 1;
+    case 9: return opener;
     case 10: return 2;
     case 11: return pushed;
     case 12: return 1;
+    case 16: return enabled && i == 3; // The app-placed palette button.
     default: g_assert_not_reached();
     }
 }
@@ -154,7 +231,7 @@ const char *burin_ui_command_text(uint32_t kind, uint32_t i) {
 
 int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32_t len) {
     switch (kind) {
-    case 1: mode = 1; selected = 0; break;
+    case 1: mode = 1; selected = 0; opener = arg ? arg : focused; break;
     case 2:
         g_assert_cmpuint(strlen(text), ==, len);
         g_free(query);
@@ -187,6 +264,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
         break;
     case 7: sequence = 0; break;
     case 8: selected = arg; break;
+    case 9: focused = arg; break;
     default: g_assert_not_reached();
     }
     return 1;
@@ -201,16 +279,29 @@ static void press(GtkWidget *window, guint key, guint state) {
 
 static void test_commands(void) {
     enabled = TRUE;
+    // This palette button belongs to the app.
+    elements[8] = (BurinElement){ .role = BURIN_SUBMIT, .text = "Commands", .id = 3 };
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *root = burin_component_view(NULL);
     gtk_container_add(GTK_CONTAINER(window), root);
     gtk_widget_show_all(window);
     resize(window, 900);
-    GtkWidget *launcher = child(root, 1);
-    GtkWidget *toast = child(root, 3);
-    GtkWidget *row = child(content(child(root, 2)), 0);
+    GList *chrome = gtk_container_get_children(GTK_CONTAINER(root));
+    g_assert_cmpuint(g_list_length(chrome), ==, 3);
+    g_list_free(chrome);
+    g_assert_true(GTK_IS_LABEL(child(root, 0)));
+    g_assert_false(gtk_widget_get_visible(child(root, 0)));
+    GtkWidget *pane = child(root, 1);
+    GtkWidget *toast = child(root, 2);
+    g_assert_true(GTK_IS_SCROLLED_WINDOW(pane));
+    g_assert_false(gtk_widget_get_visible(toast));
+    GtkWidget *row = child(content(pane), 0);
     GtkWidget *button = child(content(child(row, 0)), 0);
-    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(content(child(row, 1)), 0), 1)));
+    GtkWidget *left = content(child(row, 1));
+    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(left, 0), 1)));
+    GtkWidget *palette = child(left, 1);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(palette)), ==, "Commands");
+    g_assert_cmpuint(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(palette), "burin-id")), ==, 3);
     gtk_widget_grab_focus(editor);
     GdkEventKey event = { .type = GDK_KEY_PRESS, .keyval = GDK_KEY_k,
                           .hardware_keycode = 45, .state = GDK_CONTROL_MASK };
@@ -221,11 +312,14 @@ static void test_commands(void) {
     }
     g_assert_cmpuint(key_events, ==, 1);
     g_assert_cmpuint(last_key, ==, (4096 | 512 | 'k'));
+    g_assert_cmpuint(opener, ==, 1);
     GtkWidget *entry = gtk_window_get_focus(GTK_WINDOW(window));
     g_assert_true(GTK_IS_ENTRY(entry));
+    GtkWidget *popup = gtk_widget_get_ancestor(entry, GTK_TYPE_POPOVER);
+    // The keyboard opens the palette at the focused control.
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == editor);
     gtk_entry_set_text(GTK_ENTRY(entry), "é日");
     g_assert_cmpstr(query, ==, "é日");
-    GtkWidget *popup = gtk_widget_get_ancestor(entry, GTK_TYPE_POPOVER);
     GtkWidget *box = gtk_bin_get_child(GTK_BIN(popup));
     GtkWidget *list = content(child(box, 3));
     g_assert_false(gtk_widget_get_sensitive(child(list, 1)));
@@ -236,7 +330,11 @@ static void test_commands(void) {
     resize(window, 900);
     g_assert_cmpuint(mode, ==, 0);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
-    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_button_clicked(GTK_BUTTON(palette));
+    g_assert_cmpuint(mode, ==, 1);
+    g_assert_cmpuint(opener, ==, 3);
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == palette);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
     gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(child(list, 2)));
     g_assert_cmpuint(selected, ==, 2);
     gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(child(list, 0)));
@@ -246,24 +344,406 @@ static void test_commands(void) {
     guint prior = activations;
     press(window, GDK_KEY_Return, 0);
     g_assert_cmpuint(activations, ==, prior + 1);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
     g_assert_true(gtk_widget_get_visible(toast));
     g_assert_cmpint(atk_object_get_role(gtk_widget_get_accessible(child(toast, 0))), ==, ATK_ROLE_ALERT);
     resize(window, 900);
     resize(window, 900);
     g_assert_false(gtk_widget_get_visible(toast));
-    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_button_clicked(GTK_BUTTON(palette));
     press(window, GDK_KEY_Down, 0);
     press(window, GDK_KEY_Return, 0);
     gtk_button_clicked(GTK_BUTTON(child(toast, 2)));
     g_assert_false(gtk_widget_get_visible(toast));
-    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_button_clicked(GTK_BUTTON(palette));
+    press(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    gtk_widget_grab_focus(editor);
+    press(window, GDK_KEY_k, GDK_CONTROL_MASK);
+    g_assert_cmpuint(opener, ==, 1);
     press(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    // A refused draft stays put. The palette button still opens, while the
+    // link and the command that targets it remain blocked until corrected.
+    GtkTextBuffer *draft = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    char *overlong = g_strnfill(4097, 'x');
+    gtk_text_buffer_set_text(draft, overlong, -1);
+    GtkWidget *message = child(root, 0);
+    g_assert_true(gtk_widget_get_visible(message));
+    GtkWidget *link = child(content(child(row, 0)), 0);
+    prior = activations;
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(activations, ==, prior);
+    gtk_button_clicked(GTK_BUTTON(palette));
+    g_assert_cmpuint(mode, ==, 1);
+    g_assert_cmpuint(opener, ==, 3);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
+    g_assert_true(gtk_widget_get_visible(message));
+    press(window, GDK_KEY_Down, 0);
+    press(window, GDK_KEY_Return, 0);
+    g_assert_cmpuint(activations, ==, prior);
+    g_assert_cmpuint(mode, ==, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    gtk_button_clicked(GTK_BUTTON(palette));
+    press(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    resize(window, 700);
+    g_assert_true(gtk_bin_get_child(GTK_BIN(child(child(left, 0), 1))) == editor);
+    g_assert_true(gtk_widget_get_visible(message));
+    GtkTextIter from, to;
+    gtk_text_buffer_get_bounds(draft, &from, &to);
+    char *kept = gtk_text_buffer_get_text(draft, &from, &to, TRUE);
+    g_assert_cmpstr(kept, ==, overlong);
+    g_free(kept);
+    g_free(overlong);
+    gtk_text_buffer_set_text(draft, "draft", -1);
+    g_assert_false(gtk_widget_get_visible(message));
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(activations, ==, prior + 1);
     gtk_widget_destroy(window);
     g_free(query);
 }
 
+static GtkWidget *note(GtkWidget *root) {
+    GtkWidget *group = child(content(child(root, 1)), 0);
+    return gtk_bin_get_child(GTK_BIN(child(child(group, 0), 1)));
+}
+
+static void compose(GtkWidget *editor, const char *preedit) {
+    g_signal_emit_by_name(editor, "preedit-changed", preedit);
+}
+
+static void assert_note(GtkWidget *window, GtkWidget *editor, const char *text) {
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    GtkTextIter start, end;
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    char *kept = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
+    g_assert_cmpstr(kept, ==, text);
+    g_assert_cmpstr(draft, ==, text);
+    g_free(kept);
+}
+
+// An input method may keep text unconfirmed across a breakpoint. Keep that
+// editor until the composition settles, then project only the latest width.
+static void test_composition(void) {
+    crossing = TRUE;
+    enabled = FALSE;
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 900);
+    g_assert_cmpint(model_width, ==, 900);
+    guint mounted = width_calls;
+    GtkWidget *editor = note(root);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    gtk_widget_grab_focus(editor);
+    gtk_text_buffer_set_text(buffer, "draft", -1);
+
+    // Ordinary composition without a resize never projects again.
+    compose(editor, "か");
+    gtk_text_buffer_insert_at_cursor(buffer, "か", -1);
+    compose(editor, "");
+    resize(window, 900);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted);
+    assert_note(window, editor, "draftか");
+
+    // Completion: commit arrives before the preedit ends.
+    compose(editor, "に");
+    resize(window, 700);
+    resize(window, 500);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted);
+    g_assert_cmpint(model_width, ==, 900);
+    assert_note(window, editor, "draftか");
+    gtk_text_buffer_insert_at_cursor(buffer, "日", -1);
+    compose(editor, "");
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 1);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_true(GTK_IS_TEXT_VIEW(note(root)) && note(root) != editor);
+    editor = note(root);
+    buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    assert_note(window, editor, "draftか日");
+
+    // Cancel: the preedit ends without a commit, and only the last width applies.
+    compose(editor, "ね");
+    resize(window, 900);
+    resize(window, 650);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted + 1);
+    compose(editor, "");
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 2);
+    g_assert_cmpint(model_width, ==, 650);
+    g_assert_true(note(root) != editor);
+    editor = note(root);
+    buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    assert_note(window, editor, "draftか日");
+
+    // A width that returns before the preedit ends needs no projection.
+    compose(editor, "a");
+    resize(window, 500);
+    resize(window, 650);
+    compose(editor, "");
+    resize(window, 650);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted + 2);
+
+    // Moving focus also settles the composition without another resize.
+    compose(editor, "b");
+    resize(window, 500);
+    g_assert_true(note(root) == editor);
+    GtkWidget *link = child(child(content(child(root, 1)), 0), 1);
+    gtk_widget_grab_focus(link);
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 3);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_true(note(root) != editor);
+    editor = note(root);
+    g_assert_cmpstr(draft, ==, "draftか日");
+
+    // The owner can go away with a retry queued.
+    gtk_widget_grab_focus(editor);
+    compose(editor, "c");
+    resize(window, 900);
+    compose(editor, "");
+    gtk_widget_destroy(window);
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 3);
+    crossing = FALSE;
+    g_clear_pointer(&draft, g_free);
+}
+
+static void pump(void) {
+    while (gtk_events_pending()) gtk_main_iteration();
+}
+
+static guint links(GtkWidget *root) {
+    GList *list = gtk_container_get_children(GTK_CONTAINER(child(content(child(root, 1)), 0)));
+    guint n = 0;
+    for (GList *p = list; p; p = p->next) n += GTK_IS_BUTTON(p->data);
+    g_list_free(list);
+    return n;
+}
+
+static void type(GtkWidget *editor, guint keyval) {
+    GdkEvent *event = gdk_event_new(GDK_KEY_PRESS);
+    event->key.window = g_object_ref(gtk_widget_get_window(editor));
+    event->key.keyval = keyval;
+    gdk_event_set_device(event, gdk_seat_get_keyboard(
+        gdk_display_get_default_seat(gtk_widget_get_display(editor))));
+    g_assert_true(gtk_widget_event(editor, event));
+    gdk_event_free(event);
+}
+
+static void assert_range(GtkTextBuffer *buffer, int from, int to) {
+    GtkTextIter start, end;
+    gtk_text_buffer_get_selection_bounds(buffer, &start, &end);
+    g_assert_cmpint(gtk_text_iter_get_offset(&start), ==, from);
+    g_assert_cmpint(gtk_text_iter_get_offset(&end), ==, to);
+}
+
+static void set_range(GtkTextBuffer *buffer, int from, int to) {
+    GtkTextIter start, end;
+    gtk_text_buffer_get_iter_at_offset(buffer, &start, from);
+    gtk_text_buffer_get_iter_at_offset(buffer, &end, to);
+    gtk_text_buffer_select_range(buffer, &start, &end);
+}
+
+static void cut(GtkTextBuffer *buffer, int from, int to) {
+    set_range(buffer, from, to);
+    g_assert_true(gtk_text_buffer_delete_selection(buffer, TRUE, TRUE));
+}
+
+static guint signalled;
+static void held(GtkTextBuffer *buffer, gpointer data) {
+    (void)buffer;
+    (void)data;
+    // Nothing projects while the edit is still being delivered.
+    g_assert_cmpint(model_width, ==, 900);
+    signalled++;
+}
+
+// The model can refuse a narrower width for capacity and keep the mounted
+// tree. A later shorter edit can make room, so the host tries that width
+// once more without another resize.
+static void test_capacity(void) {
+    crossing = TRUE;
+    enabled = FALSE;
+    room = 12;
+    g_free(draft);
+    draft = g_strdup("0123456789");
+    secret = g_strdup("abcdef");
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 900);
+    g_assert_cmpint(model_width, ==, 900);
+    GtkWidget *editor = note(root);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    GtkWidget *row = child(content(child(root, 1)), 0);
+    GtkWidget *key = child(child(row, 1), 1);
+    g_assert_true(GTK_IS_ENTRY(key));
+    gtk_widget_grab_focus(editor);
+    guint calls = width_calls;
+
+    // A refused width keeps the tree, and growing text never measures again.
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 1);
+    g_assert_cmpint(model_width, ==, 900);
+    g_assert_cmpuint(links(root), ==, 1);
+    gtk_text_buffer_insert_at_cursor(buffer, "x", -1);
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 1);
+    assert_note(window, editor, "0123456789x");
+    // Trimming a refused edit only shrinks text the model never accepted.
+    char *overlong = g_strnfill(4096, 'y');
+    gtk_text_buffer_insert_at_cursor(buffer, overlong, -1);
+    g_free(overlong);
+    g_assert_true(gtk_widget_get_visible(child(root, 0)));
+    cut(buffer, 12, 4107);
+    g_assert_false(gtk_widget_get_visible(child(root, 0)));
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 1);
+    assert_note(window, editor, "0123456789xy");
+    cut(buffer, 11, 12);
+
+    // A shorter edit that still does not fit tries the width only once.
+    gulong probe = g_signal_connect_after(buffer, "changed", G_CALLBACK(held), NULL);
+    cut(buffer, 10, 11);
+    pump();
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 2);
+    g_assert_cmpint(model_width, ==, 900);
+    assert_note(window, editor, "0123456789");
+
+    // An edit that makes room converges at the width still allocated.
+    cut(buffer, 4, 10);
+    set_range(buffer, 1, 3);
+    g_assert_cmpuint(signalled, ==, 2);
+    g_assert_cmpuint(width_calls, ==, calls + 2);
+    pump();
+    g_assert_cmpuint(width_calls, ==, calls + 3);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_cmpuint(links(root), ==, 0);
+    g_assert_true(note(root) == editor);
+    assert_range(buffer, 1, 3);
+    assert_note(window, editor, "0123");
+    g_signal_handler_disconnect(buffer, probe);
+
+    // Accepted widths never measure on typing, even when the text shrinks.
+    resize(window, 900);
+    g_assert_cmpuint(width_calls, ==, calls + 4);
+    g_assert_cmpuint(links(root), ==, 1);
+    resize(window, 700);
+    g_assert_cmpuint(width_calls, ==, calls + 5);
+    gtk_text_buffer_set_text(buffer, "0123456789", -1);
+    cut(buffer, 8, 10);
+    resize(window, 700);
+    g_assert_cmpuint(width_calls, ==, calls + 5);
+    g_assert_true(note(root) == editor);
+
+    // Text can shrink under a real composition, as when an input method
+    // deletes surrounding text. The width waits until the commit settles.
+    gtk_text_buffer_set_text(buffer, "0123456789", -1);
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 6);
+    g_assert_cmpint(model_width, ==, 700);
+    type(editor, GDK_KEY_dead_acute);
+    g_assert_true(g_object_get_data(G_OBJECT(editor), "burin-composing"));
+    GtkTextIter start, end;
+    gtk_text_buffer_get_iter_at_offset(buffer, &start, 4);
+    gtk_text_buffer_get_end_iter(buffer, &end);
+    gtk_text_buffer_delete(buffer, &start, &end);
+    pump();
+    resize(window, 500);
+    assert_note(window, editor, "0123");
+    g_assert_true(g_object_get_data(G_OBJECT(editor), "burin-composing"));
+    g_assert_cmpuint(width_calls, ==, calls + 6);
+    g_assert_cmpuint(links(root), ==, 1);
+    type(editor, GDK_KEY_e);
+    g_assert_false(g_object_get_data(G_OBJECT(editor), "burin-composing"));
+    pump();
+    g_assert_cmpuint(width_calls, ==, calls + 7);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_cmpuint(links(root), ==, 0);
+    g_assert_true(note(root) == editor);
+    assert_note(window, editor, "0123é");
+    assert_range(buffer, 5, 5);
+
+    // A secure field edit makes room without any reallocation.
+    resize(window, 900);
+    gtk_text_buffer_set_text(buffer, "0123456789", -1);
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 9);
+    g_assert_cmpint(model_width, ==, 900);
+    gtk_entry_set_text(GTK_ENTRY(key), "ab");
+    pump();
+    g_assert_cmpuint(width_calls, ==, calls + 10);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_cmpuint(links(root), ==, 0);
+    g_assert_true(child(child(row, 1), 1) == key && note(root) == editor);
+    g_assert_cmpstr(secret, ==, "ab");
+    assert_note(window, editor, "0123456789");
+
+    // Destruction cancels a retry that has not run yet.
+    resize(window, 900);
+    gtk_text_buffer_set_text(buffer, "0123456789xyz", -1);
+    resize(window, 500);
+    g_assert_cmpuint(width_calls, ==, calls + 12);
+    cut(buffer, 10, 13);
+    gtk_widget_destroy(window);
+    pump();
+    g_assert_cmpuint(width_calls, ==, calls + 12);
+    room = 0;
+    crossing = FALSE;
+    g_clear_pointer(&draft, g_free);
+    g_clear_pointer(&secret, g_free);
+}
+
+// A link activates at the allocated width even when the model refused it for
+// the source page, so a destination that fits there can mount.
+static void test_navigation_width(void) {
+    crossing = TRUE;
+    enabled = FALSE;
+    room = 12;
+    draft = g_strdup("0123456789xyz");
+    secret = g_strdup("ab");
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 900);
+    resize(window, 500);
+    g_assert_cmpint(model_width, ==, 900);
+    g_assert_cmpint(gtk_widget_get_allocated_width(root), ==, 500);
+    GtkWidget *editor = note(root), *link = NULL;
+    GList *list = gtk_container_get_children(GTK_CONTAINER(child(content(child(root, 1)), 0)));
+    for (GList *p = list; p; p = p->next) if (GTK_IS_BUTTON(p->data)) link = p->data;
+    g_list_free(list);
+    g_assert_nonnull(link);
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(navigations, ==, 1);
+    g_assert_cmpfloat(navigated_at, ==, 500);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_cmpuint(links(root), ==, 0);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpstr(draft, ==, "0123456789xyz");
+    gtk_widget_destroy(window);
+    pump();
+    room = 0;
+    crossing = FALSE;
+    g_clear_pointer(&draft, g_free);
+    g_clear_pointer(&secret, g_free);
+}
+
 int main(int argc, char **argv) {
+    // Compose sequences come from the built-in input method.
+    g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE);
     gtk_init(&argc, &argv);
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *root = burin_component_view(NULL);
@@ -331,5 +811,8 @@ int main(int argc, char **argv) {
     g_assert_cmpint(gtk_widget_get_allocated_height(row), ==, 400);
     gtk_widget_destroy(window);
     test_commands();
+    test_composition();
+    test_capacity();
+    test_navigation_width();
     return 0;
 }

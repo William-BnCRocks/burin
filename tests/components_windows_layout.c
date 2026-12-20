@@ -5,7 +5,9 @@
 #include <windows.h>
 #undef NDEBUG
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include "burin_components.h"
 #include "../hosts/windows/burin_windows_fonts.h"
 
@@ -13,7 +15,11 @@
 typedef void (*Effect)(void *, int, const char *, const char *);
 HWND burin_components_create(HWND, Effect, void *);
 #endif
-static int changed, horizontal, vertical, wide_row;
+static int changed, horizontal, vertical, wide_row, builds;
+static unsigned commands_enabled, palettes, hidden_palette;
+// The field model holds at most 15 UTF-8 bytes and keeps its value on rejection.
+static char field[16];
+static unsigned rejected_edits;
 static BurinElement tree[32];
 static BurinLayout specs[32];
 static unsigned count;
@@ -24,6 +30,17 @@ const char *burin_ui_font_family(const BurinElement *element) {
     return NULL;
 }
 
+// Moves the view once from inside the next model call of the chosen kind:
+// a projection, or an edit made during an editor's own message.
+static HWND resize_view;
+static int resize_cx, resize_cy, resize_in_build;
+static void resize_hook(int in_build) {
+    if (!resize_view || resize_in_build != in_build) return;
+    HWND h = resize_view;
+    resize_view = NULL;
+    MoveWindow(h, 0, 0, resize_cx, resize_cy, TRUE);
+}
+
 static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned height) {
     tree[count] = (BurinElement){.role=role, .id=id, .text=text, .value="",
         .font_size=14, .weight=400, .min_height=height};
@@ -31,10 +48,29 @@ static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned h
     return &specs[count++];
 }
 
+// Widths below 600 fit only while the field holds at most narrow_room bytes.
+// By default every width fits and the visible tree never changes.
+static unsigned narrow_room = sizeof field, width_requests;
+static float model_width;
+int burin_ui_set_viewport_width(float width) {
+    width_requests++;
+    if (width == model_width) return 0;
+    BOOL narrow = width < 600;
+    if (narrow && strlen(field) > narrow_room) return 0;
+    BOOL dirty = narrow_room < sizeof field && narrow != (model_width < 600);
+    model_width = width;
+    return dirty;
+}
+float burin_ui_viewport_width(void) { return model_width; }
+
 const BurinElement *burin_ui_elements(uint32_t *n) {
+    resize_hook(1);
     count = 0;
+    builds++;
     add(BURIN_APP, 0, "", 0);
     add(BURIN_PAGE, 0, "", 0);
+    // Command triggers are ordinary app controls with app-chosen IDs.
+    if (commands_enabled && palettes) add(BURIN_SUBMIT, 7, "Commands", 32);
     if (wide_row) {
         *add(BURIN_ROW, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=13, .height=80};
         *add(BURIN_LINK, 5, "First", 120) = (BurinLayout){.tracked=1, .fixed=300};
@@ -59,12 +95,14 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
     add(BURIN_SUBMIT, 2, changed ? "Updated" : "Change", 60);
     add(BURIN_TEXT, 0, "Overflow", 450);
     add(BURIN_LINK, 3, "Last", 48);
+    if (commands_enabled && palettes > 1) add(BURIN_SUBMIT, 8, "Commands", 32);
     add(BURIN_END, 0, "", 0);
     *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .tracked=1, .weight=2, .min_size=150};
     add(BURIN_TITLE, 0, "Natural", 40)->tracked = 1;
     *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=12,
         .tracked=1, .weight=1, .max_size=500};
     add(BURIN_TEXTAREA, 4, "Edit", 120);
+    tree[count-1].value = field;
     add(BURIN_TEXT, 0, "Tail", 600);
     add(BURIN_END, 0, "", 0);
     add(BURIN_END, 0, "", 0);
@@ -98,8 +136,54 @@ int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) 
     return 1;
 }
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
-int burin_ui_edit(uint32_t id, const char *s, uint32_t n) { (void)id; (void)s; (void)n; return 1; }
-int burin_ui_activate(uint32_t id) { assert(id == 2); changed++; return 1; }
+int burin_ui_edit(uint32_t id, const char *s, uint32_t n) {
+    assert(id == 4);
+    resize_hook(0);
+    if (n >= sizeof field) {
+        rejected_edits++;
+        return 0;
+    }
+    memcpy(field, s, n);
+    field[n] = 0;
+    return 1;
+}
+int burin_ui_command_event(uint32_t, uint32_t, const char *, uint32_t);
+// Mirrors command_get(16, id): only a palette button in the current visible tree.
+static int palette_button(uint32_t id) {
+    if (!id || id == hidden_palette) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (tree[i].role == BURIN_SUBMIT && tree[i].id == id) return id == 7 || id == 8;
+    return 0;
+}
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
+    (void)submit_id;
+    (void)editor_id;
+    return 0;
+}
+int burin_ui_activate(uint32_t id) {
+    if (id == 7 || id == 8) {
+        assert(palette_button(id));
+        // Zig opens commands itself and tells the host to refresh only.
+        assert(commands_enabled && burin_ui_command_event(1, id, "", 0) == 1);
+        return 4;
+    }
+    assert(id == 2);
+    changed++;
+    return 1;
+}
+// Link 3 opens a page that fits at any width and link 1 one that never fits.
+// The destination is measured at the supplied width, then page and width
+// commit together. Anything else keeps the ordinary activation.
+static unsigned navigations;
+static float navigated_at;
+int burin_ui_activate_at_width(uint32_t id, float width) {
+    if ((id != 1 && id != 3) || !(width > 0) || !isfinite(width)) return burin_ui_activate(id);
+    navigated_at = width;
+    if (id == 1) return -3;
+    navigations++;
+    model_width = width;
+    return 1;
+}
 const char *burin_ui_path(void) { return ""; }
 const char *burin_ui_body(void) { return ""; }
 static void effect(void *p, int k, const char *s, const char *b) {
@@ -162,7 +246,7 @@ static void *test_calloc(size_t n, size_t size) {
 // The same host must leave ordinary apps untouched, then mount commands for
 // a second app without application-defined windows or a special message loop.
 static unsigned native_focus = 1; // Zig last edited the field before native Tab to Change.
-static unsigned commands_enabled, mode, selected, notice, opener, action, ticks;
+static unsigned mode, selected, notice, opener, action, ticks;
 static char query[257];
 static const char *description = "Apply changes?";
 static unsigned sequence, remaining, previous_notice, previous_ms, duration = 100, dismissals;
@@ -188,6 +272,7 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     case 10: return action;
     case 11: return sequence;
     case 12: return 1;
+    case 16: return palette_button(index);
     default: assert(0); return 0;
     }
 }
@@ -256,8 +341,15 @@ static BOOL shown(HWND h) {
     return h && (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE);
 }
 
+static unsigned buttons(HWND view, LPCWSTR text) {
+    unsigned n = 0;
+    for (HWND h = FindWindowExW(view, NULL, L"BUTTON", text); h; h = FindWindowExW(view, h, L"BUTTON", text)) ++n;
+    return n;
+}
+
 static void test_commands(HWND parent) {
     commands_enabled = 1;
+    palettes = 2;
     wide_row = changed = 0;
     HWND view = burin_components_create(parent, effect, NULL);
     assert(view);
@@ -266,7 +358,10 @@ static void test_commands(HWND parent) {
     while (editor && !shown(editor)) editor = FindWindowExW(view, editor, L"EDIT", NULL);
     HWND change_button = FindWindowExW(view, NULL, L"BUTTON", L"Change");
     HWND launcher = FindWindowExW(view, NULL, L"BUTTON", L"Commands");
-    assert(editor && change_button && launcher && shown(launcher));
+    HWND other = FindWindowExW(view, launcher, L"BUTTON", L"Commands");
+    assert(editor && change_button && launcher && shown(launcher) && other);
+    // No host launcher or reserved bar. The app's first control starts at the top.
+    assert(buttons(view, L"Commands") == 2 && bounds(view, launcher).top == 0);
     SetFocus(editor);
     BYTE keys[256], ctrl[256] = {0};
     GetKeyboardState(keys);
@@ -347,7 +442,23 @@ static void test_commands(HWND parent) {
     assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 0);
     SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(!mode && GetFocus() == change_button && !shown(input));
+    int built = builds;
+    SetFocus(other);
+    SendMessageW(other, BM_CLICK, 0, 0);
+    assert(mode == 1 && opener == 8 && builds == built && GetFocus() == input && shown(list));
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == other && !changed);
+    // Typing in the editor must not leave an opener for a later button.
+    SetFocus(editor);
+    SendMessageW(editor, WM_KEYDOWN, 'A', 0);
+    SendMessageW(editor, WM_KEYUP, 'A', 0);
+    SetFocus(other);
+    SendMessageW(other, BM_CLICK, 0, 0);
+    assert(mode == 1 && opener == 8 && builds == built && GetFocus() == input);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == other && !changed);
     SendMessageW(launcher, BM_CLICK, 0, 0);
+    assert(mode == 1 && opener == 7 && builds == built && GetFocus() == input);
     // Dismissal must not arm or activate the button behind the overlay.
     SendMessageW(change_button, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
     SendMessageW(change_button, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
@@ -419,7 +530,7 @@ static void test_commands(HWND parent) {
     SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
     RECT long_body = bounds(view, body);
-    assert(long_body.bottom-long_body.top == (DP(400)-DP(32))/3);
+    assert(long_body.bottom-long_body.top == DP(400)/3);
     assert(short_body.bottom-short_body.top < long_body.bottom-long_body.top);
     BYTE shift[256] = {0};
     shift[VK_SHIFT] = 0x80;
@@ -433,7 +544,8 @@ static void test_commands(HWND parent) {
     assert(GetFocus() == list);
     LPARAM enter = MAKELPARAM(1, 0x1c), repeat = enter | (1L << 30);
     SendMessageW(list, WM_KEYDOWN, VK_RETURN, enter);
-    assert(!mode && changed == 1 && GetFocus() == editor && notice);
+    assert(!mode && changed == 1 && GetFocus() == launcher && notice);
+    SetFocus(editor);
     int length = GetWindowTextLengthW(editor);
     SendMessageW(editor, WM_KEYDOWN, VK_RETURN, repeat);
     SendMessageW(editor, WM_CHAR, VK_RETURN, repeat);
@@ -513,13 +625,290 @@ static void test_commands(HWND parent) {
     assert(notice && shown(toast));
     notice = remaining = 0;
     fail_sizes = 1;
+    int sized = failed_sizes;
     SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Updated"), BM_CLICK, 0, 0);
-    assert(reported == 2 && failed_sizes == 2 && !shown(toast) && !shown(dismiss));
+    assert(reported == 2 && failed_sizes == sized + 1 && !shown(toast) && !shown(dismiss));
     fail_sizes = 0;
 #endif
     DestroyWindow(view);
+
+    // Commands stay keyboard-reachable with no trigger placed anywhere.
+    palettes = 0;
+    mode = notice = remaining = 0;
+    view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    assert(!buttons(view, L"Commands"));
+    change_button = FindWindowExW(view, NULL, L"BUTTON", L"Updated");
+    assert(change_button);
+    SetKeyboardState(ctrl);
+    SetFocus(change_button);
+    SendMessageW(change_button, WM_KEYDOWN, 'K', 0);
+    SetKeyboardState(keys);
+    input = GetFocus();
+    list = FindWindowExW(view, NULL, L"LISTBOX", NULL);
+    assert(mode == 1 && opener == 2 && shown(list) && input != change_button);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == change_button);
+    // Without any opener the view anchors the popup and takes focus back.
+    SetFocus(view);
+    SetKeyboardState(ctrl);
+    SendMessageW(view, WM_KEYDOWN, 'K', 0);
+    SetKeyboardState(keys);
+    RECT client, popup = bounds(view, list);
+    GetClientRect(view, &client);
+    assert(mode == 1 && !opener && shown(list) && popup.top >= 0 && popup.bottom <= client.bottom);
+    SendMessageW(GetFocus(), WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == view);
+    DestroyWindow(view);
     puts("Win32 commands, search, IME, keyboard, popover, click, focus and toast passed");
 }
+
+static void pump(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+}
+
+static void replace_text(HWND editor, int start, int end, LPCWSTR text) {
+    SendMessageW(editor, EM_SETSEL, start, end);
+    SendMessageW(editor, EM_REPLACESEL, TRUE, (LPARAM)text);
+}
+
+// A width the model refused for capacity is retried once, after the message
+// loop resumes, when an accepted edit may have freed the space it lacked.
+static void test_capacity_retry(HWND parent) {
+    commands_enabled = palettes = 0;
+    wide_row = 0;
+    strcpy(field, "long value");
+    narrow_room = 5;
+    model_width = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    pump();
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    assert(editor && model_width >= 600);
+    int built = builds;
+    unsigned requests = width_requests;
+    // A narrower width that cannot fit stays refused without retrying by itself.
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    pump();
+    assert(width_requests == requests + 1 && builds == built && model_width >= 600);
+    // A longer accepted edit retries once, and the stable refusal is not retried again.
+    SetFocus(editor);
+    replace_text(editor, 10, 10, L"!");
+    assert(!strcmp(field, "long value!") && width_requests == requests + 1);
+    pump();
+    assert(width_requests == requests + 2 && builds == built && model_width >= 600);
+    pump();
+    assert(width_requests == requests + 2 && builds == built);
+    // Interim composition text measures nothing until its outcome is saved.
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    replace_text(editor, 0, -1, L"tiny");
+    pump();
+    assert(!strcmp(field, "long value!") && width_requests == requests + 2 && builds == built);
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(!strcmp(field, "tiny") && width_requests == requests + 2 && builds == built);
+    SendMessageW(editor, EM_SETSEL, 1, 3);
+    pump();
+    // The freed space admits the width without another resize, keeping the
+    // editor, its text, selection and focus.
+    assert(width_requests == requests + 3 && builds == built + 1 && model_width < 600);
+    DWORD start = 0, end = 0;
+    SendMessageW(editor, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    WCHAR text[16];
+    assert(FindWindowExW(view, NULL, L"EDIT", NULL) == editor && GetFocus() == editor);
+    assert(start == 1 && end == 3 && GetWindowTextW(editor, text, 16) == 4 && !wcscmp(text, L"tiny"));
+    // Ordinary typing at an accepted width measures nothing.
+    replace_text(editor, 4, 4, L"s");
+    pump();
+    assert(!strcmp(field, "tinys") && width_requests == requests + 3 && builds == built + 1);
+    // A resize from inside a model edit waits until the editor is idle, then
+    // offers the latest width once.
+    RECT outer;
+    assert(GetWindowRect(view, &outer));
+    resize_view = view;
+    resize_cx = DP(800);
+    resize_cy = outer.bottom - outer.top;
+    resize_in_build = 0;
+    replace_text(editor, 0, -1, L"tiny");
+    assert(!resize_view && !strcmp(field, "tiny") && IsWindow(editor));
+    assert(width_requests == requests + 3 && builds == built + 1 && model_width < 600);
+    pump();
+    assert(width_requests == requests + 4 && builds == built + 2 && model_width >= 600);
+    assert(FindWindowExW(view, NULL, L"EDIT", NULL) == editor);
+    // A resize during a projection is offered after it, once.
+    resize_view = view;
+    resize_cx = DP(500);
+    resize_in_build = 1;
+    SendMessageW(FindWindowExW(view, NULL, L"BUTTON", changed ? L"Updated" : L"Change"), BM_CLICK, 0, 0);
+    assert(!resize_view && width_requests == requests + 5 && builds == built + 3 && model_width >= 600);
+    pump();
+    assert(width_requests == requests + 6 && builds == built + 4 && model_width < 600);
+    pump();
+    assert(width_requests == requests + 6 && builds == built + 4);
+    // While a width is refused, a refused ordinary save asks for nothing. A
+    // retry consumed during composition is still owed after a refused final save.
+    SetFocus(editor);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    replace_text(editor, 0, -1, L"long value");
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    assert(width_requests == requests + 8 && builds == built + 5 && model_width >= 600);
+    unsigned rejected = rejected_edits;
+    replace_text(editor, 0, -1, L"far too long for it");
+    pump();
+    assert(rejected_edits == rejected + 1 && width_requests == requests + 8);
+    replace_text(editor, 0, -1, L"tiny");
+    assert(!strcmp(field, "tiny"));
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    pump();
+    assert(width_requests == requests + 8 && builds == built + 5);
+    replace_text(editor, 0, -1, L"far too long again");
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(rejected_edits == rejected + 2 && !strcmp(field, "tiny") && width_requests == requests + 8);
+    pump();
+    assert(width_requests == requests + 9 && builds == built + 6 && model_width < 600);
+    assert(FindWindowExW(view, NULL, L"EDIT", NULL) == editor && GetFocus() == editor);
+    WCHAR draft[32];
+    assert(GetWindowTextW(editor, draft, 32) == 18 && !wcscmp(draft, L"far too long again"));
+    pump();
+    assert(width_requests == requests + 9 && builds == built + 6);
+    // Destruction cancels a pending retry.
+    requests = width_requests;
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    replace_text(editor, 0, -1, L"long value");
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    assert(width_requests == requests + 2 && model_width >= 600);
+    replace_text(editor, 0, -1, L"tiny");
+    assert(!strcmp(field, "tiny"));
+    DestroyWindow(view);
+    pump();
+    assert(width_requests == requests + 2);
+    narrow_room = sizeof field;
+    puts("Win32 refused width converged after an edit freed capacity");
+}
+
+// A link activates at the view's usable width even when the model refused it
+// for the source page, so a destination that fits there can mount.
+static void test_navigation_width(HWND parent) {
+    commands_enabled = palettes = 0;
+    wide_row = 0;
+    strcpy(field, "long value");
+    narrow_room = 5;
+    model_width = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    pump();
+    RECT client;
+    assert(GetClientRect(view, &client));
+    float usable = client.right * 96.0f / GetDpiForWindow(view);
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    HWND last = FindWindowExW(view, NULL, L"BUTTON", L"Last");
+    assert(editor && last && model_width >= 600 && usable < 600);
+    int built = builds;
+    unsigned before = navigations;
+#ifdef BURIN_TEST_OOM
+    // A destination that does not fit there keeps the mounted tree and width.
+    int warned = reported;
+    SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Inner"), BM_CLICK, 0, 0);
+    assert(navigated_at == usable && reported == warned + 1 && navigations == before);
+    assert(builds == built && model_width >= 600 && FindWindowExW(view, NULL, L"EDIT", NULL) == editor);
+#endif
+    SendMessageW(last, BM_CLICK, 0, 0);
+    assert(navigations == before + 1 && navigated_at == usable && model_width == usable);
+    assert(builds == built + 1 && FindWindowExW(view, NULL, L"EDIT", NULL) == editor);
+    assert(!strcmp(field, "long value"));
+    DestroyWindow(view);
+    narrow_room = sizeof field;
+    puts("Win32 navigation activated at the usable width the source page refused");
+}
+
+#ifdef BURIN_TEST_OOM
+// Use the fixture's message-box recorder so that rejection stays observable
+// on unattended desktops and the test can check the real focus owner.
+static BOOL draft_is(HWND editor, LPCWSTR expected) {
+    WCHAR text[64];
+    int n = GetWindowTextW(editor, text, 64);
+    return n == (int)wcslen(expected) && !wcscmp(text, expected);
+}
+
+// An overlong draft must not block the app's own palette button, and must
+// still block every ordinary action until the person corrects it.
+static void test_rejected_draft(HWND parent) {
+    commands_enabled = 1;
+    palettes = 2;
+    wide_row = 0;
+    mode = notice = remaining = opener = action = hidden_palette = 0;
+    previous_notice = previous_ms = 0;
+    field[0] = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    while (editor && !shown(editor)) editor = FindWindowExW(view, editor, L"EDIT", NULL);
+    HWND launcher = FindWindowExW(view, NULL, L"BUTTON", L"Commands");
+    HWND other = FindWindowExW(view, launcher, L"BUTTON", L"Commands");
+    HWND ordinary = FindWindowExW(view, NULL, L"BUTTON", changed ? L"Updated" : L"Change");
+    HWND list = FindWindowExW(view, NULL, L"LISTBOX", NULL);
+    assert(editor && launcher && other && ordinary && list);
+    LPCWSTR overlong = L"far too long for the field";
+    SetFocus(editor);
+    // Type through the edit control so multiline widgets notify the host.
+    SendMessageW(editor, EM_SETSEL, 0, -1);
+    SendMessageW(editor, EM_REPLACESEL, FALSE, (LPARAM)overlong);
+    unsigned rejected = rejected_edits;
+    int warned = reported;
+    int built = builds, done = changed;
+    assert(rejected && !*field && draft_is(editor, overlong));
+
+    // An ordinary submit reports the draft and returns focus to it.
+    SendMessageW(ordinary, BM_CLICK, 0, 0);
+    assert(reported == warned+1 && changed == done && builds == built && !mode);
+    assert(GetFocus() == editor && draft_is(editor, overlong) && !*field);
+
+    // The app's palette button opens commands and leaves the draft as typed.
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    HWND input = GetFocus();
+    assert(mode == 1 && opener == 7 && reported == warned+1 && builds == built);
+    assert(input && input != editor && shown(list) && draft_is(editor, overlong) && !*field);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == launcher && draft_is(editor, overlong));
+
+    // A command still runs its target through the ordinary rejected-edit check.
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(!mode && reported == warned+2 && changed == done && builds == built);
+    assert(GetFocus() == editor && draft_is(editor, overlong) && !*field);
+    notice = remaining = previous_notice = previous_ms = 0;
+    SendMessageW(view, WM_TIMER, 1, 0);
+
+    // A trigger the current tree no longer shows is not a palette button.
+    hidden_palette = 8;
+    SendMessageW(other, BM_CLICK, 0, 0);
+    assert(!mode && reported == warned+3 && GetFocus() == editor && draft_is(editor, overlong));
+    hidden_palette = 0;
+
+    // Live composition still defers every activation, palette included.
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    assert(!mode && reported == warned+3 && GetFocus() == editor && draft_is(editor, overlong));
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(rejected_edits > rejected && !*field && draft_is(editor, overlong));
+
+    // Once corrected, the same ordinary action proceeds and keeps the text.
+    SendMessageW(editor, EM_SETSEL, 0, -1);
+    SendMessageW(editor, EM_REPLACESEL, FALSE, (LPARAM)L"short");
+    assert(!strcmp(field, "short"));
+    SendMessageW(ordinary, BM_CLICK, 0, 0);
+    assert(changed == done+1 && builds == built+1 && reported == warned+3 && !mode);
+    assert(IsWindow(editor) && shown(editor) && draft_is(editor, L"short"));
+    DestroyWindow(view);
+    puts("Win32 rejected draft kept its text, opened the palette and blocked ordinary actions");
+}
+#endif
 
 int main(void) {
     HWND parent = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -585,8 +974,17 @@ int main(void) {
     assert(failed_sizes == 1 && reported == 1);
     View *failed = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
     assert(failed && !failed->items && !failed->tracks && !failed->sizes && !failed->page && !failed->count);
+    // An ordinary resize in the same band retries the failed build once,
+    // reporting nothing new, and recovers once memory is available.
+    int retried = builds;
+    MoveWindow(view, 0, 0, DP(790), DP(400), TRUE);
+    assert(failed->stale && !failed->count && failed_sizes == 2 && reported == 1 && builds == retried + 1);
     fail_sizes = 0;
-    puts("Win32 failed sizes allocation cleared all projection storage");
+    MoveWindow(view, 0, 0, DP(780), DP(400), TRUE);
+    assert(!failed->stale && failed->count && failed_sizes == 2 && reported == 1 && builds == retried + 2);
+    inner = FindWindowExW(view, NULL, L"BUTTON", L"Inner");
+    assert(inner && shown(inner) && shown(FindWindowExW(view, NULL, L"EDIT", NULL)));
+    puts("Win32 failed sizes allocation cleared all projection storage and recovered");
 #endif
     DestroyWindow(view);
 
@@ -618,6 +1016,11 @@ int main(void) {
     assert(GetFocus() == first && bounds(view, first).left == 0);
     DestroyWindow(view);
     test_commands(parent);
+    test_capacity_retry(parent);
+    test_navigation_width(parent);
+#ifdef BURIN_TEST_OOM
+    test_rejected_draft(parent);
+#endif
     DestroyWindow(parent);
     puts("Win32 layout, scrolling, clipping and partial projection passed");
     return 0;

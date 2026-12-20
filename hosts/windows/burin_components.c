@@ -37,8 +37,8 @@ typedef struct {
     BOOL composing, dirty;
 } Item;
 
-enum { Launcher, Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
-enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1 };
+enum { Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
+enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1, RETRY_WIDTH = WM_USER + 1 };
 typedef struct {
     HWND widget[CommandCount];
     WNDPROC proc[CommandCount];
@@ -49,9 +49,15 @@ typedef struct {
     BYTE handled[512];
 } Commands;
 
+// The text of a refused or composing edit whose editor the viewport hid.
+// Every draft belongs to the page in View.draft_page.
+typedef struct {
+    uint32_t id;
+    WCHAR *text;
+} Draft;
+
 typedef struct {
     Commands commands;
-    int bar;
     HWND window;
     BurinEffect effect;
     void *context;
@@ -62,8 +68,20 @@ typedef struct {
     WCHAR *page;
     unsigned active;
     int dpi, offset, wheel, width, height;
-    BOOL building, restoring;
+    // Stale when the model's width changed but its projection was not built.
+    // Refused when the model kept its width, and a retry is posted after an
+    // accepted edit that may have freed the capacity it lacked. Deferred when
+    // the latest width still waits for a busy editor or a running update.
+    BOOL building, restoring, updating, stale, refused, retry, deferred;
+    float offered;
     HWND editor, next_focus;
+    // The editor whose native message or save is running, and whether it changed.
+    // An editor whose composition ended while a projection was being built.
+    HWND editing, ended;
+    BOOL changed;
+    Draft *drafts;
+    unsigned draft_count;
+    WCHAR *draft_page;
 } View;
 
 static BOOL command_press(View *, UINT);
@@ -124,31 +142,60 @@ static void copy_font_family(const char *family, WCHAR out[LF_FACESIZE]) {
     out[n] = 0;
 }
 
-static BOOL save_edit(Item *it) {
-    if (!it->dirty) return TRUE;
-    HWND h = it->control;
+static WCHAR *control_text(HWND h) {
     SetLastError(0);
     int len = GetWindowTextLengthW(h);
-    if ((!len && GetLastError()) || len == INT_MAX) return FALSE;
+    if ((!len && GetLastError()) || len == INT_MAX) return NULL;
     WCHAR *w = calloc((size_t)len + 1, sizeof *w);
-    if (!w || (len && GetWindowTextW(h, w, len+1) != len)) {
+    if (w && len && GetWindowTextW(h, w, len+1) != len) {
         free(w);
-        return FALSE;
+        return NULL;
     }
-    int n = 0;
+    return w;
+}
+
+// A rebuild could tear down an editor that is composing or still running its
+// own message or save, so a new width waits until it is idle.
+static BOOL editor_busy(View *v) {
+    if (v->editing) return TRUE;
+    for (unsigned i = 0; i < v->count; ++i)
+        if (v->items[i].composing) return TRUE;
+    return FALSE;
+}
+
+// Offer the width again once the message loop resumes, at most once queued.
+static void request_width(View *v) {
+    if (!v->retry && !v->building) v->retry = PostMessageW(v->window, RETRY_WIDTH, 0, 0);
+}
+
+static BOOL save_edit(Item *it) {
+    if (!it->dirty) return TRUE;
+    WCHAR *w = control_text(it->control);
+    if (!w) return FALSE;
+    int len = (int)wcslen(w), n = 0;
     for (int i = 0; i < len; ++i)
         if (w[i] != '\r' || w[i+1] != '\n') w[n++] = w[i];
     w[n] = 0;
     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, NULL, 0, NULL, NULL);
     char *str = bytes ? malloc(bytes) : NULL;
+    // A resize from inside the model call waits, so this item stays alive.
+    View *v = (View *)GetWindowLongPtrW(GetParent(it->control), GWLP_USERDATA);
+    HWND prior = v ? v->editing : NULL;
+    if (v) v->editing = it->control;
     if (str && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, str, bytes, NULL, NULL)
             && burin_ui_edit(it->s.id, str, bytes-1)) it->dirty = FALSE;
+    if (v) {
+        v->editing = prior;
+        // An accepted edit may have freed the capacity a refused width lacked.
+        if ((v->refused && !it->dirty) || (v->deferred && !editor_busy(v))) request_width(v);
+    }
     free(str);
     free(w);
     return !it->dirty;
 }
 
 static BOOL route(View *v, unsigned index, UINT msg, WPARAM wp, LPARAM lp);
+static Item *current_item(View *, HWND);
 
 static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Item *it = (Item *)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -174,15 +221,107 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     if (editor && msg == WM_IME_STARTCOMPOSITION) it->composing = TRUE;
+    // One native operation can report several changes, such as the empty text
+    // between deleting a selection and inserting its replacement. Save only
+    // the outcome, once the outermost message to this editor returns.
+    HWND parent = GetParent(h), prior = view ? view->editing : NULL;
+    BOOL prior_changed = view && view->changed;
+    if (view && editor) {
+        view->editing = h;
+        view->changed = FALSE;
+    }
     LRESULT result = CallWindowProcW(it->control_proc, h, msg, wp, lp);
     if (!editor && msg == WM_GETDLGCODE && (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT))
         return result | DLGC_WANTARROWS;
-    if (editor && msg == WM_IME_ENDCOMPOSITION && (Item *)GetWindowLongPtrW(h, GWLP_USERDATA) == it) {
-        it->composing = FALSE;
-        it->dirty = TRUE;
-        save_edit(it);
-    }
+    // The message may have moved the editor to a new projection or destroyed
+    // it or the view. Resolve it again, only through the same live view.
+    if (!view || !editor || !IsWindow(parent) || (View *)GetWindowLongPtrW(parent, GWLP_USERDATA) != view)
+        return result;
+    BOOL changed = view->changed;
+    Item *now = current_item(view, h);
+    if (now && (now->control != h || now->s.role != BURIN_TEXTAREA)) now = NULL;
+    if (now && msg == WM_IME_ENDCOMPOSITION) {
+        now->composing = FALSE;
+        now->dirty = changed = TRUE;
+    } else if (msg == WM_IME_ENDCOMPOSITION && view->building) view->ended = h;
+    view->editing = prior;
+    view->changed = prior == h ? prior_changed || changed : prior_changed;
+    if (now && changed && prior != h && !now->composing) save_edit(now);
+    if (view->deferred && !editor_busy(view)) request_width(view);
     return result;
+}
+
+// Drafts may come from secure fields. Erase them before release.
+static void forget(WCHAR *text) {
+    if (text) SecureZeroMemory(text, wcslen(text) * sizeof *text);
+    free(text);
+}
+
+// The view owns its drafts and their page, never a copy of the View.
+static void drop_draft(View *v, unsigned i) {
+    forget(v->drafts[i].text);
+    v->drafts[i] = v->drafts[--v->draft_count];
+    if (!v->draft_count) {
+        free(v->draft_page);
+        v->draft_page = NULL;
+    }
+}
+
+static void drop_drafts(View *v) {
+    while (v->draft_count) drop_draft(v, 0);
+    free(v->drafts);
+    free(v->draft_page);
+    v->drafts = NULL;
+    v->draft_page = NULL;
+}
+
+// Copy every unsaved edit before a projection can retire its editor. If any
+// copy fails, the caller keeps the current view so that no draft is lost.
+static BOOL hold_drafts(View *v) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < v->count; ++i)
+        n += v->items[i].s.role == BURIN_TEXTAREA && v->items[i].dirty && v->items[i].control;
+    if (!n) return TRUE;
+    if (!v->page) return FALSE;
+    if (v->draft_page && wcscmp(v->draft_page, v->page)) drop_drafts(v);
+    unsigned start = v->draft_count;
+    Draft *grown = realloc(v->drafts, (start + n) * sizeof *grown);
+    if (!grown) return FALSE;
+    v->drafts = grown;
+    if (!v->draft_page) {
+        size_t size = (wcslen(v->page) + 1) * sizeof *v->page;
+        if (!(v->draft_page = malloc(size))) return FALSE;
+        memcpy(v->draft_page, v->page, size);
+    }
+    for (unsigned i = 0; i < v->count; ++i) {
+        Item *it = &v->items[i];
+        if (it->s.role != BURIN_TEXTAREA || !it->dirty || !it->control) continue;
+        WCHAR *text = control_text(it->control);
+        if (!text) {
+            while (v->draft_count > start) drop_draft(v, v->draft_count - 1);
+            if (!v->draft_count) drop_drafts(v);
+            return FALSE;
+        }
+        v->drafts[v->draft_count++] = (Draft){it->s.id, text};
+    }
+    return TRUE;
+}
+
+// A returning editor on the same page shows its draft again, still unsaved.
+// An editor that survived the projection already shows its own draft.
+static void restore_drafts(View *v) {
+    if (!v->page || !v->draft_page || wcscmp(v->page, v->draft_page)) return;
+    for (unsigned i = 0; i < v->draft_count;) {
+        Item *it = NULL;
+        for (unsigned j = 0; !it && j < v->count; ++j) {
+            Item *match = &v->items[j];
+            if (match->s.id == v->drafts[i].id && match->s.role == BURIN_TEXTAREA && match->control)
+                it = match;
+        }
+        if (it && !it->dirty) it->dirty = SetWindowTextW(it->control, v->drafts[i].text);
+        if (it && it->dirty) drop_draft(v, i);
+        else ++i;
+    }
 }
 
 static void clear(View *v) {
@@ -238,7 +377,17 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
         if (old->s.role != it->s.role || old->s.id != it->s.id ||
             old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
-        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old || (value && !matches_value(h, value))) return FALSE;
+        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return FALSE;
+        // Password mode is part of a field's identity. Navigation clears
+        // passwords, so a refused secure draft never follows a page change.
+        BOOL secret = value && burin_ui_password(it->s.id);
+        if (value && !(GetWindowLongW(h, GWL_STYLE) & ES_PASSWORD) != !secret) return FALSE;
+        if (secret && old->dirty && previous->page && (!v->page || wcscmp(previous->page, v->page)))
+            return FALSE;
+        // A resize can arrive while the editor still owns a rejected or composing draft.
+        if (value && !old->dirty && !old->composing && !matches_value(h, value)) return FALSE;
+        it->dirty = old->dirty;
+        it->composing = old->composing;
         // The new page may have a different number of preceding siblings.
         if (!SetWindowLongPtrW(h, GWLP_ID, 100 + !!it->label + 2*(it-v->items))) return FALSE;
         if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
@@ -558,7 +707,7 @@ static void position(View *v, int offset) {
     SCROLLINFO si = {sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
                      0, max(0, v->items->height-1), (UINT)v->height, offset, 0};
     v->offset = SetScrollInfo(v->window, SB_VERT, &si, TRUE);
-    place(v, 0, 0, v->bar-v->offset, (RECT){0, v->bar, v->width, v->bar+v->height});
+    place(v, 0, 0, -v->offset, (RECT){0, 0, v->width, v->height});
     command_layout(v);
     RedrawWindow(v->window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -568,8 +717,7 @@ static void arrange(View *v, int offset) {
     RECT r;
     GetClientRect(v->window, &r);
     v->width = v->items->width = r.right;
-    v->bar = v->commands.widget[Launcher] ? min(px(v, 32), r.bottom) : 0;
-    v->height = r.bottom-v->bar;
+    v->height = r.bottom;
     HDC dc = GetDC(v->window);
     if (!dc) return;
     preferred(v, dc, 0);
@@ -639,8 +787,8 @@ static void reveal(View *v, unsigned index) {
             it->x_offset = next;
         }
         if (index && !it->limit) continue;
-        int top = index ? it->box.top : v->bar;
-        int bottom = index ? it->box.bottom : v->bar+v->height;
+        int top = index ? it->box.top : 0;
+        int bottom = index ? it->box.bottom : v->height;
         int delta = min(r.top-top, max(0, r.bottom-bottom));
         int *offset = index ? &it->offset : &v->offset;
         int limit = index ? it->limit : max(0, it->height-v->height);
@@ -708,10 +856,31 @@ static void error(View *v, LPCWSTR message) {
     MessageBoxW(v->window, message, L"Burin", MB_OK | MB_ICONWARNING);
 }
 
-static BOOL rebuild(View *v) {
+// End a composition that ended during the projection, once, and only for the
+// same editor if it survived into the new tree.
+static void end_composition(View *v) {
+    HWND h = v->ended;
+    v->ended = NULL;
+    Item *it = current_item(v, h);
+    if (!it || it->control != h || it->s.role != BURIN_TEXTAREA || !it->composing) return;
+    it->composing = FALSE;
+    it->dirty = TRUE;
+    save_edit(it);
+}
+
+// A view whose projection failed stays stale, reported once, and retries
+// on the next layout.
+static BOOL project(View *v, BOOL activation) {
+    BOOL was_stale = v->stale;
+    if (!hold_drafts(v)) {
+        if (!was_stale) error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
+        v->stale = TRUE;
+        return FALSE;
+    }
+    v->stale = FALSE;
     v->building = TRUE;
     View previous = *v;
-    HWND restore = v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
+    HWND restore = activation && v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
     v->editor = v->next_focus = NULL;
     v->items = NULL;
     v->tracks = NULL;
@@ -728,20 +897,25 @@ static BOOL rebuild(View *v) {
             if (specs) v->items[i].spec = specs[i];
             if (tree[i].role == BURIN_PAGE && !v->page) v->page = wide(tree[i].value, FALSE);
         }
+        // Drafts belong to their page. Retire them before any editor can return.
+        if (v->page && v->draft_page && wcscmp(v->page, v->draft_page)) drop_drafts(v);
         v->tracks = calloc(count, sizeof *v->tracks);
         v->sizes = calloc(count, sizeof *v->sizes);
-        if (!v->tracks || !v->sizes || !build(v, &previous, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
+        if (!v->page || !v->tracks || !v->sizes || !build(v, &previous, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
             clear(v);
     }
     BOOL navigation = v->count && previous.page && (!v->page || wcscmp(v->page, previous.page));
     if (navigation) v->offset = v->wheel = 0;
     clear(&previous);
+    restore_drafts(v);
     fonts(v);
     v->building = FALSE;
+    end_composition(v);
     if (!v->count) {
         command_refresh(v);
         InvalidateRect(v->window, NULL, TRUE);
-        error(v, L"Could not display the component tree.");
+        if (!was_stale) error(v, L"Could not display the component tree.");
+        v->stale = TRUE;
         return FALSE;
     }
     arrange(v, v->offset);
@@ -755,38 +929,128 @@ static BOOL rebuild(View *v) {
     return TRUE;
 }
 
+// The usable logical width. The child client excludes the native scrollbar.
+// WM_SIZE's packed dimensions are truncated and unavailable during creation
+// or DPI changes.
+static BOOL usable_width(View *v, float *width) {
+    RECT client;
+    UINT dpi = GetDpiForWindow(v->window);
+    if (!dpi || !GetClientRect(v->window, &client) || client.right <= 0) return FALSE;
+    *width = client.right * 96.0f / dpi;
+    return TRUE;
+}
+
+static BOOL update_view(View *v, BOOL force) {
+    UINT dpi = GetDpiForWindow(v->window);
+    float width = 0;
+    BOOL measured = usable_width(v, &width);
+    if (v->building || v->updating) {
+        if (measured && width != v->offered) v->deferred = TRUE;
+        return TRUE;
+    }
+    // Keep a busy editor mounted. Only the latest width is offered later.
+    if (!force && editor_busy(v)) {
+        v->deferred = TRUE;
+        if (dpi && dpi != (UINT)v->dpi) fonts(v);
+        arrange(v, v->offset);
+        return TRUE;
+    }
+    v->updating = TRUE;
+    v->deferred = FALSE;
+    BOOL changed = FALSE;
+    if (measured) {
+        v->offered = width;
+        changed = burin_ui_set_viewport_width(width);
+        v->refused = !changed && burin_ui_viewport_width() != width;
+    }
+    BOOL ok = TRUE;
+    // A stale view retries once per layout.
+    if (force || changed || v->stale) {
+        ok = project(v, force);
+    } else {
+        if (dpi && dpi != (UINT)v->dpi) fonts(v);
+        arrange(v, v->offset);
+    }
+    v->updating = FALSE;
+    if (v->deferred && !editor_busy(v)) request_width(v);
+    return ok;
+}
+
+// A projected palette trigger only opens commands, like the palette key, so a
+// rejected draft stays dirty in its editor without blocking it. Every other
+// action, including a command's target, still requires every visible draft to
+// save. A hidden draft blocks only a submission that includes its editor, so
+// the last saved value is never sent in its place.
 static void activate(View *v, uint32_t id) {
+    BOOL palette = burin_ui_is_palette_button(id);
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
         if (it->composing) {
             SetFocus(it->control);
             return;
         }
-        if (!save_edit(it)) {
+        if (!palette && !save_edit(it)) {
             SetFocus(it->control);
             error(v, L"Could not save the field. Check the text and its length.");
             return;
         }
     }
-    int action = burin_ui_activate(id);
+    for (unsigned i = 0; !palette && i < v->draft_count; ++i) {
+        if (burin_ui_submits_editor(id, v->drafts[i].id)) {
+            error(v, L"A hidden field has text that could not be saved. "
+                     L"Resize the window to show the field, then correct it.");
+            return;
+        }
+    }
+    // Navigation measures its destination at the view's current width and
+    // commits both together. Other actions ignore the width.
+    float width;
+    int action = usable_width(v, &width) ? burin_ui_activate_at_width(id, width) : burin_ui_activate(id);
     switch (action) {
     case 0: break;
-    case 1: rebuild(v); break;
+    case 1: update_view(v, TRUE); break;
+    case 4: command_refresh(v); break;
     case 2: case 3:
         v->effect(v->context, action, burin_ui_path(), action == 3 ? burin_ui_body() : NULL);
         break;
     case -2: error(v, L"Complete all required fields."); break;
-    case -3: error(v, L"The input exceeds the available capacity."); break;
+    case -3: error(v, L"The content is too large."); break;
     default: error(v, L"Invalid action."); break;
     }
 }
 
 // Commands use the same model as the other hosts. Only the edit control owns
 // a draft while IME composition is active. All result identity stays in Zig.
+// Triggers are ordinary app controls, so any opener may be absent.
 static HWND command_target(View *v, uint32_t id) {
     if (id) for (unsigned i = 0; i < v->count; ++i)
         if (v->items[i].s.id == id && v->items[i].control) return v->items[i].control;
-    return v->commands.widget[Launcher];
+    return NULL;
+}
+
+static void command_focus(View *v, uint32_t id) {
+    HWND h = command_target(v, id);
+    SetFocus(h && IsWindowEnabled(h) ? h : v->window);
+}
+
+// The control's rectangle in view coordinates. Nonzero when some of it lies
+// inside both the view client and its layout clip, regardless of whether the
+// window station currently shows the view.
+static BOOL anchor_area(View *v, const Item *it, RECT *r) {
+    RECT client = {0, 0, v->width, v->height}, seen;
+    if (!it || !it->control || !GetWindowRect(it->control, r)) return FALSE;
+    MapWindowPoints(NULL, v->window, (POINT *)r, 2);
+    return IntersectRect(&seen, r, &client) && IntersectRect(&seen, &seen, &it->clip);
+}
+
+// Anchor to the opener, else the focused control, else the view itself.
+static BOOL command_anchor(View *v, uint32_t id, RECT *r) {
+    Item *candidates[] = {current_item(v, command_target(v, id)), current_item(v, GetFocus())};
+    for (int i = 0; i < 2; ++i) {
+        Item *it = candidates[i];
+        if (it && it->control && IsWindowVisible(it->control) && anchor_area(v, it, r)) return TRUE;
+    }
+    return FALSE;
 }
 
 static void command_place(HWND h, int x, int y, int w, int height) {
@@ -812,19 +1076,18 @@ static int command_lines(View *v, HWND h, int width) {
 static void command_layout(View *v) {
     Commands *c = &v->commands;
     HWND *w = c->widget;
-    if (!w[Launcher]) return;
-    int width = v->width, line = v->bar, close = min(px(v, 76), width/3);
-    command_place(w[Launcher], 0, 0, width, line);
+    if (!w[Title]) return;
+    int width = v->width, line = min(px(v, 32), v->height), close = min(px(v, 76), width/3);
     if (c->toast) {
         int lines = command_lines(v, w[Notice], width-close);
         int height = max(line, min(v->height/2, lines));
-        int y = max(line, line + v->height-height);
+        int y = max(0, v->height-height);
         command_place(w[Notice], 0, y, width-close, height);
         command_place(w[Dismiss], width-close, y, close, height);
     }
     if (!c->mode) return;
     int panel = min(width, px(v, c->mode == 1 ? 520 : 380));
-    int x = (width-panel)/2, y = line;
+    int x = (width-panel)/2, y = 0;
     int body = line;
     if (c->mode != 1) {
         HWND description = w[Body];
@@ -848,14 +1111,11 @@ static void command_layout(View *v) {
     }
     int rows = min(9, max(1, (int)burin_ui_command_get(2, 0)));
     int list = min(max(1, v->height-line-body), rows*(int)SendMessageW(w[Results], LB_GETITEMHEIGHT, 0, 0)+4);
-    if (c->mode == 2) {
-        HWND anchor = command_target(v, burin_ui_command_get(7, 0));
-        RECT r;
-        GetWindowRect(anchor, &r);
-        MapWindowPoints(NULL, v->window, (POINT *)&r, 2);
+    RECT r;
+    if (command_anchor(v, burin_ui_command_get(c->mode == 2 ? 7 : 9, 0), &r)) {
         x = max(0, min(width-panel, r.left));
         int height = line + body + list;
-        y = max(line, min(line+v->height-height, r.bottom+height <= line+v->height ? r.bottom : r.top-height));
+        y = max(0, min(v->height-height, r.bottom+height <= v->height ? r.bottom : r.top-height));
     }
     close = min(close, panel/3);
     // Insert in reverse traversal order. Win32 associates an edit control
@@ -904,7 +1164,7 @@ static void command_notice(View *v) {
     }
     c->toast = seq;
     if (!seq) {
-        if (GetFocus() == c->widget[Dismiss]) SetFocus(c->widget[Launcher]);
+        if (GetFocus() == c->widget[Dismiss]) command_focus(v, burin_ui_command_get(9, 0));
         ShowWindow(c->widget[Dismiss], SW_HIDE);
         ShowWindow(c->widget[Notice], SW_HIDE);
     } else {
@@ -923,12 +1183,11 @@ static void command_notice(View *v) {
 static void command_refresh(View *v) {
     Commands *c = &v->commands;
     HWND *w = c->widget;
-    if (!w[Launcher]) return;
+    if (!w[Title]) return;
     unsigned old = c->mode;
     c->mode = burin_ui_command_get(1, 0);
     if (old != c->mode) c->pending_high = 0;
     c->syncing = TRUE;
-    command_label(w[Launcher], 0);
     // Never expose a command under a missing title or stale confirmation.
     // Dismiss in the shared model too, so Enter cannot invoke a hidden row.
     if (c->mode && (!command_label(w[Title], 1) ||
@@ -977,10 +1236,10 @@ static void command_refresh(View *v) {
     } else if (old) {
         c->composing = FALSE;
         for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
-        uint32_t restore = burin_ui_command_get(9, 0);
-        SetFocus(command_target(v, c->opener ? c->opener : restore));
-        c->opener = 0;
+        command_focus(v, c->opener ? c->opener : burin_ui_command_get(9, 0));
     }
+    // A key opener only outlives the keydown that opened the palette.
+    if (!c->mode) c->opener = 0;
     command_notice(v);
     command_layout(v);
     if (old != c->mode && c->mode) SetFocus(w[c->mode == 1 ? Query : Results]);
@@ -1007,7 +1266,11 @@ static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text
     if (kind == 7) command_notice(v);
     else command_refresh(v);
     // Effects may destroy the entire view synchronously.
-    if (action) activate(v, action);
+    if (action) {
+        Item *target = current_item(v, command_target(v, action));
+        if (target && (target->s.role == BURIN_LINK || target->s.role == BURIN_SUBMIT))
+            activate(v, action);
+    }
     return TRUE;
 }
 
@@ -1020,7 +1283,7 @@ static unsigned command_scan(WPARAM key, LPARAM flags) {
 
 static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor) {
     Commands *c = &v->commands;
-    if (!c->widget[Launcher] || c->syncing) return FALSE;
+    if (!c->widget[Title] || c->syncing) return FALSE;
     BYTE *held = &c->handled[command_scan(key, flags)];
     if (msg == WM_CHAR || msg == WM_SYSCHAR) return *held;
     if (msg == WM_KEYUP || msg == WM_SYSKEYUP) *held = FALSE;
@@ -1048,6 +1311,7 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
     *held = TRUE;
     if (command_event(v, 5, code, NULL, 0)) return TRUE;
     *held = FALSE;
+    if (!c->mode) c->opener = 0;
     return FALSE;
 }
 
@@ -1132,7 +1396,7 @@ static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB)) return 0;
         }
-        if (!c->composing && msg == WM_KEYDOWN && wp == VK_RETURN && (i == Close || i == Dismiss || i == Launcher)) {
+        if (!c->composing && msg == WM_KEYDOWN && wp == VK_RETURN && (i == Close || i == Dismiss)) {
             if (!(lp & (1L << 30))) {
                 c->handled[command_scan(wp, lp)] = TRUE;
                 SendMessageW(h, BM_CLICK, 0, 0);
@@ -1176,7 +1440,6 @@ static BOOL command_create(View *v) {
     if (!burin_ui_command_get(0, 0)) return TRUE;
     Commands *c = &v->commands;
     static const struct { LPCWSTR type, caption; DWORD style; } controls[] = {
-        {L"BUTTON", L"", WS_TABSTOP},
         {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX | SS_CENTERIMAGE},
         {L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL},
         {L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL},
@@ -1209,11 +1472,7 @@ static void command_notify(View *v, HWND h, int event) {
             burin_ui_command_event(8, (unsigned)selection, NULL, 0);
         SendMessageW(h, LB_SETCURSEL, burin_ui_command_get(3, 0), 0);
     } else if (event == BN_CLICKED) {
-        if (h == c->widget[Launcher]) {
-            Item *from = current_item(v, v->next_focus == h ? v->editor : GetFocus());
-            c->opener = from ? from->s.id : 0;
-            command_event(v, 1, c->opener, NULL, 0);
-        } else if (h == c->widget[Close]) command_event(v, 4, 0, NULL, 0);
+        if (h == c->widget[Close]) command_event(v, 4, 0, NULL, 0);
         else if (h == c->widget[Dismiss] && (!c->dismiss_target || c->dismiss_target == c->toast))
             command_event(v, 7, 0, NULL, 0);
     }
@@ -1234,7 +1493,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (command_key(v, msg, wp, lp, FALSE)) return 0;
     }
     switch (msg) {
-    case WM_CREATE: return command_create(v) && rebuild(v) ? 0 : -1;
+    case WM_CREATE: return command_create(v) && update_view(v, TRUE) ? 0 : -1;
     case WM_TIMER:
         if (wp == COMMAND_TIMER && v->commands.toast) {
             command_advance(&v->commands);
@@ -1242,21 +1501,28 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
-    case WM_DESTROY:
+    case RETRY_WIDTH:
+        // A busy editor defers the offer again and requests it once idle.
+        v->retry = FALSE;
+        if (v->refused || v->deferred) update_view(v, FALSE);
+        return 0;
+    case WM_DESTROY: {
+        MSG pending;
+        PeekMessageW(&pending, h, RETRY_WIDTH, RETRY_WIDTH, PM_REMOVE);
+        v->retry = FALSE;
         KillTimer(h, COMMAND_TIMER);
         v->building = TRUE;
         clear(v);
+        drop_drafts(v);
         return 0;
+    }
     case WM_NCDESTROY:
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         free(v);
         break;
     case WM_DPICHANGED_AFTERPARENT:
-        fonts(v);
-        arrange(v, v->offset);
-        return 0;
     case WM_SIZE:
-        arrange(v, v->offset);
+        update_view(v, FALSE);
         return 0;
     case WM_GETDLGCODE: return DLGC_WANTARROWS;
     case WM_LBUTTONDOWN:
@@ -1332,7 +1598,8 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             v->editor = v->next_focus = NULL;
         } else if (event == EN_CHANGE && it->s.role == BURIN_TEXTAREA) {
             it->dirty = TRUE;
-            if (!it->composing) save_edit(it);
+            if (v->editing == it->control) v->changed = TRUE;
+            else if (!it->composing) save_edit(it);
         } else if (event == BN_CLICKED && (it->s.role == BURIN_LINK || it->s.role == BURIN_SUBMIT)) {
             if (v->next_focus != it->control) v->editor = v->next_focus = NULL;
             activate(v, it->s.id);

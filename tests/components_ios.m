@@ -26,15 +26,7 @@ static BOOL HasLabel(UIView *view, NSString *text) {
 
 UIView *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 
-static void Tap(UIButton *button) {
-    for (id target in button.allTargets) {
-        for (NSString *name in [button actionsForTarget:target forControlEvent:UIControlEventTouchUpInside]) {
-            SEL action = NSSelectorFromString(name);
-            void (*send)(id, SEL, UIButton *) = (void *)[target methodForSelector:action];
-            send(target, action, button);
-        }
-    }
-}
+#import "ios_test_tap.h"
 
 int main(void) {
     @autoreleasepool {

@@ -14,7 +14,39 @@ Serve `zig-out/commands` over HTTP to exercise local Wasm navigation. Build the 
 1. Type in the note editor. Shortcuts leave the editor and its input method in control.
 2. Focus a navigation link and press Ctrl+K or Command+K, or press **Commands**. Type `oar` to find **Open archive**. Use arrows and Enter, or select a result by touch.
 3. Choose **Show details**, then **Send notice**. The notice expires after three seconds. Escape or an outside press dismisses the open surface.
-4. The app can change `command_label` and `palette_key`. Set the key to `null` for launcher-only access. Omit `commands` to leave the feature off.
+4. Visit Archive. The app places its button after the heading there and before the heading on Inbox.
+
+## Choose where commands appear
+
+Declaring commands enables keyboard access. It adds no visible button.
+Place a `.palette_button` in any row, column or other container. Use a
+unique ID per instance and choose the label yourself.
+
+```zig
+const tools = ui.styled(.{ .radius = 6 }, .{
+    .palette_button = .{ .id = 4, .label = "Find an action" },
+});
+```
+
+Use `tools` as a child. This control uses the submit style and opens the
+palette even inside a form. It never submits the form. You can put several
+buttons on one page or omit them all. `App.command_label` sets the dialog
+title. Set `palette_key = null` to leave opening to buttons and other explicit
+triggers. In static HTML these controls stay hidden until the matching Wasm
+module is ready. Links and forms still work.
+
+### When an edit is too long
+
+The built-in native hosts leave the draft in the editor. The user can
+open the palette to look up an action. A link, form submission or command
+that would use the previous value stays blocked until the draft is corrected.
+The host keeps its normal input-method composition rules.
+
+A custom widget host can call `burin_ui_is_palette_button(id)` before
+activating a control. This read-only check uses the current page and width.
+Two controls can share a label and a submit style and still have different
+actions. On activation, result `4` means the palette opened. Refresh the
+command UI and leave the editor in place. See the [C API](../include/burin_components.h).
 
 ## Serving command pages yourself
 
@@ -44,7 +76,13 @@ The palette accepts 128 commands. An empty query lists them all in declaration o
 
 ## Custom canvas and GPU surfaces
 
-Keep a `ui.command_draw.Controller.init(surface_id)` beside each mounted `ui.input.Input`. Give its action surface a distinct ID. Draw it after the content with a logical launcher rectangle.
+Keep a `ui.command_draw.Controller.init(surface_id)` beside each mounted view.
+Give its action surface a distinct ID. Bind command state with
+`var input = controller.input(app, &state, &surface);`. Keep the controller,
+state and content surface at stable addresses. Draw content first, then call
+`try controller.drawOverlay(&input, viewport, builder);`. The tree owns
+the button geometry. Only use `controller.draw` with a separate rectangle
+when the host explicitly reserves another trigger.
 
 Before each input or accessibility action, call `controller.advanceTo(&input, now_ms)` with monotonic milliseconds, even when no notice is visible. This sends elapsed time through event 6 before a command can push or dismiss a notice. Use the same call on timer wakeups while `remainingMs` is nonzero. Avoid double counting by skipping separate `tick` calls. Pass the published action ID to `invoke` after validating the surface generation.
 

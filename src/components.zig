@@ -65,6 +65,10 @@ pub const Image = struct {
     }
 };
 pub const Figure = struct { image: Image, caption: Text = "" };
+/// Ordinary push control that opens the command palette. Place and style it
+/// anywhere, any number of times. Requires App.commands and cannot itself be
+/// a command target. Apps without one keep keyboard access to the palette.
+pub const PaletteButton = struct { id: u32, label: Text };
 pub const Node = union(enum) {
     styled: Styled,
     heading: Text,
@@ -92,6 +96,25 @@ pub const Node = union(enum) {
     hidden: Hidden,
     image: Image,
     figure: Figure,
+    palette_button: PaletteButton,
+
+    /// Resolve a validated wrapper chain using the outermost layout.
+    pub fn viewportContent(self: Node, width: ?f32) ?Node {
+        var current = self;
+        var arranged = false;
+        while (current == .styled) {
+            if (!arranged) if (current.styled.layout) |layout| {
+                if (!layout.includes(width)) return null;
+                arranged = true;
+            };
+            current = current.styled.child.*;
+        }
+        return current;
+    }
+
+    pub fn inViewport(self: Node, width: ?f32) bool {
+        return self.viewportContent(width) != null;
+    }
 };
 pub const Page = struct { path: Text, title: Text, children: []const Node };
 /// Host-served asset. Use a root-relative path so every route loads the same face.
@@ -112,8 +135,10 @@ pub const overlays = @import("component_overlays.zig");
 pub const App = struct {
     font_faces: []const FontFace = &.{},
     commands: []const Command = &.{},
+    /// Command dialog title.
     command_label: Text = "Commands",
     palette_key: ?u8 = 'k',
+    /// Host metadata such as the window or document title.
     name: Text,
     tokens: ?Tokens = null,
     styles: []const Rule = &.{},
@@ -122,15 +147,28 @@ pub const App = struct {
     panel_width: ?u16 = null,
     panel_collapse_below: u16 = 0,
     panel_side: enum { start, end } = .end,
-    show_name: bool = true,
+    /// Compatibility shorthand for one plain text control before navigation.
+    /// Apps otherwise place every visible control in their own tree.
+    show_name: bool = false,
     navigation: []const Link = &.{},
     pages: []const Page,
     panel: []const Node = &.{},
 };
 pub const Role = enum(u32) { end, app, nav, page, panel, column, row, card, heading, title, text, caption, link, form, textarea, submit, input, select, checkbox, disclosure, alert, status };
 pub const Align = enum(u16) { start, center, end };
+/// Web pointer feedback. Supplying a hover style replaces the default button
+/// shadow. Focus-visible and linked-viewer focus remain independent.
+pub const Hover = struct {
+    foreground: ?u32 = null,
+    background: ?u32 = null,
+    underline: ?bool = null,
+};
+
 /// Packed colors are 0xRRGGBBAA. Dimensions are logical units.
 pub const Style = struct {
+    /// Optional web text decoration and pointer feedback. Omit for host defaults.
+    underline: ?bool = null,
+    hover: ?Hover = null,
     foreground: ?u32 = null,
     background: ?u32 = null,
     border: ?u32 = null,
@@ -150,6 +188,16 @@ pub const Style = struct {
         var result = base;
         inline for (@typeInfo(Style).@"struct".field_names) |f| {
             if (@field(overrides, f)) |v| @field(result, f) = v;
+        }
+        // Hover declarations cascade independently, just like the resting state.
+        if (base.hover) |prior| {
+            if (overrides.hover) |next| {
+                var merged = prior;
+                inline for (@typeInfo(Hover).@"struct".field_names) |f| {
+                    if (@field(next, f)) |v| @field(merged, f) = v;
+                }
+                result.hover = merged;
+            }
         }
         return result;
     }
@@ -186,12 +234,17 @@ pub const Track = struct {
     /// Split the space left after fixed and content tracks. Saturated
     /// tracks stop growing so other siblings receive the remainder.
     pub fn unit(tracks: []const Track, available: f32, measured: ?[]const f32) f32 {
+        return unitVisible(tracks, available, measured, null);
+    }
+
+    pub fn unitVisible(tracks: []const Track, available: f32, measured: ?[]const f32, visible: ?[]const bool) f32 {
         var low: f32 = 0;
         var high = available;
         for (0..32) |_| {
             const share = low + (high - low) * 0.5;
             var used: f32 = 0;
             for (tracks, 0..) |track, i| {
+                if (visible) |mask| if (!mask[i]) continue;
                 if (track.weight) |weight| used += @max(if (measured) |sizes| sizes[i] else 0, track.clamp(share * @as(f32, @floatFromInt(weight))));
             }
             if (used > available) high = share else low = share;
@@ -200,24 +253,75 @@ pub const Track = struct {
     }
 };
 
+/// Script-free web slideshow. Put one clock on a common ancestor of
+/// image, caption and control groups with exactly `count` children each.
+/// A rendered page, together with the shared panel, holds at most one
+/// clock, and slide groups never nest inside one another or wrap a clock.
+/// Controls take nonblank plain captions as accessible labels, stay outside
+/// forms, and at most one control group per clock selects an initial slide.
+/// The full cycle, `count * interval_ms`, fits in 32 bits.
+/// Other projections retain ordinary groups.
+pub const Slides = union(enum) {
+    clock: struct { count: u8, interval_ms: u32 = 6000, fade_ms: u16 = 400 },
+    images,
+    captions,
+    dots: struct { initial: ?u8 = null },
+};
+
 /// Optional geometry for arbitrary rows and columns. The layout borrows
 /// its tracks, with one entry per child when specified.
 /// A narrow viewport restores vertical document flow and natural height.
 pub const Layout = struct {
     tracks: []const Track = &.{},
     collapse_below: u16 = 0,
+    slides: ?Slides = null,
+    /// Logical viewport width, inclusive lower bound and exclusive upper bound.
+    /// Both are optional. Hiding a group preserves its values and form membership.
+    /// Keep required, email and password fields visible whenever their form is
+    /// visible. Wrap the whole form to hide those fields at a breakpoint.
+    visible_from: ?u16 = null,
+    visible_below: ?u16 = null,
     height: union(enum) { natural, viewport, fixed: u16 } = .natural,
     scroll: bool = false,
     /// Optional stable key for independent scrolling across sibling reorders.
     scroll_id: ?u32 = null,
 
+    pub fn includes(self: Layout, width: ?f32) bool {
+        const w = width orelse return true;
+        if (self.visible_from) |min| if (w < @as(f32, @floatFromInt(min))) return false;
+        if (self.visible_below) |max| if (w >= @as(f32, @floatFromInt(max))) return false;
+        return true;
+    }
+
+    fn narrow(self: Layout, range: Range) Range {
+        var out = range;
+        if (self.visible_from) |min| out.from = @max(out.from, min);
+        if (self.visible_below) |max| out.below = @min(out.below, max);
+        return out;
+    }
+
     fn check(self: Layout, node: Node) !void {
+        if (self.visible_below) |max| if (max <= (self.visible_from orelse 0)) return error.InvalidVisibility;
         if (self.scroll_id) |id| {
             if (!self.scroll or id == 0) return error.InvalidScrollId;
         }
         const children = switch (node) {
             .row, .column => |items| items,
             else => return error.ExpectedLayoutGroup,
+        };
+        if (self.slides) |slides| switch (slides) {
+            .clock => |c| {
+                if (c.count < 2 or c.count > 32 or c.fade_ms >= c.interval_ms) return error.InvalidSlides;
+                _ = std.math.mul(u32, c.count, c.interval_ms) catch return error.InvalidSlides;
+            },
+            .dots => |d| {
+                if (d.initial) |i| if (i >= children.len) return error.InvalidSlides;
+                for (children) |child| {
+                    if (child != .caption) return error.InvalidSlides;
+                    try name(child.caption);
+                }
+            },
+            else => {},
         };
         if (self.tracks.len != 0 and self.tracks.len != children.len) return error.InvalidTracks;
         for (self.tracks) |track| {
@@ -252,6 +356,15 @@ pub fn arrangeRuntime(layout: Layout, child: *const Node) Node {
     return .{ .styled = .{ .style = .{}, .child = child, .layout = layout } };
 }
 
+/// Merge role rules in order, then apply the node's explicit overrides.
+pub fn cascadedStyle(app: App, role: Role, overrides: Style) Style {
+    var result: Style = .{};
+    for (app.styles) |rule| if (rule.role == role) {
+        result = result.overlay(rule.style);
+    };
+    return result.overlay(overrides);
+}
+
 pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
     const palette = app.tokens orelse Tokens{};
     const ink = palette.ink;
@@ -259,13 +372,7 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
     const paper = palette.paper;
     var r: Resolved = .{ .foreground = ink };
     switch (role) {
-        .app => {
-            r.background = paper;
-            r.padding = 16;
-            r.gap = 16;
-            r.font_size = 23;
-            r.weight = 700;
-        },
+        .app => r.background = paper,
         .row, .column, .nav, .page, .form => r.gap = 10,
         .card, .panel => {
             r.background = if (role == .panel) palette.panel else palette.card;
@@ -332,11 +439,7 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
         },
         else => {},
     }
-    var style: Style = .{};
-    for (app.styles) |rule| if (rule.role == role) {
-        style = style.overlay(rule.style);
-    };
-    style = style.overlay(overrides);
+    const style = cascadedStyle(app, role, overrides);
     inline for (@typeInfo(Resolved).@"struct".field_names) |f| {
         if (@field(style, f)) |v| @field(r, f) = v;
     }
@@ -377,6 +480,7 @@ pub fn nodeRole(node: Node) Role {
         .styled, .hidden => unreachable,
         .badge => .caption,
         .divider, .image, .figure => .text,
+        .palette_button => .submit,
         .list, .fragment => .column,
         .list_row => .row,
         inline else => |_, tag| @field(Role, @tagName(tag)),
@@ -445,8 +549,50 @@ fn validateFragment(id: Text) !void {
     for (id) |c| if (c <= ' ' or c == 127) return error.InvalidFragment;
 }
 
+/// Slideshow facts for one rendered document: a page plus the shared panel.
+const SlideDocument = struct {
+    clocks: u8 = 0,
+    selected: bool = false,
+
+    fn clock(self: *SlideDocument) !void {
+        if (self.clocks != 0) return error.CompetingSlideClocks;
+        self.clocks = 1;
+    }
+    /// Radios share one name per document, so only one may start checked.
+    fn initial(self: *SlideDocument) !void {
+        if (self.selected) return error.DuplicateInitialSlide;
+        self.selected = true;
+    }
+    /// Pages share no document with each other, only with the panel.
+    fn combine(pages: SlideDocument, panel: SlideDocument) !void {
+        if (pages.clocks != 0 and panel.clocks != 0) return error.CompetingSlideClocks;
+    }
+};
+
+/// Effective viewport range, inclusive from and exclusive below.
+const Range = struct {
+    from: u16 = 0,
+    below: u32 = std.math.maxInt(u16) + 1,
+
+    fn narrower(self: Range, outer: Range) bool {
+        return self.from > outer.from or self.below < outer.below;
+    }
+};
+
+/// Walk context. Only the outermost layout of a wrapper chain applies,
+/// matching `Node.viewportContent`.
+const Scope = struct {
+    form: ?Range = null,
+    range: Range = .{},
+    chained: bool = false,
+};
+
 const Check = struct {
     app: App,
+    slides: SlideDocument = .{},
+    /// Child count of the enclosing clock, if any.
+    clock: ?u8 = null,
+    in_slide_group: bool = false,
     ids: [max_ids]u32 = undefined,
     scroll_ids: [max_ids]u32 = undefined,
     scroll_count: usize = 0,
@@ -460,8 +606,8 @@ const Check = struct {
         self.ids[self.count] = id;
         self.count += 1;
     }
-    fn field(self: *Check, id: u32, label: Text, field_name: Text, in_form: bool) !void {
-        if (!in_form) return error.MissingForm;
+    fn field(self: *Check, id: u32, label: Text, field_name: Text, scope: Scope) !void {
+        if (scope.form == null) return error.MissingForm;
         try self.add(id, label);
         try name(field_name);
         self.fields += 1;
@@ -477,11 +623,50 @@ const Check = struct {
         try local(l.path);
         if (!l.external and pageFor(self.app, l.path) == null) return error.UnknownRoute;
     }
-    fn walk(self: *Check, nodes: []const Node, depth: usize, in_form: bool) !void {
+    fn slide(self: *Check, slides: Slides, group: Node, shadowed: bool, in_form: bool) !void {
+        if (shadowed or self.in_slide_group) return error.MisplacedSlides;
+        switch (slides) {
+            .clock => |c| {
+                if (self.clock != null) return error.MisplacedSlides;
+                try self.slides.clock();
+                self.clock = c.count;
+            },
+            .images, .captions, .dots => {
+                const count = self.clock orelse return error.MisplacedSlides;
+                const items = switch (group) {
+                    .row, .column => |items| items,
+                    else => unreachable,
+                };
+                if (items.len != count) return error.InvalidSlides;
+                if (slides == .dots) {
+                    // Native radios would otherwise join the form submission.
+                    if (in_form) return error.MisplacedSlides;
+                    if (slides.dots.initial != null) try self.slides.initial();
+                }
+                self.in_slide_group = true;
+            },
+        }
+    }
+    /// Reject a validation-capable control that a narrower range than its
+    /// form's could hide while the form still submits.
+    fn conditional(scope: Scope, validates: bool, comptime err: anyerror) !void {
+        const form = scope.form orelse return;
+        if (validates and scope.range.narrower(form)) return err;
+    }
+    fn walk(self: *Check, nodes: []const Node, depth: usize, scope: Scope) !void {
         if (depth > 12) return error.TooDeep;
+        var inner = scope;
+        inner.chained = false;
+        const in_form = scope.form != null;
         for (nodes) |n| switch (n) {
             .styled => |s| {
                 try validStyle(s.style);
+                const outer_clock = self.clock;
+                const outer_group = self.in_slide_group;
+                defer {
+                    self.clock = outer_clock;
+                    self.in_slide_group = outer_group;
+                }
                 if (s.layout) |layout| {
                     var child = s.child;
                     var remaining: usize = 12;
@@ -497,8 +682,14 @@ const Check = struct {
                         self.scroll_ids[self.scroll_count] = id;
                         self.scroll_count += 1;
                     }
+                    if (layout.slides) |slides| try self.slide(slides, child.*, scope.chained, in_form);
                 }
-                try self.walk(s.child[0..1], depth + 1, in_form);
+                var chain = scope;
+                if (!scope.chained) if (s.layout) |layout| {
+                    chain.range = layout.narrow(scope.range);
+                };
+                chain.chained = (scope.chained or s.layout != null) and s.child.* == .styled;
+                try self.walk(s.child[0..1], depth + 1, chain);
             },
             .divider => {},
             .image => |img| try img.check(),
@@ -508,7 +699,7 @@ const Check = struct {
             },
             .fragment => |f| {
                 try validateFragment(f.id);
-                try self.walk(f.children, depth + 1, in_form);
+                try self.walk(f.children, depth + 1, inner);
             },
             .hidden => |f| {
                 if (!in_form) return error.MissingForm;
@@ -517,10 +708,10 @@ const Check = struct {
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
             },
             .badge, .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
-            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, in_form),
+            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, inner),
             .disclosure => |d| {
                 try name(d.summary);
-                try self.walk(d.children, depth + 1, in_form);
+                try self.walk(d.children, depth + 1, inner);
             },
             .link => |l| try self.link(l),
             .form => |f| {
@@ -528,23 +719,29 @@ const Check = struct {
                 try local(f.action);
                 self.method = f.method;
                 if (f.fragment) |id| try validateFragment(id);
-                try self.walk(f.children, depth + 1, true);
+                var body = inner;
+                body.form = inner.range;
+                try self.walk(f.children, depth + 1, body);
             },
             .textarea => |f| {
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.required, error.ConditionalValidation);
                 try checkText(f.value);
                 try checkText(f.placeholder);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
             },
             .input => |f| {
                 if (f.kind == .password and (f.value.len != 0 or self.method == .get)) return error.InvalidPasswordField;
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.kind == .password, error.ConditionalPassword);
+                try conditional(scope, f.required or f.kind == .email, error.ConditionalValidation);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try checkText(f.value);
                 if (std.mem.findAny(u8, f.value, "\r\n") != null) return error.InvalidValue;
             },
             .select => |f| {
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.required, error.ConditionalValidation);
                 for (f.options, 0..) |option, i| {
                     if (option.value.len > max_value_bytes) return error.ValueTooLong;
                     try checkText(option.value);
@@ -556,9 +753,14 @@ const Check = struct {
                 }
             },
             .checkbox => |f| {
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.required, error.ConditionalValidation);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try name(f.value);
+            },
+            .palette_button => |b| {
+                if (self.app.commands.len == 0) return error.MissingCommands;
+                try self.add(b.id, b.label);
             },
             .submit => |b| {
                 if (!in_form) return error.MissingForm;
@@ -607,37 +809,45 @@ pub fn validate(app: App) !void {
     if (app.pages.len == 0) return error.MissingPage;
     var c = Check{ .app = app };
     for (app.navigation) |l| try c.link(l);
+    var pages: SlideDocument = .{};
     for (app.pages, 0..) |p, i| {
         try local(p.path);
         try name(p.title);
         if (pageFor(app, p.path) != i or std.mem.eql(u8, p.path, "/index.html")) return error.DuplicatePage;
-        try c.walk(p.children, 0, false);
+        c.slides = .{};
+        try c.walk(p.children, 0, .{});
+        pages.clocks |= c.slides.clocks;
     }
-    try c.walk(app.panel, 0, false);
+    c.slides = .{};
+    try c.walk(app.panel, 0, .{});
+    try pages.combine(c.slides);
     // Command targets use recursive lookup only after the depth check.
     try interactions.validate(app);
 }
 
 const Control = struct { node: Node, form: ?Form = null, hidden: bool = false };
-fn find(nodes: []const Node, id: u32, form: ?Form) ?Control {
-    for (nodes) |n| switch (n) {
-        .styled => |s| if (find(s.child[0..1], id, form)) |hit| return hit,
-        .card, .column, .row, .list, .list_row => |children| if (find(children, id, form)) |hit| return hit,
-        .fragment => |f| if (find(f.children, id, form)) |hit| return hit,
-        .disclosure => |d| if (find(d.children, id, form)) |hit| {
-            var child = hit;
-            child.hidden = child.hidden or !d.open;
-            return child;
-        },
-        .form => |f| if (find(f.children, id, f)) |hit| return hit,
-        .link => |l| if (l.id == id) return .{ .node = n },
-        .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .input => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .select => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .submit => |b| if (b.id == id) return .{ .node = n, .form = form },
-        else => {},
-    };
+fn find(nodes: []const Node, id: u32, form: ?Form, width: ?f32) ?Control {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(width) orelse continue;
+        switch (n) {
+            .styled => unreachable,
+            .card, .column, .row, .list, .list_row => |children| if (find(children, id, form, width)) |hit| return hit,
+            .fragment => |f| if (find(f.children, id, form, width)) |hit| return hit,
+            .disclosure => |d| if (find(d.children, id, form, width)) |hit| {
+                var child = hit;
+                child.hidden = child.hidden or !d.open;
+                return child;
+            },
+            .form => |f| if (find(f.children, id, f, width)) |hit| return hit,
+            .link => |l| if (l.id == id) return .{ .node = n },
+            .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .input => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .select => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
+            inline .submit, .palette_button => |b| if (b.id == id) return .{ .node = n, .form = form },
+            else => {},
+        }
+    }
     return null;
 }
 
@@ -656,9 +866,17 @@ const Entry = struct { id: u32 = 0, len: usize = 0, text: [max_value_bytes]u8 = 
 /// Bind a state to a validated application. IDs, not positions, own edits.
 /// Initial values remain in declarations; entries contain only edits.
 pub const State = struct {
+    viewport_width: ?f32 = null,
     page: usize = 0,
     focus: u32 = 0,
     entries: [max_fields]Entry = @splat(.{}),
+
+    /// Reset focus when the target leaves the layout. Edits remain keyed by ID.
+    pub fn setViewportWidth(self: *State, app: App, width: ?f32) void {
+        if (width) |w| if (!std.math.isFinite(w) or w <= 0) return;
+        self.viewport_width = width;
+        if (self.focus != 0 and self.visible(app, self.focus) == null) self.focus = 0;
+    }
 
     pub fn value(self: *const State, id: u32) Text {
         return self.edited(id) orelse "";
@@ -686,6 +904,20 @@ pub const State = struct {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .input and hit.node.input.kind == .password;
     }
+    /// Hosts open the palette for these IDs instead of calling activate.
+    pub fn isPaletteButton(self: *const State, app: App, id: u32) bool {
+        const hit = self.visible(app, id) orelse return false;
+        return hit.node == .palette_button;
+    }
+    /// Match activation visibility for the button, but submission includes
+    /// all fields in its form, even those outside the current viewport.
+    pub fn submitsEditor(self: *const State, app: App, submit_id: u32, editor_id: u32) bool {
+        const hit = self.visible(app, submit_id) orelse return false;
+        if (hit.node != .submit) return false;
+        const form = hit.form orelse return false;
+        const editor = find(form.children, editor_id, form, null) orelse return false;
+        return editor.node == .input or editor.node == .textarea;
+    }
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .checkbox or hit.node == .select;
@@ -696,18 +928,33 @@ pub const State = struct {
     }
     /// Null means the control is not an activation target on this page.
     pub fn activationVisibility(app: App, page: usize, id: u32) ?bool {
+        return activationVisibilityAt(app, page, id, null);
+    }
+    pub fn activationVisibilityAt(app: App, page: usize, id: u32, width: ?f32) ?bool {
         if (id == 0 or page >= app.pages.len) return null;
         for (app.navigation) |l| if (l.id == id) return true;
-        const hit = find(app.pages[page].children, id, null) orelse find(app.panel, id, null) orelse return null;
+        const hit = find(app.pages[page].children, id, null, width) orelse find(app.panel, id, null, width) orelse return null;
         return switch (hit.node) {
             .link, .checkbox, .select, .submit => !hit.hidden,
             else => null,
         };
     }
+    pub fn hasControl(self: *const State, app: App, id: u32) bool {
+        return self.visible(app, id) != null;
+    }
+    /// The page an internal link opens, without navigating. Null otherwise.
+    pub fn route(self: *const State, app: App, id: u32) ?usize {
+        const hit = self.visible(app, id) orelse return null;
+        if (hit.node != .link or hit.node.link.external) return null;
+        return pageFor(app, hit.node.link.path);
+    }
     fn visible(self: *const State, app: App, id: u32) ?Control {
+        return self.lookup(app, id, self.viewport_width);
+    }
+    fn lookup(self: *const State, app: App, id: u32, width: ?f32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
         for (app.navigation) |l| if (l.id == id) return .{ .node = .{ .link = l } };
-        return find(app.pages[self.page].children, id, null) orelse find(app.panel, id, null);
+        return find(app.pages[self.page].children, id, null, width) orelse find(app.panel, id, null, width);
     }
     pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
         const hit = self.visible(app, id) orelse return error.UnknownControl;
@@ -735,25 +982,30 @@ pub const State = struct {
         }
         return error.TooManyFields;
     }
+    /// Like browser constraint validation, this ignores viewport ranges.
+    /// `validate` rejects forms where that could block on an unseen control.
     fn required(self: *const State, nodes: []const Node) ?u32 {
-        for (nodes) |n| switch (n) {
-            .styled => |s| if (self.required(s.child[0..1])) |hit| return hit,
-            .fragment => |f| if (self.required(f.children)) |hit| return hit,
-            .textarea => |f| if (f.required and self.fieldValue(n).len == 0) return f.id,
-            .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
-            .select => |f| {
-                // Only the first option can be the empty placeholder.
-                if (f.required and (f.options.len == 0 or
-                    (f.options[0].value.len == 0 and self.fieldValue(n).len == 0))) return f.id;
-            },
-            .checkbox => |f| {
-                const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
-                if (f.required and !checked) return f.id;
-            },
-            .card, .column, .row, .list, .list_row => |children| if (self.required(children)) |id| return id,
-            .disclosure => |d| if (self.required(d.children)) |id| return id,
-            else => {},
-        };
+        for (nodes) |raw| {
+            const n = raw.viewportContent(null).?;
+            switch (n) {
+                .styled => unreachable,
+                .fragment => |f| if (self.required(f.children)) |hit| return hit,
+                .textarea => |f| if (f.required and self.fieldValue(n).len == 0) return f.id,
+                .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
+                .select => |f| {
+                    // Only the first option can be the empty placeholder.
+                    if (f.required and (f.options.len == 0 or
+                        (f.options[0].value.len == 0 and self.fieldValue(n).len == 0))) return f.id;
+                },
+                .checkbox => |f| {
+                    const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
+                    if (f.required and !checked) return f.id;
+                },
+                .card, .column, .row, .list, .list_row => |children| if (self.required(children)) |id| return id,
+                .disclosure => |d| if (self.required(d.children)) |id| return id,
+                else => {},
+            }
+        }
         return null;
     }
     pub fn activate(self: *State, app: App, id: u32) !Effect {
@@ -763,7 +1015,9 @@ pub const State = struct {
                 if (l.external) return .{ .external = l.path };
                 const next_page = pageFor(app, l.path) orelse return error.UnknownRoute;
                 for (&self.entries) |*entry| {
-                    if (entry.id != 0 and self.isPassword(app, entry.id)) {
+                    // Navigation clears passwords even in a dormant group.
+                    const control = self.lookup(app, entry.id, null) orelse continue;
+                    if (control.node == .input and control.node.input.kind == .password) {
                         @memset(&entry.text, 0);
                         entry.len = 0;
                     }
@@ -794,7 +1048,8 @@ pub const State = struct {
             .submit => |b| {
                 const form = hit.form orelse return error.MissingForm;
                 if (b.validate) if (self.required(form.children)) |field| {
-                    self.focus = field;
+                    // Never focus a control the current viewport hides.
+                    self.focus = if (self.visible(app, field) != null) field else id;
                     return error.Required;
                 };
                 self.focus = id;
@@ -1401,4 +1656,275 @@ test "validate tree depth before traversing command targets" {
     for (1..nodes.len) |i| nodes[i] = .{ .column = nodes[i - 1 .. i] };
     const app: App = .{ .name = "Deep", .pages = &.{.{ .title = "Page", .path = "/", .children = nodes[14..] }}, .commands = &.{.{ .id = 9, .title = "Action", .action = .{ .activate = 7 } }} };
     try std.testing.expectError(error.TooDeep, validate(app));
+}
+
+test "bounded group retains edit, rejects empty ranges and clears hidden focus" {
+    const t = std.testing;
+    const app: App = .{ .name = "Edit", .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        arrange(.{ .visible_from = 420, .visible_below = 860 }, .{ .column = &.{.{ .form = .{ .action = "/", .children = &.{
+            .{ .input = .{ .id = 9, .name = "title", .label = "Title" } },
+        } } }} }),
+    } }} };
+    try validate(app);
+    var state: State = .{};
+    state.setViewportWidth(app, 420);
+    try state.edit(app, 9, "Draft");
+    state.focus = 9;
+    state.setViewportWidth(app, 860);
+    try t.expectEqual(0, state.focus);
+    try t.expectError(error.UnknownControl, state.edit(app, 9, "Hidden"));
+    state.setViewportWidth(app, 859.9);
+    try t.expectEqualStrings("Draft", state.currentValue(app, 9));
+    try t.expectError(error.InvalidVisibility, (Layout{ .visible_from = 420, .visible_below = 420 }).check(.{ .row = &.{} }));
+}
+
+test "slideshows validate per rendered document and keep ordinary apps unchanged" {
+    const t = std.testing;
+    @setEvalBranchQuota(10000);
+    const labels = comptime [_]Node{ .{ .caption = "One" }, .{ .caption = "Two" } };
+    const layers = comptime [_]Node{ .{ .image = .{ .src = "/a.png", .alt = "A" } }, .{ .image = .{ .src = "/b.png", .alt = "B" } } };
+    const images = comptime arrange(.{ .slides = .images }, .{ .column = &layers });
+    const captions = comptime arrange(.{ .slides = .captions }, .{ .column = &labels });
+    const dots = comptime arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &labels });
+    const first = comptime arrange(.{ .slides = .{ .dots = .{ .initial = 0 } } }, .{ .row = &labels });
+    const clock: Layout = .{ .slides = .{ .clock = .{ .count = 2 } } };
+    // Two responsive presentations share one clock; only one selects a slide.
+    const show = comptime arrange(clock, .{ .column = &.{
+        arrange(.{ .collapse_below = 600 }, .{ .row = &.{ images, .{ .column = &.{ captions, first } } } }),
+        .{ .card = &.{ images, captions, dots } },
+    } });
+    const fragment = comptime Node{ .fragment = .{ .id = "burin-frame-0", .children = &.{} } };
+    var one: [1]Page = undefined;
+    const page = struct {
+        fn app(pages: *[1]Page, children: []const Node, panel: []const Node) App {
+            pages[0] = .{ .path = "/", .title = "S", .children = children };
+            return .{ .name = "S", .pages = pages, .panel = panel };
+        }
+    }.app;
+    try validate(page(&one, &.{show}, &.{}));
+    try validate(page(&one, &.{.{ .disclosure = .{ .summary = "More", .children = &.{show} } }}, &.{.{ .text = "Panel" }}));
+    try validate(.{ .name = "S", .pages = &.{
+        .{ .path = "/", .title = "A", .children = &.{show} },
+        .{ .path = "/b", .title = "B", .children = &.{show} },
+    } });
+    // Slides reserve no fragment IDs, with or without a clock.
+    try validate(page(&one, &.{fragment}, &.{fragment}));
+    try validate(page(&one, &.{ fragment, show }, &.{fragment}));
+    try validate(page(&one, &.{fragment}, &.{show}));
+    try validate(page(&one, &.{arrange(.{ .slides = .{ .clock = .{ .count = 2, .interval_ms = std.math.maxInt(u32) / 2 } } }, .{ .row = &.{} })}, &.{}));
+
+    const misplaced = [_][]const Node{
+        &.{captions},
+        &.{arrange(clock, .{ .row = &.{arrange(clock, .{ .row = &.{} })} })},
+        &.{arrange(clock, .{ .row = &.{arrange(.{ .slides = .captions }, .{ .column = &.{ captions, .{ .caption = "Two" } } })} })},
+        &.{arrange(clock, .{ .row = &.{arrange(.{ .collapse_below = 600 }, captions)} })},
+        &.{arrange(clock, .{ .row = &.{.{ .form = .{ .action = "/", .children = &.{dots} } }} })},
+    };
+    for (misplaced) |children| try t.expectError(error.MisplacedSlides, validate(page(&one, children, &.{})));
+    const invalid = [_]Node{
+        arrange(clock, .{ .row = &.{arrange(.{ .slides = .captions }, .{ .column = labels[0..1] })} }),
+        arrange(.{ .slides = .{ .clock = .{ .count = 3 } } }, .{ .row = &.{dots} }),
+        arrange(.{ .slides = .{ .clock = .{ .count = 32, .interval_ms = std.math.maxInt(u32) / 16, .fade_ms = 0 } } }, .{ .row = &.{} }),
+        arrange(.{ .slides = .{ .clock = .{ .count = 2, .fade_ms = 6000 } } }, .{ .row = &.{} }),
+        arrange(clock, .{ .row = &.{arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &.{ styled(.{}, .{ .caption = "One" }), .{ .caption = "Two" } } })} }),
+    };
+    for (invalid) |node| try t.expectError(error.InvalidSlides, validate(page(&one, &.{node}, &.{})));
+    try t.expectError(error.EmptyName, validate(page(&one, &.{arrange(clock, .{ .row = &.{arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &.{ .{ .caption = " " }, .{ .caption = "Two" } } })} })}, &.{})));
+    try t.expectError(error.CompetingSlideClocks, validate(page(&one, &.{ show, show }, &.{})));
+    try t.expectError(error.CompetingSlideClocks, validate(page(&one, &.{show}, &.{show})));
+    try t.expectError(error.DuplicateInitialSlide, validate(page(&one, &.{arrange(clock, .{ .row = &.{ first, first } })}, &.{})));
+    // A clock on one page competes with a panel clock on every route.
+    try t.expectError(error.CompetingSlideClocks, validate(.{ .name = "S", .pages = &.{
+        .{ .path = "/", .title = "A", .children = &.{} },
+        .{ .path = "/b", .title = "B", .children = &.{show} },
+    }, .panel = &.{arrange(clock, .{ .row = &.{} })} }));
+}
+
+test "seeded slideshow timing and lengths match their arithmetic contract" {
+    var prng = std.Random.DefaultPrng.init(0x51_1de5);
+    const random = prng.random();
+    var labels: [40]Node = undefined;
+    for (&labels) |*label| label.* = .{ .caption = "Slide" };
+    for (0..2000) |_| {
+        const count = random.uintAtMost(u8, 40);
+        const interval = switch (random.uintLessThan(u8, 3)) {
+            0 => random.int(u32),
+            1 => random.uintAtMost(u32, 20000),
+            else => std.math.maxInt(u32) / @max(1, @as(u32, count)) +| random.uintAtMost(u32, 1),
+        };
+        const fade = random.int(u16);
+        const length = if (random.boolean()) @min(count, 40) else random.uintAtMost(u8, 40);
+        const initial: ?u8 = if (random.boolean()) random.uintAtMost(u8, 41) else null;
+        const group = Node{ .row = labels[0..length] };
+        const dots = arrangeRuntime(.{ .slides = .{ .dots = .{ .initial = initial } } }, &group);
+        const body = Node{ .column = (&dots)[0..1] };
+        const show = arrangeRuntime(.{ .slides = .{ .clock = .{ .count = count, .interval_ms = interval, .fade_ms = fade } } }, &body);
+        const app: App = .{ .name = "S", .pages = &.{.{ .path = "/", .title = "S", .children = (&show)[0..1] }} };
+        const cycle = @as(u64, count) * interval;
+        const ok = count >= 2 and count <= 32 and fade < interval and cycle <= std.math.maxInt(u32) and
+            length == count and (initial orelse 0) < length;
+        const first = validate(app);
+        // Validation is pure, so a replay reports the same outcome.
+        try std.testing.expectEqual(first, validate(app));
+        if (first) |_| try std.testing.expect(ok) else |err| {
+            try std.testing.expect(!ok);
+            try std.testing.expectEqual(error.InvalidSlides, err);
+        }
+    }
+}
+
+test "viewport ranges never hide validation or passwords inside a submittable form" {
+    const t = std.testing;
+    const wide: Layout = .{ .visible_from = 600 };
+    const Case = struct { children: []const Node, err: ?anyerror = null };
+    const required: Node = .{ .input = .{ .id = 1, .name = "q", .label = "Query", .required = true } };
+    const cases = [_]Case{
+        .{ .children = &.{arrange(wide, .{ .row = &.{.{ .form = .{ .action = "/", .children = &.{required} } }} })} },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{required} })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(.{ .visible_below = 900 }, .{ .column = &.{
+            .{ .fragment = .{ .id = "f", .children = &.{.{ .disclosure = .{ .summary = "More", .children = &.{
+                .{ .input = .{ .id = 1, .name = "mail", .label = "Mail", .kind = .email } },
+            } } }} } },
+        } })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .input = .{ .id = 1, .name = "secret", .label = "Secret", .kind = .password } },
+        } })} } }}, .err = error.ConditionalPassword },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .textarea = .{ .id = 1, .name = "t", .label = "T", .required = true } },
+        } })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .select = .{ .id = 1, .name = "s", .label = "S", .required = true, .options = &.{.{ .value = "a", .label = "A" }} } },
+        } })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .checkbox = .{ .id = 1, .name = "c", .label = "C", .required = true } },
+        } })} } }}, .err = error.ConditionalValidation },
+        // Equal and enclosing ranges inside a conditional form change nothing.
+        .{ .children = &.{arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &.{.{ .form = .{ .action = "/", .children = &.{
+            arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .row = &.{arrange(.{ .visible_from = 400 }, .{ .row = &.{required} })} }),
+        } } }} })} },
+        // Only the outermost layout of a wrapper chain applies.
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{
+            styled(.{}, arrange(.{}, styled(.{}, arrange(wide, .{ .row = &.{required} })))),
+        } } }} },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{
+            styled(.{}, arrange(wide, styled(.{}, arrange(.{}, .{ .row = &.{required} })))),
+        } } }}, .err = error.ConditionalValidation },
+        // Optional ordinary edits, checkboxes and submits may be conditional.
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .input = .{ .id = 1, .name = "q", .label = "Q", .kind = .search } },
+            .{ .textarea = .{ .id = 2, .name = "t", .label = "T" } },
+            .{ .checkbox = .{ .id = 3, .name = "c", .label = "C", .checked = true } },
+            .{ .select = .{ .id = 4, .name = "s", .label = "S", .options = &.{.{ .value = "a", .label = "A" }} } },
+            .{ .hidden = .{ .name = "h", .value = "<&\"" } },
+            .{ .submit = .{ .id = 5, .label = "Go", .name = "go", .value = "1" } },
+        } })} } }} },
+        // Unrelated layout outside forms is unaffected.
+        .{ .children = &.{ arrange(wide, .{ .row = &.{.{ .text = "Wide" }} }), .{ .form = .{ .action = "/", .children = &.{required} } } } },
+    };
+    for (cases) |case| {
+        const app: App = .{ .name = "Forms", .pages = &.{.{ .path = "/", .title = "Home", .children = case.children }} };
+        if (case.err) |err| try t.expectError(err, validate(app)) else try validate(app);
+    }
+}
+
+test "submit membership follows the active form even for dormant editors" {
+    const t = std.testing;
+    const page = [_]Node{
+        .{ .form = .{ .action = "/save", .children = &.{
+            arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                .{ .input = .{ .id = 1, .name = "title", .label = "Title" } },
+                .{ .submit = .{ .id = 2, .name = "save", .value = "wide", .label = "Save" } },
+            } }),
+            .{ .disclosure = .{ .summary = "Actions", .children = &.{
+                .{ .submit = .{ .id = 3, .name = "save", .value = "all", .label = "Save all" } },
+            } } },
+            .{ .checkbox = .{ .id = 4, .name = "notify", .label = "Notify" } },
+            .{ .palette_button = .{ .id = 5, .label = "Commands" } },
+        } } },
+    };
+    const cmds = [_]Command{.{ .id = 1, .title = "Save", .action = .{ .activate = 7 } }};
+    const app: App = .{ .name = "Forms", .commands = &cmds, .pages = &.{
+        .{ .path = "/", .title = "Home", .children = &page },
+        .{ .path = "/other", .title = "Other", .children = &.{} },
+    }, .panel = &.{.{ .form = .{ .action = "/save", .children = &.{
+        .{ .textarea = .{ .id = 6, .name = "body", .label = "Body" } },
+        .{ .submit = .{ .id = 7, .name = "save", .value = "panel", .label = "Save" } },
+    } } }} };
+    try validate(app);
+    var state: State = .{ .viewport_width = 400 };
+    try t.expect(!state.hasControl(app, 1));
+    // Hosts can expand a disclosure without changing its initial open flag.
+    try t.expect(state.submitsEditor(app, 3, 1));
+    try t.expect(!state.submitsEditor(app, 2, 1));
+    try t.expect(!state.submitsEditor(app, 3, 6));
+    try t.expect(!state.submitsEditor(app, 7, 1));
+    try t.expect(!state.submitsEditor(app, 3, 4));
+    for ([_]u32{ 4, 5, 99 }) |id| try t.expect(!state.submitsEditor(app, id, 1));
+    try t.expect(!state.submitsEditor(app, 3, 99));
+    state.viewport_width = 800;
+    try t.expect(state.submitsEditor(app, 2, 1));
+    state.page = 1;
+    try t.expect(!state.submitsEditor(app, 3, 1));
+    try t.expect(state.submitsEditor(app, 7, 6));
+}
+
+test "apps own every visible control and the app root has no implicit chrome" {
+    const t = std.testing;
+    const app: App = .{ .name = "Bare", .pages = &.{.{ .path = "/", .title = "One", .children = &.{.{ .text = "Hello" }} }} };
+    try validate(app);
+    try t.expect(!app.show_name);
+    const root = resolve(app, .app, .{});
+    try t.expectEqual((Tokens{}).paper, root.background);
+    try t.expectEqual(@as(u16, 0), root.padding);
+    try t.expectEqual(@as(u16, 0), root.gap);
+    const text = resolve(app, .text, .{});
+    try t.expectEqual(text.font_size, root.font_size);
+    try t.expectEqual(text.weight, root.weight);
+    var empty = app;
+    empty.name = " ";
+    try t.expectError(error.EmptyName, validate(empty));
+}
+
+test "palette buttons are ordinary submit-styled controls that open commands" {
+    const t = std.testing;
+    const cmds = [_]Command{.{ .id = 1, .title = "Save", .action = .{ .activate = 3 } }};
+    const page_one = [_]Node{
+        styled(.{ .radius = 2 }, .{ .palette_button = .{ .id = 4, .label = "Commands" } }),
+        .{ .heading = "One" },
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .palette_button = .{ .id = 6, .label = "More" } },
+            .{ .submit = .{ .id = 3, .label = "Save", .name = "", .value = "", .include_value = false } },
+        } } },
+    };
+    const page_two = [_]Node{.{ .palette_button = .{ .id = 5, .label = "Commands" } }};
+    const pages = [_]Page{ .{ .path = "/", .title = "One", .children = &page_one }, .{ .path = "/two.html", .title = "Two", .children = &page_two } };
+    var app: App = .{ .name = "Cmd", .commands = &cmds, .pages = &pages };
+    try validate(app);
+    try t.expectEqual(Role.submit, nodeRole(.{ .palette_button = .{ .id = 4, .label = "Commands" } }));
+    var state: State = .{};
+    try t.expect(state.isPaletteButton(app, 4) and state.isPaletteButton(app, 6));
+    try t.expect(!state.isPaletteButton(app, 5) and !state.isPaletteButton(app, 3) and !state.isPaletteButton(app, 0));
+    // Never a submit or command target, so activation cannot recurse.
+    try t.expectError(error.UnknownControl, state.activate(app, 6));
+    try t.expect(State.activationVisibility(app, 0, 4) == null);
+    try t.expect((try state.activate(app, 3)) == .submit);
+    state.page = 1;
+    try t.expect(state.isPaletteButton(app, 5) and !state.isPaletteButton(app, 4));
+
+    app.commands = &.{};
+    try t.expectError(error.MissingCommands, validate(app));
+    app.commands = &.{.{ .id = 1, .title = "Open", .action = .{ .activate = 4 } }};
+    try t.expectError(error.UnknownControl, validate(app));
+    app.commands = &cmds;
+    const bad = [_][]const Node{
+        &.{.{ .palette_button = .{ .id = 0, .label = "Commands" } }},
+        &.{.{ .palette_button = .{ .id = 4, .label = " " } }},
+        &.{ .{ .palette_button = .{ .id = 4, .label = "A" } }, .{ .palette_button = .{ .id = 4, .label = "B" } } },
+        &.{ .{ .palette_button = .{ .id = 4, .label = "A" } }, .{ .link = .{ .id = 4, .label = "B", .path = "/" } } },
+    };
+    for (bad, [_]anyerror{ error.InvalidId, error.EmptyName, error.InvalidId, error.InvalidId }) |nodes, expected| {
+        const note = [_]Command{.{ .id = 1, .title = "Note", .action = .{ .toast = .{ .title = "Hi" } } }};
+        try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = &.{} }}, .panel = nodes }));
+        try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = nodes }} }));
+    }
 }

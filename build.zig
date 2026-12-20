@@ -557,6 +557,27 @@ pub fn build(b: *std.Build) void {
     smoke.addDirectoryArg(portable_site);
     smoke.addFileArg(views.getEmittedBin());
     b.step("verify-wasm", "Render and compare every static component route in Wasm").dependOn(&smoke.step);
+    // Development-only HTML tester. The generated tree is served by a separate loopback host.
+    const etch_tester = b.addExecutable(.{ .name = "etch-preview", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/etch_preview_wasm.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+        .optimize = .ReleaseSmall,
+    }) });
+    etch_tester.entry = .disabled;
+    etch_tester.rdynamic = true;
+    etch_tester.stack_size = 2 * 1024 * 1024;
+    const etch_host = b.addExecutable(.{ .name = "etch-preview-gen", .root_module = componentModule(b, app_source, "scripts/etch_preview_gen.zig", b.graph.host, optimize) });
+    const etch_gen = b.addRunArtifact(etch_host);
+    const etch_site = etch_gen.addOutputDirectoryArg("etch-preview");
+    etch_gen.addArtifactArg(etch_tester);
+    b.step("etch-preview", "Generate the Etch HTML tester and a script-free -Dcomponent-app in zig-out/etch-preview")
+        .dependOn(&b.addInstallDirectory(.{ .source_dir = etch_site, .install_dir = .{ .custom = "etch-preview" }, .install_subdir = "" }).step);
+    const etch_serve = b.addRunArtifact(etch_host);
+    etch_serve.stdio = .inherit;
+    etch_serve.addArg("--serve");
+    etch_serve.addDirectoryArg(etch_site);
+    etch_serve.addArg(b.fmt("{d}", .{b.option(u16, "etch-port", "Loopback preview port (0 selects a free port)") orelse 8080}));
+    b.step("etch-preview-serve", "Serve the Etch HTML tester on loopback").dependOn(&etch_serve.step);
     const preview_dir: std.Build.InstallDir = .{ .custom = "preview" };
     for ([_]bool{ false, true }) |capture| {
         const step = if (capture) b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium") else b.step("preview-bundle", "Package a relocatable HTML/Wasm component site");
@@ -1331,12 +1352,18 @@ pub fn build(b: *std.Build) void {
     });
     const test_etch_step = addPackageTestStep(b, target, "test-etch", "Run Etch compositor, DOM patch, and v2 tests", &.{
         "src/etch.zig",
+        "src/etch_html.zig",
+        "src/etch_preview.zig",
         "src/etch_dom_patch.zig",
         "src/etch_v2.zig",
         "src/etch_v2_bridge.zig",
         "src/etch_h264.zig",
         "src/reflect.zig",
     });
+    const preview_tests = b.addTest(.{
+        .root_module = componentModule(b, b.path("tests/etch_preview_media.zig"), "scripts/etch_preview_gen.zig", b.graph.host, optimize),
+    });
+    test_etch_step.dependOn(&b.addRunArtifact(preview_tests).step);
     if (enable_sluice) {
         if (b.lazyDependency("sluice", .{
             .target = target,

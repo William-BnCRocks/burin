@@ -18,8 +18,15 @@ pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
             if (len > 256 or (len > 0 and data == null)) return 0;
             return @intCast(current.event(app, state, kind, arg, if (data) |p| p[0..len] else ""));
         }
+        /// Kind 16 is a pure query on the full control ID: nonzero only for a
+        /// palette button in the current page, panel and viewport projection.
+        /// Other kinds keep their command meaning.
+        pub fn query(application: ui.App, kind: u32, index: u32) u32 {
+            if (kind == 16) return @intFromBool(state.isPaletteButton(application, index));
+            return current.get(application, kind, index);
+        }
         fn get(kind: u32, index: u32) callconv(.c) u32 {
-            return current.get(app, kind, index);
+            return query(app, kind, index);
         }
         fn text(kind: u32, index: u32) callconv(.c) [*:0]const u8 {
             const s = current.text(app, kind, index);
@@ -37,6 +44,9 @@ pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
             state.focus = 0;
             reset();
         }
+        fn width(value: f32) callconv(.c) void {
+            if (std.math.isFinite(value) and value > 0) current.resize(app, state, value);
+        }
         pub fn expose(comptime web: bool) void {
             if (web and app.commands.len == 0) return;
             @export(&event, .{ .name = "burin_ui_command_event" });
@@ -44,6 +54,7 @@ pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
             @export(&text, .{ .name = "burin_ui_command_text" });
             if (web) {
                 @export(&lenText, .{ .name = "burin_ui_command_len" });
+                @export(&width, .{ .name = "burin_ui_command_width" });
                 @export(&page, .{ .name = "burin_ui_command_page" });
             }
         }
