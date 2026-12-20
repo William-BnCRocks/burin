@@ -497,7 +497,7 @@ static UILabel *Label(const BurinElement *element) {
         id container = parents.lastObject;
         BurinFlow *group = [container isKindOfClass:BurinFlow.class] ? container : nil;
         BurinStack *parent = group ? nil : container;
-        if (BurinUsesFlow(e, layout, limit)) {
+        if (BurinUsesFlow(e, layout, limit, group.row)) {
             BurinFlow *flow = [[BurinFlow alloc] initWithElement:e layout:layout viewport:_scroll
                                                                 index:i offsets:offsets];
             BurinApplyStyle(flow, e);

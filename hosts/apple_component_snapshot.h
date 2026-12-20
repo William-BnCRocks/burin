@@ -139,12 +139,17 @@ typedef NSStackView BurinStack;
 // A capped plain row can run out of room even without explicit tracks.
 // Use the same wrapping layout as arranged rows, keeping each field and
 // its label in one slot. Uncapped stacks retain native sizing.
-static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t limit) {
+static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t limit, BOOL inRow) {
     if (layout.arranged) return element.role == BURIN_ROW || element.role == BURIN_COLUMN;
+    // In a row, the group fills the track height. Its controls keep
+    // their measured heights even beside a taller neighbor.
+    if (layout.tracked && inRow &&
+        (element.role == BURIN_COLUMN || element.role == BURIN_CARD || element.role == BURIN_FORM)) return YES;
     return limit && (element.role == BURIN_ROW || element.role == BURIN_NAV);
 }
 
 @interface BurinFlow : BurinView
+@property(nonatomic, readonly, getter=isRow) BOOL row;
 + (NSDictionary *)offsetsIn:(BurinViewport *)viewport;
 - (instancetype)initWithElement:(BurinElement)e layout:(BurinLayout)layout viewport:(BurinViewport *)viewport
                          index:(uint32_t)index offsets:(NSDictionary *)offsets;
@@ -154,7 +159,6 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
 @implementation BurinFlow {
     BurinLayout _layout;
     CGFloat _padding, _gap, _minHeight;
-    BOOL _row;
     NSNumber *_key;
     NSValue *_restore;
     __weak BurinScroll *_viewport;
@@ -167,6 +171,7 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
     CGSize _lastBounds;
     CGSize _natural, _naturalViewport;
     BOOL _hasNatural;
+    CGSize _pendingFit, _fitViewport;
     CGFloat _lastWidth;
     NSLayoutConstraint *_height;
 }
@@ -224,6 +229,7 @@ static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t lim
 
 - (void)addSlot:(BurinView *)slot track:(BurinLayout)track element:(BurinElement)element {
     _hasNatural = NO;
+    _pendingFit = CGSizeZero;
     [_tracks appendBytes:&track length:sizeof(track)];
     if (!_layout.arranged && element.role == BURIN_TEXTAREA) {
         if (!_fieldInsets) _fieldInsets = [NSMutableDictionary dictionary];
@@ -255,15 +261,16 @@ static CGFloat NaturalWidth(BurinView *view) {
     return width + insets.left + insets.right;
 }
 
-static CGSize Measure(BurinView *slot, CGFloat width) {
+static CGSize Measure(BurinView *slot, CGFloat width, BOOL place) {
     if ([slot isKindOfClass:BurinFlow.class])
         return [(BurinFlow *)slot measureWidth:width height:0 place:NO];
+    CGRect previous = slot.frame;
 #if TARGET_OS_IOS
     // A native stack can contain a wrapping flow with its own height
     // constraint. Update it at this width before measuring the stack.
     if (width > 0) {
         if (slot.bounds.size.width != width) {
-            CGRect frame = slot.frame;
+            CGRect frame = previous;
             frame.size.width = width;
             slot.frame = frame;
         } else {
@@ -285,6 +292,16 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
         size = slot.fittingSize;
     }
 #endif
+    // A parent with an unchanged frame may skip layout. Restore both
+    // the stack and the controls it laid out at the temporary width.
+    if (!place && width > 0 && !CGRectEqualToRect(slot.frame, previous)) {
+        slot.frame = previous;
+#if TARGET_OS_IOS
+        [slot layoutIfNeeded];
+#else
+        [slot layoutSubtreeIfNeeded];
+#endif
+    }
     if (!width) size.width = MAX(size.width, NaturalWidth(slot));
     return size;
 }
@@ -299,8 +316,8 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
 }
 
 // A zero-width slot still paints its native content, and a nested flow
-// keeps the frames it placed last. Hide slots while the row has no room,
-// then show only those this row hid.
+// keeps the frames it placed last. Hide slots while the group has no room,
+// then show only those this group hid.
 - (void)suppress:(BOOL)suppress {
     if (suppress == (_suppressed != nil)) return;
     if (!suppress) {
@@ -322,6 +339,11 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     // so a chain of auto tracks does not double its work at every level.
     BOOL natural = !place && !width && !height;
     CGSize viewport = _viewport.bounds.size;
+    // Auto Layout can ask several times about the same upcoming width.
+    // Reuse that result until layout. Always remeasure at the current
+    // width, where a live control may have changed.
+    BOOL fit = !place && width > 0 && !height && width != _lastWidth;
+    if (fit && width == _pendingFit.width && CGSizeEqualToSize(viewport, _fitViewport)) return _pendingFit;
     if (natural && _hasNatural && CGSizeEqualToSize(viewport, _naturalViewport)) return _natural;
     NSUInteger count = _slots.count;
     CGFloat gap = count ? _gap * (count - 1) : 0;
@@ -338,7 +360,7 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     CGFloat naturalWidth = 0;
     for (NSUInteger i = 0; i < count; ++i) {
         if (tracked && main > 0 && (tracks[i].fixed || tracks[i].weight)) continue;
-        CGSize size = Measure(_slots[i], row ? 0 : inner);
+        CGSize size = Measure(_slots[i], row ? 0 : inner, place);
         // Do not let a fractional title width round down in the float
         // track buffer and force a nested line to wrap at its own width.
         if (wrap && !_layout.arranged) size.width = ceil(size.width);
@@ -370,7 +392,7 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     // leave no content space after padding. Stack those slots in bounds.
     BOOL empty = width > 0 && inner == 0;
     CGFloat leading = empty ? width / 2 : _padding;
-    if (place) [self suppress:wrap && empty];
+    if (place) [self suppress:empty && (wrap || !row)];
 #if TARGET_OS_IOS
     // Match the native stack's leading edge on every wrapped line.
     BOOL mirror = place && wrap && !_layout.arranged &&
@@ -392,17 +414,9 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
                 lineHeight = lineWidth = 0;
             }
             BurinView *slot = _slots[i];
-            CGFloat itemHeight;
-            if (empty) {
-                // Measure needs a positive width to reflow native labels.
-                // Use the same height as the first point of usable space.
-                // A sizing pass must not leave that temporary width behind.
-                CGRect previous = slot.frame;
-                itemHeight = Measure(slot, 1).height;
-                if (!place) slot.frame = previous;
-            } else {
-                itemHeight = Measure(slot, itemWidth).height;
-            }
+            // Native labels need a positive width to reflow. Keep the
+            // same line height as at the first point of available space.
+            CGFloat itemHeight = Measure(slot, empty ? 1 : itemWidth, place).height;
             if (lineWidth) lineWidth += _gap;
             CGFloat x = leading + lineWidth;
             if (place) slot.frame = CGRectMake(mirror ? width - x - itemWidth : x, lineTop, itemWidth, itemHeight);
@@ -410,7 +424,7 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
             lineHeight = MAX(lineHeight, itemHeight);
             cross = lineTop - _padding + lineHeight;
         } else if (row && (!height || _scroll)) {
-            cross = MAX(cross, Measure(_slots[i], sizes[i]).height);
+            cross = MAX(cross, Measure(_slots[i], sizes[i], place).height);
         }
     }
     if (wrap && place && _lineAlignment) [self alignFrom:first to:count height:lineHeight];
@@ -452,6 +466,10 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
             cursor += sizes[i] + _gap;
         }
     }
+    if (fit) {
+        _fitViewport = viewport;
+        _pendingFit = CGSizeMake(width, height);
+    }
     if (natural) {
         _natural = CGSizeMake(width, height);
         _naturalViewport = viewport;
@@ -485,7 +503,11 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     [super layout];
 #endif
     CGSize size = self.bounds.size;
-    if (!size.width) return;
+    _pendingFit = CGSizeZero;
+    if (!size.width) {
+        [self suppress:YES];
+        return;
+    }
     CGSize key = _viewport.bounds.size;
     if (!CGSizeEqualToSize(key, _lastBounds) || _lastWidth != size.width) {
         _lastWidth = size.width;

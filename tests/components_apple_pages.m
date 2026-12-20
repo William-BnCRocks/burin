@@ -870,6 +870,23 @@ static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
                 fabs(two.size.width - available) > 0.01 || fabs(CGRectGetMinY(two) - CGRectGetMaxY(one) - gap) > 0.5 ||
                 size.height < CGRectGetMaxY(two) + padding - 0.5) return NO;
         }
+        if (nested && !groupLink && width == edge + 1) {
+            // A height change can invalidate the outer row's size without
+            // changing the nested row's width. Its links must still occupy
+            // one point each immediately after the sizing pass.
+            Scroll *viewport = Pane(row);
+            View *outer = Slot(row).superview;
+            if (!viewport || !outer) return NO;
+            CGRect original = viewport.frame, shorter = original;
+            CGRect helpFrame = help.frame, resetFrame = reset.frame;
+            shorter.size.height -= 1;
+            viewport.frame = shorter;
+            [outer intrinsicContentSize];
+            BOOL same = CGRectEqualToRect(one, first.frame) && CGRectEqualToRect(two, second.frame) &&
+                        CGRectEqualToRect(helpFrame, help.frame) && CGRectEqualToRect(resetFrame, reset.frame);
+            viewport.frame = original;
+            if (!same) return NO;
+        }
         if (i < 3) {
             rows[i] = placed;
             firsts[i] = one;
@@ -879,6 +896,89 @@ static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
                              !CGRectEqualToRect(seconds[6 - i], two) || !CGRectEqualToRect(submits[6 - i], below)))
             return NO;
     }
+    maxWidth = 0;
+    return YES;
+}
+
+// A fixed track has the same width when collapsed. Use its controls'
+// natural positions there to check the result beside a taller group.
+static BOOL CheckRowTracks(uint32_t role, uint16_t limit) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = limit;
+    const uint16_t track = 180, gap = 4;
+    Push(BURIN_APP, "Example");
+    Push(BURIN_PAGE, "Current");
+    Push(BURIN_ROW, "");
+    tree[used - 1].gap = gap;
+    layouts[used - 1] = (BurinLayout){ .arranged = 1, .collapse_below = track + gap };
+    Push(role, "");
+    layouts[used - 1] = (BurinLayout){ .tracked = 1, .fixed = track };
+    tree[used - 1].border_width = 2;
+    tree[used - 1].gap = 6;
+    Push(BURIN_ROW, "");
+    Push(BURIN_TEXT, "Status");
+    Push(BURIN_END, "");
+    Push(BURIN_TEXT, "Summary");
+    tree[used - 1].min_height = 40;
+    Push(BURIN_TEXT, "Notes");
+    Push(BURIN_END, "");
+    Push(BURIN_COLUMN, "");
+    layouts[used - 1] = (BurinLayout){ .tracked = 1, .weight = 1 };
+    Push(BURIN_TEXT, "Detail");
+    tree[used - 1].min_height = 300;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    Push(BURIN_TEXT, "Footer");
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, track, 600)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    CGRect natural[3];
+    NSArray<NSString *> *labels = @[@"Status", @"Summary", @"Notes"];
+    // At the breakpoint the fixed track and gap consume every point.
+    // One point wider, the same controls should be visible again.
+    View *detail = nil;
+    const CGFloat widths[] = { track, 720, track + gap, track + gap + 1, 720, track };
+    for (NSUInteger pass = 0; pass < sizeof(widths) / sizeof(*widths); ++pass) {
+        Resize(host, widths[pass], 600);
+        View *surface = FindLabel(host, @"Status");
+        while (surface && surface.layer.borderWidth != 2) surface = surface.superview;
+        if (!surface || surface.bounds.size.width != track) return NO;
+        for (NSUInteger j = 0; j < labels.count; ++j) {
+            View *leaf = FindLabel(surface, labels[j]);
+            if (!leaf) return NO;
+            CGRect frame = Placed(host, leaf);
+            if (!pass) natural[j] = frame;
+            else if (!CGRectEqualToRect(frame, natural[j])) return NO;
+        }
+        View *current = FindLabel(host, @"Detail");
+        if (!pass) detail = current;
+        if (!detail || detail != current ||
+            Slot(detail).hidden != (widths[pass] == track + gap)) return NO;
+        if (widths[pass] == 720) {
+            View *footer = FindLabel(host, @"Footer");
+            if (!footer || surface.bounds.size.height != 300 ||
+                CGRectGetMaxY(Placed(host, surface)) != CGRectGetMinY(Placed(host, footer))) return NO;
+        }
+    }
+    // Content can change without a resize. Reusing the last fitted
+    // height here would leave the new lines clipped.
+    View *summary = FindLabel(host, @"Summary");
+    View *column = Slot(summary).superview;
+    CGFloat before = column.intrinsicContentSize.height;
+    NSString *lines = @"One\nTwo\nThree\nFour\nFive";
+#if TARGET_OS_IOS
+    ((UILabel *)summary).text = lines;
+#else
+    ((NSTextField *)summary).stringValue = lines;
+#endif
+    [summary invalidateIntrinsicContentSize];
+    if (column.intrinsicContentSize.height <= before) return NO;
     maxWidth = 0;
     return YES;
 }
@@ -977,6 +1077,8 @@ int main(void) {
 #if TARGET_OS_IOS
         if (!CheckMirroredRow(BURIN_NAV) || !CheckMirroredRow(BURIN_ROW)) return 16;
 #endif
+        if (!CheckRowTracks(BURIN_COLUMN, 1080) || !CheckRowTracks(BURIN_CARD, 1080) ||
+            !CheckRowTracks(BURIN_FORM, 1080) || !CheckRowTracks(BURIN_COLUMN, 0)) return 17;
         return 0;
     }
 }
