@@ -15,6 +15,10 @@ esac
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
+case "${TMPDIR:-}" in
+  ""|/*) ;;
+  *) export TMPDIR="$PWD/$TMPDIR" ;;
+esac
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/burin-pre-push.XXXXXXXX")"
 tmp="$(cd "$tmp" && pwd -P)"
 trap 'rm -rf "$tmp"' EXIT
@@ -42,16 +46,18 @@ sort -u "$tmp/tips" >"$tmp/commits"
 
 # 2. Check every pushed snapshot: no tracked caches at any depth, and every Zig/ZON blob is zig fmt clean.
 # Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
+tab="$(printf '\t')"
 failed=0
 while IFS= read -r commit; do
-  git -c core.quotePath=false ls-tree -r -z --name-only "$commit" >"$tmp/tree"
+  git -c core.quotePath=false ls-tree -r -z --full-tree "$commit" >"$tmp/tree"
   tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/names"
   if grep -q "$(printf '\001')" "$tmp/names"; then
     echo "pre-push: $commit tracks a path containing a newline or control byte" >&2
     failed=1
     continue
   fi
-  while IFS= read -r path; do
+  while IFS= read -r entry; do
+    path="${entry#*"$tab"}"
     case "$path" in
       .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
         echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
@@ -60,6 +66,10 @@ while IFS= read -r commit; do
         ;;
       *.zig) zon_flag= ;;
       *.zon) zon_flag=--zon ;;
+      *) continue ;;
+    esac
+    case "${entry%% *}" in
+      100644|100755) ;;
       *) continue ;;
     esac
     if ! git cat-file blob "$commit:$path" >"$tmp/blob"; then
@@ -100,7 +110,6 @@ verify() (
   fi
 )
 
-tab="$(printf '\t')"
 snapshot() ( # commit dir
   umask 022
   git -c core.quotePath=false ls-tree -r -z --full-tree "$1" >"$tmp/tree"

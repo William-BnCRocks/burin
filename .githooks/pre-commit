@@ -18,7 +18,7 @@ git diff --cached --check
 if [ "${1:-}" = --tracked ]; then
   git -c core.quotePath=false ls-files -z --cached >"$tmp/staged"
 else
-  git -c core.quotePath=false diff --cached --name-only -z --diff-filter=ACMR >"$tmp/staged"
+  git -c core.quotePath=false diff --cached --name-only -z --diff-filter=ACMRT >"$tmp/staged"
 fi
 [ -s "$tmp/staged" ] || exit 0
 tr '\n\001\000' '\001\001\n' <"$tmp/staged" >"$tmp/names"
@@ -35,7 +35,11 @@ while IFS= read -r path; do
       exit 1
       ;;
     *.zig|*.zon)
-      printf '%s\n' "$path" >>"$tmp/zig"
+      # The working file can have a different type from the staged entry.
+      entry=$(git --literal-pathspecs ls-files -s -- "$path")
+      case "${entry%% *}" in
+        100644|100755) printf '%s\n' "$path" >>"$tmp/zig" ;;
+      esac
       ;;
   esac
 done <"$tmp/names"

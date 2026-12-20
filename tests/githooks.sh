@@ -1,12 +1,17 @@
 #!/bin/sh
 # Drive the hooks through real commits and pushes in throwaway repositories.
 # Usage: sh tests/githooks.sh [revision]   (default: the .githooks next to this script)
+# Run with ZIG_BIN=./toolchain/zig to exercise relative lookup across fixture changes.
 # `zig build` is replaced by a recorder, so the fixtures never run a real build.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 real_zig=${ZIG_BIN:-zig}
 command -v "$real_zig" >/dev/null 2>&1 || { echo "githooks: zig not found (set ZIG_BIN)" >&2; exit 1; }
 real_zig=$(command -v "$real_zig")
+case "$real_zig" in
+  /*) ;;
+  *) real_zig="$PWD/$real_zig" ;;
+esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/burin-githooks.XXXXXXXX")
 # mktemp keeps a trailing-slash TMPDIR verbatim while $PWD is normalized; compare canonical paths.
 tmp=$(cd "$tmp" && pwd -P)
@@ -36,6 +41,7 @@ cat >"$tmp/bin/zig" <<EOF
 case "\${1:-}" in
   version) echo 9.9.9 ;;
   build)
+    [ -d "\$TMPDIR" ] || { echo "missing build TMPDIR" >&2; exit 1; }
     if [ -e .git ]; then repo=repo; else repo=none; fi
     copy=-
     if [ "\${2:-}" = audit ]; then
@@ -305,8 +311,34 @@ expect fail "tracked nested env file" tracked
 says "blocked path: config dir/.env.local"
 git reset -q --hard HEAD~1
 
+fixture gitlink
+git update-index --add --cacheinfo 160000 "$(git rev-parse HEAD)" "module name.zig"
+expect pass "staged gitlink needs no formatter" env ZIG_BIN="$tmp/no-zig" git hook run pre-commit
+expect pass "tracked gitlink skips formatting" tracked
+
+fixture links
+ln -s "dir with space/a.zig" "linked file.zig"
+ln -s build.zig.zon linked.zon
+git add -A
+rm linked.zon
+printf '.{.a=1}\n' >linked.zon
+expect pass "staged Zig and ZON symlinks despite a regular working file" git hook run pre-commit
+git commit -q --no-verify -m links
+expect pass "tracked symlink targets skip formatting" tracked
+expect pass "pushed symlinks survive in the snapshot" push main
+built_commit main
+git reset -q --hard
+printf '%s\n' "$bad" >"executable file.zig"
+git add --chmod=+x "executable file.zig"
+rm "executable file.zig"
+ln -s build.zig "executable file.zig"
+expect fail "staged executable Zig despite a working symlink" commit executable
+says "executable file.zig"
+
 # pre-push
 fixture push
+expect pass "relative TMPDIR survives snapshot chdir" env TMPDIR=../hook-tmp git push -q origin main:refs/heads/relative
+built_privately 1
 expect pass "clean current revision" push main
 builds 1
 built_privately 1
