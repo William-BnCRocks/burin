@@ -258,14 +258,16 @@
             if (target) {
                 // Align the target in each scrollable ancestor, then in the pane.
                 // Unlike scrollIntoView, this cannot move the tester or a sibling.
+                // Each scroll is instant, even under scroll-behavior: smooth, so
+                // the next measurement sees where it ended.
                 for (let box = target.parentElement; box && box !== root; box = box.parentElement) {
                     const outer = box.getBoundingClientRect(), inner = target.getBoundingClientRect();
-                    box.scrollLeft += inner.left - outer.left - box.clientLeft;
-                    box.scrollTop += inner.top - outer.top - box.clientTop;
+                    box.scrollTo({left: box.scrollLeft + inner.left - outer.left - box.clientLeft,
+                        top: box.scrollTop + inner.top - outer.top - box.clientTop, behavior: "instant"});
                 }
                 const inner = target.getBoundingClientRect();
-                win.scrollBy(inner.left, inner.top);
-            } else if (!name || decoded.toLowerCase() === "top") win.scrollTo(0, 0);
+                win.scrollBy({left: inner.left, top: inner.top, behavior: "instant"});
+            } else if (!name || decoded.toLowerCase() === "top") win.scrollTo({left: 0, top: 0, behavior: "instant"});
             return true;
         };
         // Replacing the document drops native focus. Return it to the control

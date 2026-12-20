@@ -198,10 +198,20 @@ class Element {
     // Only an element given room, like overflow:auto content taller than
     // its box, scrolls, and never past that room.
     #scroll = {left: 0, top: 0};
+    // A smooth one applies an offset write or a scroll that is not instant
+    // only after later reads, here never. Each scroll call is counted.
     get scrollLeft() { return this.#scroll.left; }
-    set scrollLeft(value) { this.#scroll.left = Math.max(0, Math.min(value, this.room?.left ?? 0)); }
+    set scrollLeft(value) { this.#move(value, this.scrollTop); }
     get scrollTop() { return this.#scroll.top; }
-    set scrollTop(value) { this.#scroll.top = Math.max(0, Math.min(value, this.room?.top ?? 0)); }
+    set scrollTop(value) { this.#move(this.scrollLeft, value); }
+    scrollTo({left, top, behavior}) {
+        this.scrolls = (this.scrolls ?? 0) + 1;
+        this.#move(left, top, behavior);
+    }
+    #move(left, top, behavior) {
+        if (this.smooth && behavior !== "instant") return;
+        this.#scroll = {left: Math.max(0, Math.min(left, this.room?.left ?? 0)), top: Math.max(0, Math.min(top, this.room?.top ?? 0))};
+    }
     get clientLeft() { return this.border ?? 0; }
     get clientTop() { return this.border ?? 0; }
     // Each element sits at its box offset within its parent's scrolled
@@ -352,6 +362,7 @@ async function fetch(url, options) {
     if (url.pathname === "/start.html") return respond(new URL("/gallery/page.html?x=1", url), "/gallery/page.html", {redirected: true});
     return respond(url, url.pathname);
 }
+const offsets = (x, y) => typeof x === "object" ? [x.left, x.top, x.behavior] : [x, y];
 const status = {textContent: ""}, path = {defaultValue: "/start.html", value: "", blur() {}}, sizes = {value: "1440×900, 768×1024, 390×844"};
 const stage = {clientWidth: 3000, clientHeight: 1200, style: {setProperty() {}}, replaceChildren() {}, append() {},
     setAttribute() {}, removeAttribute() {}};
@@ -362,7 +373,8 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
     frames.push(node);
     // Records the pane's last scroll. The tester window itself has none.
     node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, scrolled: null,
-        scrollTo(x, y) { this.scrolled = ["to", x, y]; }, scrollBy(x, y) { this.scrolled = ["by", x, y]; }};
+        // Options carry the behavior. Mounting scrolls with plain coordinates.
+        scrollTo(x, y) { this.scrolled = ["to", ...offsets(x, y)]; }, scrollBy(x, y) { this.scrolled = ["by", ...offsets(x, y)]; }};
     // Removing the focused control blurs it while the replacement mounts.
     node.contentDocument = {open() {}, write() {}, close() {}, importNode: root => root, activeElement: null, focused: true,
         hasFocus() { return this.focused; },
@@ -1012,17 +1024,17 @@ legacy.setAttribute("name", "legacy");
 legacy.box = {left: 0, top: -20};
 const fetchedBefore = requests.length, statusBefore = status.textContent;
 for (const [href, scrolled] of [
-    ["#intro", ["by", 0, 300]],
-    ["#café", ["by", 5, 600]],
-    ["#caf%C3%A9", ["by", 5, 600]],
-    ["#legacy", ["by", 0, -20]],
-    ["?x=1#intro", ["by", 0, 300]],
-    ["page.html?x=1#intro", ["by", 0, 300]],
-    ["/gallery/page.html?x=1#intro", ["by", 0, 300]],
-    ["http://127.0.0.1/gallery/page.html?x=1#top", ["to", 0, 0]],
-    ["#top", ["to", 0, 0]],
-    ["#TOP", ["to", 0, 0]],
-    ["#", ["to", 0, 0]],
+    ["#intro", ["by", 0, 300, "instant"]],
+    ["#café", ["by", 5, 600, "instant"]],
+    ["#caf%C3%A9", ["by", 5, 600, "instant"]],
+    ["#legacy", ["by", 0, -20, "instant"]],
+    ["?x=1#intro", ["by", 0, 300, "instant"]],
+    ["page.html?x=1#intro", ["by", 0, 300, "instant"]],
+    ["/gallery/page.html?x=1#intro", ["by", 0, 300, "instant"]],
+    ["http://127.0.0.1/gallery/page.html?x=1#top", ["to", 0, 0, "instant"]],
+    ["#top", ["to", 0, 0, "instant"]],
+    ["#TOP", ["to", 0, 0, "instant"]],
+    ["#", ["to", 0, 0, "instant"]],
     ["#missing", null],
     ["#%E0%A4%A", null],
     ["#%", null],
@@ -1042,7 +1054,9 @@ for (const [href, scrolled] of [
 const body = marked[1].querySelector("body"), deep = new Element("p", {id: "deep"}), below = new Element("p", {id: "late"});
 const side = new Element("p", {id: "side"});
 const article = new Element("article", {}, [deep, below, side]);
-Object.assign(article, {parentNode: body, box: {left: 0, top: 200}, room: {left: 400, top: 1151}, border: 2});
+// It scrolls smoothly, so only one instant scroll per container lands before
+// the next measurement.
+Object.assign(article, {parentNode: body, box: {left: 0, top: 200}, room: {left: 400, top: 1151}, border: 2, smooth: true});
 deep.box = {left: 0, top: 1045};
 below.box = {left: 0, top: 1300};
 side.box = {left: 700, top: 50};
@@ -1054,17 +1068,19 @@ const focusedNote = control(marked[1], "note"), statusFocused = status.textConte
 // At (2, 1502), #late is held at 1151 and leaves (2, 351). At (702, 252),
 // #side needs 700 across but gets 400, and 50 down, leaving (302, 202).
 for (const [href, [scrollLeft, scrollTop], scrolled, scrolledPane = 0] of [
-    ["#deep", [0, 1045], ["by", 2, 202]],
-    ["?x=1#late", [0, 1151], ["by", 2, 351]],
-    ["#side", [400, 50], ["by", 302, 202]],
-    ["#whole", [0, 0], ["by", 0, -500], 500],
+    ["#deep", [0, 1045], ["by", 2, 202, "instant"]],
+    ["?x=1#late", [0, 1151], ["by", 2, 351, "instant"]],
+    ["#side", [400, 50], ["by", 302, 202, "instant"]],
+    ["#whole", [0, 0], ["by", 0, -500, "instant"], 500],
 ]) {
-    article.scrollLeft = article.scrollTop = 0;
+    article.scrollTo({left: 0, top: 0, behavior: "instant"});
+    article.scrolls = 0;
     marked[1].box = {left: 0, top: -scrolledPane};
     frames.slice(-3).forEach(frame => { frame.contentWindow.scrolled = null; });
     anchor(href)(marked[1]);
     assert.equal(article.scrollTop, scrollTop, href);
     assert.equal(article.scrollLeft, scrollLeft, href);
+    assert.equal(article.scrolls, href === "#whole" ? 0 : 1, href);
     assert.deepEqual([body.scrollLeft, body.scrollTop], [0, 0], href);
     assert.deepEqual(frames.slice(-3).map(frame => frame.contentWindow.scrolled), [null, scrolled, null], href);
     assert.equal(frames.at(-2).contentDocument.activeElement, focusedNote, href);

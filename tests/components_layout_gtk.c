@@ -46,8 +46,42 @@ static BurinElement journal[] = {
     { .role = BURIN_LINK, .text = "Open", .id = 2 },
     {0}, {0}
 };
-static BurinLayout journal_layouts[G_N_ELEMENTS(journal)];
-static gboolean journaling;
+// Links in the navigation and in a custom row of the page or the panel.
+static const char *const titles[] = {
+    "Introduction", "Field notes", "Observations", "Specimens", "Weather records",
+    "Sketches", "Correspondence", "Bibliography", "Acknowledgements", "Appendix",
+    "Maps", "Glossary", "Errata", "List of plates"
+};
+static guint nav_links, row_links;
+static gboolean row_in_panel, keyed;
+static BurinElement crowded[40];
+static BurinElement *crowd(BurinElement *e, guint role, guint links, guint first) {
+    *e++ = (BurinElement){ .role = role, .gap = 4 };
+    for (guint i = 0; i < links; i++)
+        *e++ = (BurinElement){ .role = BURIN_LINK, .text = titles[i], .id = first + i };
+    *e++ = (BurinElement){0};
+    return e;
+}
+static guint build_crowded(void) {
+    BurinElement *e = crowded;
+    *e++ = (BurinElement){ .role = BURIN_APP, .padding = 16, .gap = 8 };
+    // The last navigation link has the ID that activation accepts.
+    e = crowd(e, BURIN_NAV, nav_links, 20);
+    e[-2].id = 2;
+    *e++ = (BurinElement){ .role = BURIN_PAGE, .text = "Journal", .value = "/" };
+    if (!row_in_panel) e = crowd(e, BURIN_ROW, row_links, 40);
+    *e++ = (BurinElement){ .role = BURIN_TEXT, .text = "Entries" };
+    if (keyed) *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Key", .id = 3 };
+    *e++ = (BurinElement){0};
+    *e++ = (BurinElement){ .role = BURIN_PANEL };
+    if (row_in_panel) e = crowd(e, BURIN_ROW, row_links, 40);
+    *e++ = (BurinElement){ .role = BURIN_TEXT, .text = "Index" };
+    *e++ = (BurinElement){0};
+    *e++ = (BurinElement){0};
+    return e - crowded;
+}
+static BurinLayout journal_layouts[G_N_ELEMENTS(crowded)];
+static gboolean journaling, crowding;
 static uint16_t limit;
 uint16_t burin_ui_max_width(void) { return limit; }
 static gboolean crossing;
@@ -87,6 +121,10 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
         *count = e - fitted;
         return fitted;
     }
+    if (crowding) {
+        *count = build_crowded();
+        return crowded;
+    }
     if (journaling) {
         *count = G_N_ELEMENTS(journal);
         return journal;
@@ -115,7 +153,7 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     return elements;
 }
 const BurinLayout *burin_ui_layouts(void) {
-    return journaling ? journal_layouts : crossing ? reflow_layouts : layouts;
+    return journaling || crowding ? journal_layouts : crossing ? reflow_layouts : layouts;
 }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
@@ -825,6 +863,164 @@ static void test_max_width(void) {
     g_string_free(words, TRUE);
 }
 
+// Links that cannot share a line wrap onto further lines inside their row, as
+// on the web. Returns the number of lines.
+static guint assert_links(GtkWidget *row) {
+    GtkAllocation r, previous = {0};
+    gtk_widget_get_allocation(row, &r);
+    GList *children = gtk_container_get_children(GTK_CONTAINER(row));
+    guint lines = 0;
+    int needed = -4;
+    for (GList *it = children; it; it = it->next) {
+        GtkWidget *link = it->data;
+        GtkAllocation l;
+        gtk_widget_get_allocation(link, &l);
+        int natural;
+        gtk_widget_get_preferred_width(link, NULL, &natural);
+        needed += natural + 4;
+        g_assert_cmpint(l.x, >=, r.x);
+        g_assert_cmpint(l.x + l.width, <=, r.x + r.width);
+        g_assert_cmpint(l.y, >=, r.y);
+        g_assert_cmpint(l.y + l.height, <=, r.y + r.height);
+        if (!lines || l.y >= previous.y + previous.height) lines++;
+        else g_assert_cmpint(l.x, >=, previous.x + previous.width);
+        // Pointer input reaches each link where it is drawn.
+        GdkWindow *input = NULL;
+        for (GList *w = gdk_window_peek_children(gtk_widget_get_window(link)); w; w = w->next) {
+            gpointer owner;
+            gdk_window_get_user_data(w->data, &owner);
+            if (owner == link) input = w->data;
+        }
+        g_assert_nonnull(input);
+        int ix, iy;
+        gdk_window_get_position(input, &ix, &iy);
+        g_assert_cmpint(ix, ==, l.x);
+        g_assert_cmpint(iy, ==, l.y);
+        g_assert_cmpint(gdk_window_get_width(input), ==, l.width);
+        previous = l;
+    }
+    g_list_free(children);
+    int height;
+    gtk_widget_get_preferred_height_for_width(row, r.width, NULL, &height);
+    g_assert_cmpint(r.height, ==, height);
+    // Wrapping follows the links' real intrinsic widths.
+    if (needed > r.width)
+        g_assert_cmpuint(lines, >, 1);
+    else
+        g_assert_cmpuint(lines, ==, 1);
+    return lines;
+}
+
+static GtkWidget *mount_crowded(int width) {
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, width);
+    return window;
+}
+
+// The navigation, the page and the panel share the capped width whatever
+// their rows need. Nothing reaches beyond the app or into a sibling. Zero
+// inner width expects the entire viewport within the padding.
+static guint assert_crowded(int width, int x, int inner) {
+    GtkWidget *window = mount_crowded(width);
+    GtkWidget *outer = child(gtk_bin_get_child(GTK_BIN(window)), 1), *app = content(outer);
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(outer));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(h), ==, gtk_adjustment_get_page_size(h));
+    GtkAllocation a, previous = {0};
+    gtk_widget_get_allocation(app, &a);
+    g_assert_cmpint(a.x, ==, 0);
+    g_assert_cmpint(a.width, ==, gtk_widget_get_allocated_width(gtk_bin_get_child(GTK_BIN(outer))));
+    if (inner)
+        g_assert_cmpint(a.width, ==, width);
+    else
+        inner = a.width - 32;
+    for (guint i = 0; i < 3; i++) {
+        GtkAllocation g;
+        gtk_widget_get_allocation(child(app, i), &g);
+        g_assert_cmpint(g.x, ==, x);
+        g_assert_cmpint(g.width, ==, inner);
+        if (i) g_assert_cmpint(g.y, ==, previous.y + previous.height + 8);
+        previous = g;
+    }
+    GtkWidget *row = child(child(app, row_in_panel ? 2 : 1), 0);
+    g_assert_cmpint(gtk_widget_get_allocated_width(row), ==, inner);
+    guint lines = assert_links(child(app, 0)) + assert_links(row);
+    // A field whose own minimum exceeds the maximum still keeps to it.
+    if (keyed) {
+        GtkWidget *field = child(child(app, 1), 2);
+        int least;
+        gtk_widget_get_preferred_width(field, &least, NULL);
+        g_assert_cmpint(least, >, inner);
+        g_assert_cmpint(gtk_widget_get_allocated_width(field), ==, inner);
+    }
+    gtk_widget_destroy(window);
+    pump();
+    return lines;
+}
+
+static void test_crowded_rows(void) {
+    crowding = TRUE;
+    enabled = FALSE;
+    limit = 1080;
+    nav_links = 14;
+    row_links = 6;
+    g_assert_cmpuint(assert_crowded(1440, 180, 1080), ==, 3);
+    // A custom row in the page, then in the panel, needs more than the maximum.
+    limit = 560;
+    nav_links = 3;
+    row_links = 8;
+    g_assert_cmpuint(assert_crowded(1440, 440, 560), >, 2);
+    g_assert_cmpuint(assert_crowded(1441, 440, 560), >, 2);
+    g_assert_cmpuint(assert_crowded(400, 16, 368), >, 2);
+    // Labels longer than a line wrap within their links.
+    g_assert_cmpuint(assert_crowded(100, 16, 0), >, 2);
+    row_in_panel = TRUE;
+    g_assert_cmpuint(assert_crowded(1440, 440, 560), >, 2);
+    // Links that fit keep one line without reserved space.
+    row_links = 3;
+    g_assert_cmpuint(assert_crowded(1440, 440, 560), ==, 2);
+    row_in_panel = FALSE;
+    limit = 120;
+    nav_links = row_links = 1;
+    keyed = TRUE;
+    g_assert_cmpuint(assert_crowded(1440, 660, 120), ==, 2);
+    keyed = FALSE;
+
+    // Activation reprojects onto the same navigation, which stays wrapped.
+    limit = 1080;
+    nav_links = 14;
+    GtkWidget *window = mount_crowded(1440);
+    GtkWidget *app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    GtkWidget *nav = child(app, 0), *last = child(nav, 13);
+    // Links stay direct children of their row, inside the page scroller only.
+    g_assert_true(gtk_widget_get_ancestor(last, GTK_TYPE_SCROLLED_WINDOW) ==
+                  child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    gtk_widget_grab_focus(last);
+    guint before = activations;
+    gtk_button_clicked(GTK_BUTTON(last));
+    pump();
+    g_assert_cmpuint(activations, ==, before + 1);
+    g_assert_true(child(app, 0) == nav && child(nav, 13) == last);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == last);
+    g_assert_cmpuint(assert_links(nav), >, 1);
+    gtk_widget_destroy(window);
+    pump();
+
+    // Without a maximum, the links keep widening the content as before.
+    limit = 0;
+    window = mount_crowded(1440);
+    app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    g_assert_true(G_OBJECT_TYPE(child(app, 0)) == GTK_TYPE_BOX);
+    GtkWidget *row = child(child(app, 1), 0);
+    g_assert_true(G_OBJECT_TYPE(row) == GTK_TYPE_BOX);
+    g_assert_cmpint(gtk_widget_get_allocated_width(row), ==, 1408);
+    gtk_widget_destroy(window);
+    pump();
+    crowding = FALSE;
+}
+
 int main(int argc, char **argv) {
     // Compose sequences come from the built-in input method.
     g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE);
@@ -899,5 +1095,6 @@ int main(int argc, char **argv) {
     test_capacity();
     test_navigation_width();
     test_max_width();
+    test_crowded_rows();
     return 0;
 }
