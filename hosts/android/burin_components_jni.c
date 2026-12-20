@@ -10,25 +10,52 @@
 #include <stdlib.h>
 
 // Transport ordinary UTF-8 as bytes, including supplementary characters.
-static jbyteArray bytes(JNIEnv *env, const char *s) {
-    jsize n = s ? (jsize)strlen(s) : 0;
+static jbyteArray slice(JNIEnv *env, const char *s, size_t length) {
+    if (length > INT32_MAX || (!s && length)) return NULL;
+    jsize n = (jsize)length;
     jbyteArray result = (*env)->NewByteArray(env, n);
     if (result && n)
         (*env)->SetByteArrayRegion(env, result, 0, n, (const jbyte *)s);
     return result;
 }
 
+static jbyteArray bytes(JNIEnv *env, const char *s) {
+    return slice(env, s, s ? strlen(s) : 0);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_burin_ui_BurinComponents_optionLabel(JNIEnv *env, jclass cls, jint id, jint index) {
+    (void)cls;
+    size_t length = 0;
+    const char *label = burin_ui_option_label((uint32_t)id, (uint32_t)index, &length);
+    return label ? slice(env, label, length) : NULL;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_burin_ui_BurinComponents_selectOption(JNIEnv *env, jclass cls, jint id, jint index) {
+    (void)env;
+    (void)cls;
+    return burin_ui_select((uint32_t)id, (uint32_t)index) != 0;
+}
+
 // The caller owns the frame, including all early returns and pending exceptions.
 static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, const BurinElement *e,
                                const BurinLayout *l, const char *family) {
+    BurinChoice choice = {0};
+    int typed = e->role == BURIN_SUBMIT && burin_ui_choice(e->id, &choice);
+    if (choice.count > INT32_MAX) return JNI_FALSE;
     const jint style[] = {
         (jint)e->foreground, (jint)e->background, (jint)e->border,
         e->font_size, e->weight, e->padding, e->gap, e->radius,
         e->border_width, e->min_height, e->align,
         (jint)l->scroll_id, l->arranged, l->scroll, l->collapse_below, l->viewport,
-        l->height, l->tracked, l->fixed, l->weight, l->min_size, l->max_size
+        l->height, l->tracked, l->fixed, l->weight, l->min_size, l->max_size,
+        (jint)choice.kind,
+        choice.kind == BURIN_CHECKBOX ? (jint)choice.checked :
+            (choice.selected == UINT32_MAX ? -1 : (jint)choice.selected),
+        (jint)choice.count
     };
-    jbyteArray text = bytes(env, e->text);
+    jbyteArray text = typed ? slice(env, choice.label, choice.label_len) : bytes(env, e->text);
     if (!text || (*env)->ExceptionCheck(env)) return JNI_FALSE;
     jbyteArray value = bytes(env, e->value);
     if (!value || (*env)->ExceptionCheck(env)) return JNI_FALSE;

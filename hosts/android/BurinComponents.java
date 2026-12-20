@@ -26,7 +26,11 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.Spinner;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -65,6 +69,10 @@ public final class BurinComponents extends ScrollView {
 
     private static final int SCROLL_ID = 11, ARRANGED = 12, SCROLL = 13, COLLAPSE = 14,
             VIEWPORT = 15, HEIGHT = 16, TRACKED = 17, LAYOUT_FIELDS = 11;
+    private static final int CHOICE = 22, STATE = 23, OPTIONS = 24;
+    private static final int CHECKBOX = 1, SELECT = 2;
+    private static native byte[] optionLabel(int id, int index);
+    private static native boolean selectOption(int id, int index);
     private static native boolean distribute(int[] layouts, float[] sizes, float available);
     private native boolean render();
     private static native boolean password(int id);
@@ -377,6 +385,7 @@ public final class BurinComponents extends ScrollView {
         ViewGroup box;
         View view;
         EditText editor;
+        Spinner spinner;
         boolean refused;
         int next;
 
@@ -409,6 +418,12 @@ public final class BurinComponents extends ScrollView {
                 if (view != editor)
                     applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
                             family, registered, style[WEIGHT]);
+            } else if (spinner != null) {
+                TextView caption = (TextView)((ViewGroup)view).getChildAt(0);
+                applyTypeface(caption, family, registered, style[WEIGHT]);
+                View selected = spinner.getSelectedView();
+                if (selected instanceof TextView)
+                    ((TextView)selected).setTypeface(caption.getTypeface());
             } else if (view instanceof TextView) {
                 applyTypeface((TextView)view, family, registered, style[WEIGHT]);
             }
@@ -497,8 +512,9 @@ public final class BurinComponents extends ScrollView {
         private View control(View view, int id) {
             Object tag = view.getTag();
             if (tag instanceof Slot && ((Slot)tag).id == id) {
-                EditText editor = ((Slot)tag).editor;
-                return editor != null ? editor : view;
+                Slot slot = (Slot)tag;
+                if (slot.spinner != null) return slot.spinner;
+                return slot.editor != null ? slot.editor : view;
             }
             if (view instanceof ViewGroup) {
                 ViewGroup group = (ViewGroup)view;
@@ -1200,9 +1216,9 @@ public final class BurinComponents extends ScrollView {
 
     // A refused edit stays in its editor until the user changes it.
     private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
-        // Choice controls project their current selection into the button label.
         return old.role == role && old.id == id && old.compatible(s)
-                && (old.label.equals(label) || (role == SUBMIT && id != 0))
+                && old.style[CHOICE] == s[CHOICE] && old.style[OPTIONS] == s[OPTIONS]
+                && (old.label.equals(label) || (role == SUBMIT && id != 0 && s[CHOICE] == 0))
                 && (old.editor == null ? value.equals(old.value)
                         : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
     }
@@ -1219,7 +1235,75 @@ public final class BurinComponents extends ScrollView {
             view.requestLayout();
             if (old.box != null) old.box.requestLayout();
         }
+        if (old.spinner != null) restoreSelection(old);
+        if (view instanceof CheckBox) ((CheckBox)view).setChecked(s[STATE] != 0);
         if (old.box != null) enter(old);
+    }
+
+    private static void restoreSelection(Slot slot) {
+        int selected = slot.style[STATE];
+        if (slot.spinner.getSelectedItemPosition() != selected)
+            slot.spinner.setSelection(selected);
+    }
+
+    private void attachSelect(Slot slot) {
+        Context context = getContext();
+        int[] s = slot.style;
+        // Copy while the projection is current. The adapter can outlive it.
+        String[] labels = new String[s[OPTIONS]];
+        for (int i = 0; i < labels.length; i++) {
+            byte[] label = optionLabel(slot.id, i);
+            if (label == null) throw new IllegalStateException("Missing choice option");
+            labels[i] = new String(label, UTF_8);
+        }
+        LinearLayout group = new LinearLayout(context);
+        group.setOrientation(LinearLayout.VERTICAL);
+        style(group, s, null, null);
+        TextView caption = new TextView(context);
+        caption.setText(slot.label);
+        caption.setTextSize(s[SIZE]);
+        caption.setTextColor(Integer.rotateRight(s[FG], 8));
+        caption.setGravity(gravity(s[ALIGN]));
+        applyTypeface(caption, slot.fontFamily, slot.registeredFont, s[WEIGHT]);
+        Spinner spinner = new Spinner(context);
+        slot.spinner = spinner;
+        spinner.setId(View.generateViewId());
+        spinner.setSaveEnabled(false);
+        caption.setLabelFor(spinner.getId());
+        group.addView(caption, MATCH_PARENT, WRAP_CONTENT);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        params.topMargin = dp(s[GAP]);
+        group.addView(spinner, params);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(context,
+                android.R.layout.simple_spinner_item, labels) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView text = (TextView)super.getView(position, convertView, parent);
+                text.setTextColor(caption.getCurrentTextColor());
+                text.setTextSize(s[SIZE]);
+                text.setTypeface(caption.getTypeface());
+                return text;
+            }
+        };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setEnabled(labels.length != 0);
+        restoreSelection(slot);
+        spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int index, long itemId) {
+                // Layout can deliver initial or superseded selections after render returns.
+                if (index == s[STATE] || index != spinner.getSelectedItemPosition()
+                        || !live(spinner) || !mounted(spinner) || renderedGeneration != generation) return;
+                if (selectOption(slot.id, index)) {
+                    s[STATE] = index;
+                    advance(false);
+                } else {
+                    restoreSelection(slot);
+                }
+            }
+        });
+        attach(group, slot);
     }
 
     // JNI supplies fresh arrays for every element. No native references escape.
@@ -1370,11 +1454,26 @@ public final class BurinComponents extends ScrollView {
                 }
                 return;
             case LINK: case SUBMIT:
-                Button button = new Button(context);
+                if (s[CHOICE] == SELECT) {
+                    attachSelect(slot);
+                    return;
+                }
+                Button button = s[CHOICE] == CHECKBOX ? new CheckBox(context) : new Button(context);
                 button.setAllCaps(false);
                 button.setText(label);
                 style(button, s, family, registered);
-                button.setOnClickListener(this::perform);
+                if (button instanceof CheckBox) {
+                    CheckBox check = (CheckBox)button;
+                    check.setChecked(s[STATE] != 0);
+                    check.setButtonTintList(ColorStateList.valueOf(check.getCurrentTextColor()));
+                    // Android toggles before onClick. Only activation changes the model.
+                    check.setOnClickListener(v -> {
+                        perform(v);
+                        check.setChecked(slot.style[STATE] != 0);
+                    });
+                } else {
+                    button.setOnClickListener(this::perform);
+                }
                 attach(button, slot);
                 return;
             case HEADING: case TITLE: case TEXT: case CAPTION:
