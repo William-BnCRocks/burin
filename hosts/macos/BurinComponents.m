@@ -591,18 +591,18 @@ static NSString *SecureValue(NSSecureTextField *field) {
         id container = parents.lastObject;
         BurinFlow *group = [container isKindOfClass:BurinFlow.class] ? container : nil;
         BurinStack *parent = group ? nil : container;
-        if (layout.arranged && (e.role == BURIN_ROW || e.role == BURIN_COLUMN)) {
+        if (BurinUsesFlow(e, layout, limit)) {
             BurinFlow *flow = [[BurinFlow alloc] initWithElement:e layout:layout viewport:_scroll
                                                                 index:i offsets:offsets];
             BurinApplyStyle(flow, e);
-            if (group) [group addSlot:flow track:layout];
+            if (group) [group addSlot:flow track:layout element:e];
             else Add(parent, flow, parent == _root ? limit : 0);
             [parents addObject:flow];
             continue;
         }
         if (group && e.role != BURIN_END) {
             parent = Stack((BurinElement){ .role = BURIN_COLUMN });
-            [group addSlot:parent track:layout];
+            [group addSlot:parent track:layout element:e];
         }
         // Only the app's own children are capped, never nested groups.
         CGFloat cap = parent == _root ? limit : 0;
@@ -686,6 +686,9 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 button.tag = e.id;
                 if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
                 BurinApplyStyle(button, e);
+                // A long title may wrap. It must not enlarge a capped window.
+                if (limit) [button setContentCompressionResistancePriority:NSLayoutPriorityDragThatCannotResizeWindow - 1
+                                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
                 NSSize size = button.intrinsicContentSize;
                 [button.heightAnchor constraintGreaterThanOrEqualToConstant:size.height + 2*e.padding].active = YES;
                 if (parent.orientation == NSUserInterfaceLayoutOrientationHorizontal) {

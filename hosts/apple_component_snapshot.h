@@ -136,11 +136,19 @@ typedef NSStackView BurinStack;
 #endif
 @end
 
+// A capped plain row can run out of room even without explicit tracks.
+// Use the same wrapping layout as arranged rows, keeping each field and
+// its label in one slot. Uncapped stacks retain native sizing.
+static BOOL BurinUsesFlow(BurinElement element, BurinLayout layout, uint16_t limit) {
+    if (layout.arranged) return element.role == BURIN_ROW || element.role == BURIN_COLUMN;
+    return limit && (element.role == BURIN_ROW || element.role == BURIN_NAV);
+}
+
 @interface BurinFlow : BurinView
 + (NSDictionary *)offsetsIn:(BurinViewport *)viewport;
 - (instancetype)initWithElement:(BurinElement)e layout:(BurinLayout)layout viewport:(BurinViewport *)viewport
                          index:(uint32_t)index offsets:(NSDictionary *)offsets;
-- (void)addSlot:(BurinView *)slot track:(BurinLayout)track;
+- (void)addSlot:(BurinView *)slot track:(BurinLayout)track element:(BurinElement)element;
 @end
 
 @implementation BurinFlow {
@@ -154,6 +162,8 @@ typedef NSStackView BurinStack;
     BurinView *_document;
     NSMutableArray<BurinView *> *_slots;
     NSMutableData *_tracks;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_fieldInsets;
+    uint16_t _lineAlignment;
     CGSize _lastBounds;
     CGSize _natural, _naturalViewport;
     BOOL _hasNatural;
@@ -181,7 +191,8 @@ typedef NSStackView BurinStack;
                          index:(uint32_t)index offsets:(NSDictionary *)offsets {
     if (!(self = [super initWithFrame:CGRectZero])) return nil;
     _layout = layout;
-    _row = e.role == BURIN_ROW;
+    _row = e.role == BURIN_ROW || e.role == BURIN_NAV;
+    if (!layout.arranged) _lineAlignment = e.align;
     _padding = e.padding;
     _gap = e.gap;
     _minHeight = e.min_height;
@@ -211,9 +222,13 @@ typedef NSStackView BurinStack;
     return self;
 }
 
-- (void)addSlot:(BurinView *)slot track:(BurinLayout)track {
+- (void)addSlot:(BurinView *)slot track:(BurinLayout)track element:(BurinElement)element {
     _hasNatural = NO;
     [_tracks appendBytes:&track length:sizeof(track)];
+    if (!_layout.arranged && element.role == BURIN_TEXTAREA) {
+        if (!_fieldInsets) _fieldInsets = [NSMutableDictionary dictionary];
+        _fieldInsets[@(_slots.count)] = @(2 * element.padding);
+    }
     [_slots addObject:slot];
     [(_document ?: self) addSubview:slot];
 }
@@ -254,6 +269,15 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
 #endif
 }
 
+- (void)alignFrom:(NSUInteger)first to:(NSUInteger)end height:(CGFloat)height {
+    for (NSUInteger i = first; i < end; ++i) {
+        CGRect frame = _slots[i].frame;
+        CGFloat slack = height - frame.size.height;
+        frame.origin.y += _lineAlignment == 1 ? slack / 2 : slack;
+        _slots[i].frame = frame;
+    }
+}
+
 - (CGSize)measureWidth:(CGFloat)width height:(CGFloat)height place:(BOOL)place {
     // A row first asks for each natural width, then for the wrapped height
     // at the chosen width. Reuse the unconstrained result inside nested rows
@@ -284,6 +308,24 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
         CGFloat available = main > 0 ? MAX(0, main - 2 * _padding - gap) : -1;
         burin_ui_distribute(tracks, sizes, (uint32_t)count, available);
     }
+    // The editor itself has no intrinsic width. Account for its insets
+    // as well as its label, then let fields share the room left by links.
+    // On overflow a field gets its own line at the full available width.
+    if (wrap && _fieldInsets.count) {
+        for (NSNumber *key in _fieldInsets) {
+            CGFloat inset = _fieldInsets[key].doubleValue;
+            sizes[key.unsignedIntegerValue] += inset;
+            naturalWidth += inset;
+        }
+        if (inner) {
+            CGFloat spare = inner - naturalWidth - gap;
+            for (NSNumber *key in _fieldInsets) {
+                NSUInteger i = key.unsignedIntegerValue;
+                sizes[i] = spare < 0 ? inner : sizes[i] + floor(spare / _fieldInsets.count);
+            }
+        }
+    }
+    NSUInteger first = 0;
     CGFloat lineWidth = 0, lineHeight = 0, lineTop = _padding;
     CGFloat cross = 0, extent = gap + 2 * _padding;
     for (NSUInteger i = 0; i < count; ++i) {
@@ -291,6 +333,8 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
         if (wrap) {
             CGFloat itemWidth = inner ? MIN(inner, sizes[i]) : sizes[i];
             if (inner && lineWidth && lineWidth + _gap + itemWidth > inner) {
+                if (place && _lineAlignment) [self alignFrom:first to:i height:lineHeight];
+                first = i;
                 lineTop += lineHeight + _gap;
                 lineHeight = lineWidth = 0;
             }
@@ -304,6 +348,7 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
             cross = MAX(cross, Measure(_slots[i], sizes[i]).height);
         }
     }
+    if (wrap && place && _lineAlignment) [self alignFrom:first to:count height:lineHeight];
     CGFloat content = row ? cross + 2 * _padding : extent;
     if (!height) height = MAX(_minHeight, content);
     if (!width) width = row ? extent : naturalWidth + 2 * _padding;

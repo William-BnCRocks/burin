@@ -490,24 +490,25 @@ static UILabel *Label(const BurinElement *element) {
     uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
     uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
     const BurinLayout *layouts = burin_ui_layouts();
+    uint16_t limit = burin_ui_max_width();
     for (uint32_t i = start; i < end; ++i) {
         BurinElement e = items[i];
         BurinLayout layout = layouts[i];
         id container = parents.lastObject;
         BurinFlow *group = [container isKindOfClass:BurinFlow.class] ? container : nil;
         BurinStack *parent = group ? nil : container;
-        if (layout.arranged && (e.role == BURIN_ROW || e.role == BURIN_COLUMN)) {
+        if (BurinUsesFlow(e, layout, limit)) {
             BurinFlow *flow = [[BurinFlow alloc] initWithElement:e layout:layout viewport:_scroll
                                                                 index:i offsets:offsets];
             BurinApplyStyle(flow, e);
-            if (group) [group addSlot:flow track:layout];
+            if (group) [group addSlot:flow track:layout element:e];
             else [parent addArrangedSubview:flow];
             [parents addObject:flow];
             continue;
         }
         if (group && e.role != BURIN_END) {
             parent = Stack((BurinElement){ .role = BURIN_COLUMN });
-            [group addSlot:parent track:layout];
+            [group addSlot:parent track:layout element:e];
         }
         NSString *text = String(e.text);
         switch (e.role) {
@@ -582,7 +583,6 @@ static UILabel *Label(const BurinElement *element) {
             }
         }
     }
-    uint16_t limit = burin_ui_max_width();
     if (limit && _root.alignment == UIStackViewAlignmentCenter)
         for (UIView *view in pageOnly ? (_page ? @[_page] : @[]) : _root.arrangedSubviews) Cap(_root, view, limit);
     if (pageOnly) return;
