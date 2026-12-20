@@ -75,6 +75,7 @@ public final class BurinComponents extends ScrollView {
     private static native byte[] payload(boolean body);
     private static native int viewport(float width);
     private static native float acceptedViewport();
+    private static native int maxWidth();
 
     private final Effects effects;
     private final ArrayDeque<Slot> parents = new ArrayDeque<>();
@@ -86,6 +87,8 @@ public final class BurinComponents extends ScrollView {
     private boolean rendering;
 
     private int viewportWidth, viewportHeight;
+    // The authored app content limit in dp, or zero for the full width.
+    private int maxContentWidth;
     // Logical widths in dp. The model value is process-wide like the model;
     // the rendered value is the bound this view's tree was projected with.
     private static float modelWidth = Float.NaN;
@@ -140,7 +143,23 @@ public final class BurinComponents extends ScrollView {
             // A ScrollView can pass identical UNSPECIFIED specs across IME resizes.
             invalidateMeasures(this);
         }
+        centerApp();
         super.onMeasure(width, height);
+    }
+
+    // The app box keeps the full width, background and breakpoints. Only its
+    // horizontal padding grows so the content stays within the authored limit.
+    private void centerApp() {
+        Object tag = getChildCount() == 1 ? getChildAt(0).getTag() : null;
+        if (!(tag instanceof Slot) || ((Slot)tag).role != APP) return;
+        Slot app = (Slot)tag;
+        int pad = dp(app.style[PAD]);
+        int extra = maxContentWidth == 0 ? 0
+                : Math.max(0, viewportWidth - 2 * pad - dp(maxContentWidth));
+        int left = pad + extra / 2, right = pad + extra - extra / 2;
+        ViewGroup box = app.box;
+        if (box.getPaddingLeft() != left || box.getPaddingRight() != right)
+            box.setPadding(left, box.getPaddingTop(), right, box.getPaddingBottom());
     }
 
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
@@ -255,12 +274,13 @@ public final class BurinComponents extends ScrollView {
             boolean active = !collapsed();
             row = active && slot.role == ROW;
             int n = getChildCount(), pad = getPaddingLeft() + getPaddingRight();
+            int padY = getPaddingTop() + getPaddingBottom();
             int gaps = Math.max(0, n - 1) * dp(s[GAP]);
             int w = MeasureSpec.getMode(width) == MeasureSpec.UNSPECIFIED
                     ? -1 : Math.max(0, MeasureSpec.getSize(width) - pad);
             if (w < 0 && scrollWidth >= 0) w = Math.max(0, scrollWidth - pad);
             int h = s[SCROLL] != 0 ? scrollBudget : limit(height);
-            int innerH = h < 0 ? -1 : Math.max(0, h - pad);
+            int innerH = h < 0 ? -1 : Math.max(0, h - padY);
             float density = getResources().getDisplayMetrics().density;
             if (sizes.length != n) {
                 layouts = new int[n * LAYOUT_FIELDS];
@@ -296,7 +316,7 @@ public final class BurinComponents extends ScrollView {
                 main += row ? child.getMeasuredWidth() : child.getMeasuredHeight();
                 cross = Math.max(cross, row ? child.getMeasuredHeight() : child.getMeasuredWidth());
             }
-            int desired = Math.max(getMinimumHeight(), pad + (row ? cross : main));
+            int desired = Math.max(getMinimumHeight(), padY + (row ? cross : main));
             if (h >= 0) desired = s[SCROLL] != 0 ? Math.max(h, desired) : h;
             int desiredWidth = Math.max(scrollWidth, pad + (row ? main : cross));
             setMeasuredDimension(resolveSize(desiredWidth, width),
@@ -841,6 +861,7 @@ public final class BurinComponents extends ScrollView {
         boolean ok;
         try {
             ok = render() && parents.isEmpty() && getChildCount() == 1;
+            maxContentWidth = maxWidth();
         } finally {
             offsets.clear();
             rendering = false;

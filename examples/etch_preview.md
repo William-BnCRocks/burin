@@ -64,6 +64,17 @@ contains a draft or a failed destination. Follow a same-origin link or enter `/s
 navigate all three together. The loopback host accepts GET only. Query strings
 are allowed and do not change which static file is served.
 
+Relative links and form actions in a pane resolve against its committed page
+URL, which is the final URL after a redirect. The toolbar resolves from the app
+root. A GET form replaces the action's query with its data. A POST keeps the
+query. Neither sends a fragment. A link that differs from the committed page
+only by its fragment makes no request. A fragment link scrolls only its pane.
+The element with that id or anchor name is brought into view, including inside
+scrollable containers. `#` and `#top` scroll to the top. A missing target does
+nothing. Fragment scrolls are not added to history. The target is aligned to
+the top-left edge. The page's `scroll-margin`, `scroll-padding`, smooth
+scrolling and `:target` styles are not applied.
+
 ## Build files only
 
     zig build etch-preview "-Dcomponent-app=examples/navigation.zig" -Dsluice=false -j1

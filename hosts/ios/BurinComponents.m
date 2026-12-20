@@ -57,6 +57,13 @@ static UIStackView *Stack(BurinElement e) {
     return stack;
 }
 
+// Below the app's maximum width, the root centres a child inside its padding.
+static void Cap(UIStackView *root, UIView *view, uint16_t limit) {
+    NSLayoutConstraint *fill = [view.widthAnchor constraintEqualToAnchor:root.layoutMarginsGuide.widthAnchor];
+    fill.priority = UILayoutPriorityRequired - 1;
+    [NSLayoutConstraint activateConstraints:@[fill, [view.widthAnchor constraintLessThanOrEqualToConstant:limit]]];
+}
+
 static UILabel *Label(const BurinElement *element) {
     BurinElement e = *element;
     UILabel *label = [UILabel new];
@@ -483,24 +490,25 @@ static UILabel *Label(const BurinElement *element) {
     uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
     uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
     const BurinLayout *layouts = burin_ui_layouts();
+    uint16_t limit = burin_ui_max_width();
     for (uint32_t i = start; i < end; ++i) {
         BurinElement e = items[i];
         BurinLayout layout = layouts[i];
         id container = parents.lastObject;
         BurinFlow *group = [container isKindOfClass:BurinFlow.class] ? container : nil;
         BurinStack *parent = group ? nil : container;
-        if (layout.arranged && (e.role == BURIN_ROW || e.role == BURIN_COLUMN)) {
+        if (BurinUsesFlow(e, layout, limit, group.row)) {
             BurinFlow *flow = [[BurinFlow alloc] initWithElement:e layout:layout viewport:_scroll
                                                                 index:i offsets:offsets];
             BurinApplyStyle(flow, e);
-            if (group) [group addSlot:flow track:layout];
+            if (group) [group addSlot:flow track:layout element:e];
             else [parent addArrangedSubview:flow];
             [parents addObject:flow];
             continue;
         }
         if (group && e.role != BURIN_END) {
             parent = Stack((BurinElement){ .role = BURIN_COLUMN });
-            [group addSlot:parent track:layout];
+            [group addSlot:parent track:layout element:e];
         }
         NSString *text = String(e.text);
         switch (e.role) {
@@ -512,6 +520,7 @@ static UILabel *Label(const BurinElement *element) {
                 UIStackView *stack = Stack(e);
                 if (e.role == BURIN_APP) {
                     _root = stack;
+                    if (burin_ui_max_width()) stack.alignment = UIStackViewAlignmentCenter;
                     self.backgroundColor = Color(e.background);
                     stack.backgroundColor = UIColor.clearColor;
                 } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
@@ -574,6 +583,8 @@ static UILabel *Label(const BurinElement *element) {
             }
         }
     }
+    if (limit && _root.alignment == UIStackViewAlignmentCenter)
+        for (UIView *view in pageOnly ? (_page ? @[_page] : @[]) : _root.arrangedSubviews) Cap(_root, view, limit);
     if (pageOnly) return;
     _root.translatesAutoresizingMaskIntoConstraints = NO;
     [_scroll addSubview:_root];

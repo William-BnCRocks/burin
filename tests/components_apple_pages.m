@@ -28,6 +28,8 @@ int burin_ui_set_viewport_width(float width) {
     return 0; // The fixture has the same elements at every width.
 }
 float burin_ui_viewport_width(void) { return viewportWidth; }
+static uint16_t maxWidth;
+uint16_t burin_ui_max_width(void) { return maxWidth; }
 // The solver itself is tested in Zig. This fixture checks the geometry passed
 // through the host boundary and the resulting native control frames.
 int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available) {
@@ -52,10 +54,16 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     return tree;
 }
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
-// Drafts over eight bytes are refused, as an overlong value would be.
+// Drafts over eight bytes are refused, as an overlong value would be. The
+// note with ID 3 keeps its last accepted value.
+static char noteValue[9];
 int burin_ui_edit(uint32_t id, const char *text, uint32_t len) {
-    (void)id; (void)text;
-    return len <= 8;
+    if (len > 8) return 0;
+    if (id == 3) {
+        if (len) memcpy(noteValue, text, len);
+        noteValue[len] = 0;
+    }
+    return 1;
 }
 static uint32_t enabled, mode, selected, sequence, opener, activated, calls;
 static NSString *query;
@@ -620,7 +628,503 @@ static BOOL CheckRefusedDraft(void) {
     return YES;
 }
 
+static BOOL Spans(View *host, NSString *text, CGFloat x, CGFloat width) {
+    View *label = FindLabel(host, text);
+    if (!label) return NO;
 #if TARGET_OS_IOS
+    CGRect frame = [label convertRect:label.bounds toView:host];
+#else
+    // A text field's frame extends past the alignment rectangle it is laid out by.
+    CGRect frame = [label.superview convertRect:[label alignmentRectForFrame:label.frame] toView:host];
+#endif
+    return fabs(frame.origin.x - x) < 0.5 && fabs(frame.size.width - width) < 0.5;
+}
+
+// The app's maximum width centres the shell and page inside the padding,
+// while the root and the offered viewport keep the full window width.
+static BOOL CheckMaxWidth(uint16_t limit) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = limit;
+    Push(BURIN_APP, "Example");
+    tree[0].padding = 16;
+    Push(BURIN_TEXT, "Shell");
+    Push(BURIN_PAGE, "Current");
+    Push(BURIN_TEXT, "Body");
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1440, 400) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 1440, 400);
+    View *root = [host valueForKey:@"root"];
+    View *body = FindLabel(host, @"Body");
+    CGFloat x = limit ? 180 : 16, width = limit ? 1080 : 1408;
+    if (!body || root.frame.size.width != 1440 || viewportWidth != 1440 ||
+        !Spans(host, @"Shell", x, width) || !Spans(host, @"Body", x, width)) return NO;
+    // Narrower than the limit and padding, content fills the padded width.
+    Resize(host, 800, 400);
+    if (root.frame.size.width != 800 || body != FindLabel(host, @"Body") ||
+        !Spans(host, @"Shell", 16, 768) || !Spans(host, @"Body", 16, 768)) return NO;
+    Resize(host, 1440, 400);
+    if (root.frame.size.width != 1440 || body != FindLabel(host, @"Body") ||
+        !Spans(host, @"Shell", x, width) || !Spans(host, @"Body", x, width)) return NO;
+    // A different page replaces only the page under the retained shell.
+    View *shell = FindLabel(host, @"Shell");
+    tree[2].value = "next";
+    tree[3].text = "Next";
+    [(id<Refresh>)host render];
+    Resize(host, 1440, 400);
+    BOOL fits = root == [host valueForKey:@"root"] && shell == FindLabel(host, @"Shell") &&
+        !FindLabel(host, @"Body") && Spans(host, @"Shell", x, width) && Spans(host, @"Next", x, width);
+    maxWidth = 0;
+    return fits;
+}
+
+static CGRect Placed(View *host, View *view) {
+#if TARGET_OS_IOS
+    return [view convertRect:view.bounds toView:host];
+#else
+    // AppKit lays a control out by its alignment rectangle, not its frame.
+    CGRect frame = [view.superview convertRect:[view alignmentRectForFrame:view.frame] toView:host];
+    // Measure from the top as UIKit does.
+    frame.origin.y = host.bounds.size.height - CGRectGetMaxY(frame);
+    return frame;
+#endif
+}
+
+// The native control that edits a field, not its label.
+static View *Control(TestEditor *editor) {
+#if TARGET_OS_IOS
+    return editor;
+#else
+    return editor.enclosingScrollView;
+#endif
+}
+
+static BOOL Inside(CGRect frame, CGFloat width) {
+    return frame.size.width >= 1 && CGRectGetMinX(frame) > 23.5 && CGRectGetMaxX(frame) < width - 23.5;
+}
+
+// A plain row under the app's maximum width shrinks and grows back with the
+// window. Where its note and link fit they stay side by side. Where they do
+// not, each control keeps the padded width and the link moves below the note.
+// The editor, the link and the typed note survive every resize.
+static BOOL CheckCappedRow(uint16_t limit, BOOL nested) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = limit;
+    Push(BURIN_APP, "Example");
+    tree[0].padding = 24;
+    Push(BURIN_PAGE, "Sign in");
+    Push(BURIN_FORM, "");
+    // A native column must include the natural width of a nested row.
+    if (nested) {
+        Push(BURIN_ROW, "");
+        Push(BURIN_COLUMN, "");
+    }
+    Push(BURIN_ROW, "");
+    tree[used - 1].gap = 8;
+    Push(BURIN_TEXTAREA, "Note");
+    tree[used - 1].id = 3;
+    Push(BURIN_LINK, "Forgotten password");
+    tree[used - 1].id = 4;
+    Push(BURIN_END, "");
+    if (nested) {
+        Push(BURIN_END, "");
+        Push(BURIN_END, "");
+    }
+    Push(BURIN_SUBMIT, "Sign in");
+    tree[used - 1].id = 5;
+    for (int i = 0; i < 3; ++i) Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 400)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 320, 400);
+    TestEditor *editor = (TestEditor *)[host viewWithTag:3];
+    View *link = [host viewWithTag:4], *submit = [host viewWithTag:5];
+    if (![editor isKindOfClass:[TestEditor class]] || !link || !submit) return NO;
+    noteValue[0] = 0;
+    Type(editor, @"Hello");
+    CGRect fields[2], links[2];
+    // Without a limit only a width where the row fits is checked.
+    const CGFloat widths[] = { 320, 160, 100, 160, 320 };
+    for (NSUInteger i = 0; i < (limit ? sizeof(widths) / sizeof(widths[0]) : 1); ++i) {
+        CGFloat width = widths[i];
+        Resize(host, width, 400);
+        if ([host viewWithTag:3] != editor || [host viewWithTag:4] != link || [host viewWithTag:5] != submit ||
+            ![Draft(editor) isEqual:@"Hello"] || strcmp(noteValue, "Hello")) return NO;
+        CGRect field = Placed(host, Control(editor)), action = Placed(host, link);
+        if (CGRectIntersectsRect(field, action)) return NO;
+        if (width == 320 && (field.size.width < 1 || action.size.width < 1 ||
+            (CGRectGetMaxX(field) > CGRectGetMinX(action) && CGRectGetMaxX(action) > CGRectGetMinX(field))))
+            return NO;
+        if (!limit) continue;
+        // The same width must give the same placement in both directions.
+        if (i < 2) {
+            fields[i] = field;
+            links[i] = action;
+        } else if (i > 2 && (!CGRectEqualToRect(fields[4 - i], field) || !CGRectEqualToRect(links[4 - i], action)))
+            return NO;
+        // The window, and so the app, take the width offered.
+        if (host.bounds.size.width != width || !Inside(field, width) || !Inside(action, width) ||
+            !Inside(Placed(host, submit), width)) return NO;
+        if (width == 100) {
+            View *caption = FindLabel(host, @"Note");
+            if (!caption) return NO;
+            CGRect label = Placed(host, caption);
+            if (fabs(CGRectGetMinX(field) - 24) > 0.5 || fabs(field.size.width - 52) > 0.5 ||
+                CGRectGetMinY(field) < CGRectGetMaxY(label) - 0.5 ||
+                CGRectGetMinY(action) < CGRectGetMaxY(field) - 0.5) return NO;
+        }
+    }
+    maxWidth = 0;
+    return YES;
+}
+
+// The outermost native view a flow placed for a control.
+static View *Slot(View *view) {
+    View *slot = view.superview;
+    while ([slot.superview isKindOfClass:[Stack class]]) slot = slot.superview;
+    return slot;
+}
+
+static BOOL Bounded(CGRect frame, CGSize size) {
+    return isfinite(frame.origin.x) && isfinite(frame.origin.y) && isfinite(frame.size.width) &&
+        isfinite(frame.size.height) && frame.size.width >= 0 && frame.size.height > 0 &&
+        CGRectGetMinX(frame) >= 0 && CGRectGetMinY(frame) >= 0 &&
+        CGRectGetMaxX(frame) <= size.width + 0.5 && CGRectGetMaxY(frame) <= size.height + 0.5;
+}
+
+// Ask for layout without changing the viewport or the row width.
+static BOOL CheckLinkHeight(View *host, CGFloat expected) {
+    Resize(host, host.bounds.size.width, host.bounds.size.height);
+    View *row = Slot([host viewWithTag:7]).superview, *submit = [host viewWithTag:5];
+    if (!row || !submit) return NO;
+    return fabs(row.bounds.size.height - expected) < 0.5 &&
+           fabs(CGRectGetMinY(Placed(host, submit)) - CGRectGetMaxY(Placed(host, row))) < 0.5;
+}
+
+// Cross the point where padding consumes all available width. Each link
+// gets a separate line and the submit button stays below the row. Restore
+// the same geometry on the way back, including inside a native column.
+static BOOL CheckPaddedRow(BOOL nested, BOOL groupLink) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = 360;
+    const uint16_t inset = 24, padding = 30, gap = 8;
+    const CGFloat edge = 2 * (inset + padding);
+    Push(BURIN_APP, "Example");
+    tree[0].padding = inset;
+    Push(BURIN_PAGE, "Account");
+    Push(BURIN_FORM, "");
+    if (nested) {
+        Push(BURIN_ROW, "");
+        Push(BURIN_COLUMN, "");
+    }
+    Push(BURIN_ROW, "");
+    tree[used - 1].padding = padding;
+    tree[used - 1].gap = gap;
+    if (groupLink) Push(BURIN_ROW, "");
+    const uint32_t link = used;
+    Push(BURIN_LINK, "Help");
+    tree[used - 1].id = 6;
+    if (groupLink) Push(BURIN_END, "");
+    Push(BURIN_LINK, "Reset");
+    tree[used - 1].id = 7;
+    Push(BURIN_END, "");
+    if (nested) {
+        Push(BURIN_END, "");
+        Push(BURIN_END, "");
+    }
+    Push(BURIN_SUBMIT, "Sign in");
+    tree[used - 1].id = 5;
+    for (int i = 0; i < 3; ++i) Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 400)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 320, 400);
+    View *help = [host viewWithTag:6], *reset = [host viewWithTag:7], *submit = [host viewWithTag:5];
+    if (!help || !reset || !submit) return NO;
+    CGRect rows[3], firsts[3], seconds[3], submits[3];
+    const CGFloat widths[] = { 320, edge - 1, edge, edge + 1, edge, edge - 1, 320 };
+    for (NSUInteger i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        CGFloat width = widths[i], room = width - 2 * inset;
+        Resize(host, width, 400);
+        if ([host viewWithTag:6] != help || [host viewWithTag:7] != reset || [host viewWithTag:5] != submit ||
+            host.bounds.size.width != width) return NO;
+        View *first = groupLink ? Slot(help).superview : Slot(help);
+        View *second = Slot(reset), *row = first.superview;
+        if (!row || second.superview != row) return NO;
+        // A zero-width stack or flow must not paint its previous children.
+        if (first.hidden != (width <= edge) || second.hidden != (width <= edge)) return NO;
+        CGSize size = row.bounds.size;
+        CGRect one = first.frame, two = second.frame, placed = Placed(host, row), below = Placed(host, submit);
+        if (!isfinite(size.height) || !Bounded(one, size) || !Bounded(two, size) ||
+            CGRectGetMinY(below) < CGRectGetMaxY(placed) - 0.5 || !Inside(below, width)) return NO;
+        if (width > edge + 1) {
+            if (one.origin.y != two.origin.y || fabs(CGRectGetMinX(two) - CGRectGetMaxX(one) - gap) > 0.5 ||
+                size.width < CGRectGetMaxX(two) + padding - 0.5 || size.width > room + 0.5 ||
+                (!nested && fabs(size.width - room) > 0.5)) return NO;
+        } else {
+            CGFloat available = MAX(0, width - edge);
+            if (fabs(size.width - room) > 0.5 || fabs(one.size.width - available) > 0.01 ||
+                fabs(two.size.width - available) > 0.01 || fabs(CGRectGetMinY(two) - CGRectGetMaxY(one) - gap) > 0.5 ||
+                size.height < CGRectGetMaxY(two) + padding - 0.5) return NO;
+        }
+        if (nested && !groupLink && width == edge + 1) {
+            // A height change can invalidate the outer row's size without
+            // changing the nested row's width. Its links must still occupy
+            // one point each immediately after the sizing pass.
+            Scroll *viewport = Pane(row);
+            View *outer = Slot(row).superview;
+            if (!viewport || !outer) return NO;
+            CGRect original = viewport.frame, shorter = original;
+            CGRect helpFrame = help.frame, resetFrame = reset.frame;
+            shorter.size.height -= 1;
+            viewport.frame = shorter;
+            [outer intrinsicContentSize];
+            BOOL same = CGRectEqualToRect(one, first.frame) && CGRectEqualToRect(two, second.frame) &&
+                        CGRectEqualToRect(helpFrame, help.frame) && CGRectEqualToRect(resetFrame, reset.frame);
+            viewport.frame = original;
+            if (!same) return NO;
+        }
+        if (i < 3) {
+            rows[i] = placed;
+            firsts[i] = one;
+            seconds[i] = two;
+            submits[i] = below;
+        } else if (i > 3 && (!CGRectEqualToRect(rows[6 - i], placed) || !CGRectEqualToRect(firsts[6 - i], one) ||
+                             !CGRectEqualToRect(seconds[6 - i], two) || !CGRectEqualToRect(submits[6 - i], below)))
+            return NO;
+    }
+    // Changing a nested link can wrap its sibling without changing the
+    // row width. Both the expansion and the shrink must be visible now.
+    if (groupLink && !nested) {
+        View *row = Slot(reset).superview;
+        if (!row) return NO;
+        CGFloat initial = row.intrinsicContentSize.height;
+        NSString *title = @"Help for the current project, setup and documentation";
+#if TARGET_OS_IOS
+        UIButton *button = (UIButton *)help;
+        UIButtonConfiguration *original = button.configuration;
+        NSAttributedString *saved = original.attributedTitle;
+#else
+        NSButton *button = (NSButton *)help;
+        NSAttributedString *saved = button.attributedTitle;
+#endif
+        if (!saved.length) return NO;
+        NSAttributedString *longTitle = [[NSAttributedString alloc] initWithString:title
+            attributes:[saved attributesAtIndex:0 effectiveRange:NULL]];
+#if TARGET_OS_IOS
+        UIButtonConfiguration *change = [original copy];
+        change.attributedTitle = longTitle;
+        button.configuration = change;
+#else
+        button.attributedTitle = longTitle;
+#endif
+        [help invalidateIntrinsicContentSize];
+        CGFloat larger = row.intrinsicContentSize.height;
+        if (larger <= initial || !CheckLinkHeight(host, larger)) return NO;
+#if TARGET_OS_IOS
+        button.configuration = original;
+#else
+        button.attributedTitle = saved;
+#endif
+        [help invalidateIntrinsicContentSize];
+        CGFloat restored = row.intrinsicContentSize.height;
+        if (restored != initial || !CheckLinkHeight(host, initial)) return NO;
+
+        // Applications change the Zig projection. The host must reflow it
+        // without a sizing call from the app or a change in viewport width.
+        tree[link].text = title.UTF8String;
+        [(id<Refresh>)host render];
+        if (!CheckLinkHeight(host, larger)) return NO;
+        tree[link].text = "Help";
+        [(id<Refresh>)host render];
+        if (!CheckLinkHeight(host, initial)) return NO;
+    }
+    maxWidth = 0;
+    return YES;
+}
+
+static void ChangeLabel(View *label, NSString *text) {
+#if TARGET_OS_IOS
+    ((UILabel *)label).text = text;
+#else
+    ((NSTextField *)label).stringValue = text;
+#endif
+    [label invalidateIntrinsicContentSize];
+}
+
+// A fixed track has the same width when collapsed. Use its controls'
+// natural positions there to check the result beside a taller group.
+static BOOL CheckRowTracks(uint32_t role, uint16_t limit) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = limit;
+    const uint16_t track = 180, gap = 4;
+    Push(BURIN_APP, "Example");
+    Push(BURIN_PAGE, "Current");
+    Push(BURIN_ROW, "");
+    tree[used - 1].gap = gap;
+    layouts[used - 1] = (BurinLayout){ .arranged = 1, .collapse_below = track + gap };
+    Push(role, "");
+    layouts[used - 1] = (BurinLayout){ .tracked = 1, .fixed = track };
+    tree[used - 1].border_width = 2;
+    tree[used - 1].gap = 6;
+    Push(BURIN_ROW, "");
+    Push(BURIN_TEXT, "Status");
+    Push(BURIN_END, "");
+    Push(BURIN_TEXT, "Summary");
+    tree[used - 1].min_height = 40;
+    Push(BURIN_TEXT, "Notes");
+    Push(BURIN_END, "");
+    Push(BURIN_COLUMN, "");
+    layouts[used - 1] = (BurinLayout){ .tracked = 1, .weight = 1 };
+    Push(BURIN_TEXT, "Detail");
+    tree[used - 1].min_height = 300;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    Push(BURIN_TEXT, "Footer");
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, track, 600)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    CGRect natural[3];
+    NSArray<NSString *> *labels = @[@"Status", @"Summary", @"Notes"];
+    // At the breakpoint the fixed track and gap consume every point.
+    // One point wider, the same controls should be visible again.
+    View *detail = nil;
+    const CGFloat widths[] = { track, 720, track + gap, track + gap + 1, 720, track };
+    for (NSUInteger pass = 0; pass < sizeof(widths) / sizeof(*widths); ++pass) {
+        Resize(host, widths[pass], 600);
+        View *surface = FindLabel(host, @"Status");
+        while (surface && surface.layer.borderWidth != 2) surface = surface.superview;
+        if (!surface || surface.bounds.size.width != track) return NO;
+        for (NSUInteger j = 0; j < labels.count; ++j) {
+            View *leaf = FindLabel(surface, labels[j]);
+            if (!leaf) return NO;
+            CGRect frame = Placed(host, leaf);
+            if (!pass) natural[j] = frame;
+            else if (!CGRectEqualToRect(frame, natural[j])) return NO;
+        }
+        View *current = FindLabel(host, @"Detail");
+        if (!pass) detail = current;
+        if (!detail || detail != current ||
+            Slot(detail).hidden != (widths[pass] == track + gap)) return NO;
+        if (widths[pass] == 720) {
+            View *footer = FindLabel(host, @"Footer");
+            if (!footer || surface.bounds.size.height != 300 ||
+                CGRectGetMaxY(Placed(host, surface)) != CGRectGetMinY(Placed(host, footer))) return NO;
+        }
+    }
+    // Repeat the edit at a new width before layout. Neither measurement
+    // can outlive the text used to compute it.
+    View *summary = FindLabel(host, @"Summary");
+    View *column = Slot(summary).superview;
+    if (!summary || !column) return NO;
+    CGRect original = column.frame;
+    for (int step = 0; step < 2; ++step) {
+        CGFloat width = step ? track - 10 : track;
+        if (step) {
+            CGRect frame = column.frame;
+            frame.size.width = width;
+            column.frame = frame;
+        }
+        if (column.bounds.size.width != width) return NO;
+        CGFloat before = column.intrinsicContentSize.height;
+        ChangeLabel(summary, @"One\nTwo\nThree\nFour\nFive");
+        CGFloat after = column.intrinsicContentSize.height;
+        ChangeLabel(summary, @"Summary");
+        CGFloat restored = column.intrinsicContentSize.height;
+        if (column.bounds.size.width != width || after <= before || restored != before) return NO;
+    }
+    column.frame = original;
+    maxWidth = 0;
+    return YES;
+}
+
+#if TARGET_OS_IOS
+// A capped row follows UIKit's reading direction. Two links stay on
+// the first line and the third wraps to the same leading edge.
+static BOOL CheckMirroredRow(uint32_t role) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    maxWidth = 360;
+    const uint16_t inset = 24, padding = 10, gap = 8;
+    Push(BURIN_APP, "Example");
+    tree[0].padding = inset;
+    Push(BURIN_PAGE, "Account");
+    Push(role, "");
+    tree[used - 1].padding = padding;
+    tree[used - 1].gap = gap;
+    const char *names[] = { "Home", "Docs", "Help" };
+    for (int i = 0; i < 3; ++i) {
+        Push(BURIN_LINK, names[i]);
+        tree[used - 1].id = 6 + i;
+    }
+    for (int i = 0; i < 3; ++i) Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+    Resize(host, 600, 400);
+    View *row = Slot([host viewWithTag:6]).superview;
+    if (!row) return NO;
+    CGFloat narrow = 0;
+    CGRect wide[3];
+    for (int step = 0; step < 4; ++step) {
+        BOOL rtl = step < 3, wrapped = step == 1;
+        // Exercise inherited direction on the navigation bar and an
+        // explicit direction on the ordinary row, even at unchanged size.
+        BOOL inherited = NO;
+        if (@available(iOS 17.0, *)) {
+            if (role == BURIN_NAV) {
+                host.traitOverrides.layoutDirection = rtl ? UITraitEnvironmentLayoutDirectionRightToLeft
+                                                          : UITraitEnvironmentLayoutDirectionLeftToRight;
+                inherited = YES;
+            }
+        }
+        if (!inherited)
+            row.semanticContentAttribute = rtl ? UISemanticContentAttributeForceRightToLeft
+                                               : UISemanticContentAttributeForceLeftToRight;
+        Resize(host, wrapped ? narrow : 600, 400);
+        CGFloat width = row.bounds.size.width;
+        if ((!wrapped && width != maxWidth) ||
+            row.effectiveUserInterfaceLayoutDirection != (rtl ? UIUserInterfaceLayoutDirectionRightToLeft
+                                                              : UIUserInterfaceLayoutDirectionLeftToRight)) return NO;
+        CGFloat leading = padding;
+        for (int i = 0; i < 3; ++i) {
+            View *slot = Slot([host viewWithTag:6 + i]);
+            if (slot.superview != row || !Bounded(slot.frame, row.bounds.size)) return NO;
+            CGRect frame = slot.frame;
+            if (wrapped && i == 2) {
+                leading = padding;
+                if (CGRectGetMinY(frame) < CGRectGetMaxY(wide[0]) + gap - 0.5) return NO;
+            } else if (frame.origin.y != padding) return NO;
+            CGFloat start = rtl ? width - CGRectGetMaxX(frame) : CGRectGetMinX(frame);
+            if (fabs(start - leading) > 0.01) return NO;
+            if (step == 0) wide[i] = frame;
+            if (step == 2 && !CGRectEqualToRect(wide[i], frame)) return NO;
+            leading += frame.size.width + gap;
+        }
+        if (step == 0)
+            narrow = 2 * (inset + padding) + wide[0].size.width + gap + wide[1].size.width + ceil(wide[2].size.width / 2);
+    }
+    maxWidth = 0;
+    return YES;
+}
+
 int BurinCheckComponentPages(UIView *stage) {
     pageStage = stage;
 #else
@@ -638,6 +1142,17 @@ int main(void) {
         if (!CheckScrollRow(NO)) return 8;
         if (!CheckCommands()) return 9;
         if (!CheckRefusedDraft()) return 10;
+        if (!CheckMaxWidth(1080)) return 11;
+        if (!CheckMaxWidth(0)) return 12;
+        if (!CheckCappedRow(360, NO) || !CheckCappedRow(360, YES)) return 13;
+        if (!CheckCappedRow(0, NO)) return 14;
+        if (!CheckPaddedRow(NO, NO) || !CheckPaddedRow(YES, NO) ||
+            !CheckPaddedRow(NO, YES) || !CheckPaddedRow(YES, YES)) return 15;
+#if TARGET_OS_IOS
+        if (!CheckMirroredRow(BURIN_NAV) || !CheckMirroredRow(BURIN_ROW)) return 16;
+#endif
+        if (!CheckRowTracks(BURIN_COLUMN, 1080) || !CheckRowTracks(BURIN_CARD, 1080) ||
+            !CheckRowTracks(BURIN_FORM, 1080) || !CheckRowTracks(BURIN_COLUMN, 0)) return 17;
         return 0;
     }
 }

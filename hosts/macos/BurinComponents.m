@@ -59,15 +59,26 @@ static NSStackView *Stack(BurinElement e) {
     return stack;
 }
 
-static void Insert(NSStackView *stack, NSView *view, NSUInteger index) {
+// A nonzero limit caps the view within the padding. It fills below the
+// window's own size, so it never resizes the window or hugs its content.
+static void Insert(NSStackView *stack, NSView *view, NSUInteger index, CGFloat limit) {
     view.translatesAutoresizingMaskIntoConstraints = NO;
     [stack insertArrangedSubview:view atIndex:index];
-    if (stack.orientation == NSUserInterfaceLayoutOrientationVertical)
-        [view.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-2 * stack.edgeInsets.left].active = YES;
+    if (stack.orientation != NSUserInterfaceLayoutOrientationVertical) return;
+    CGFloat inset = 2 * stack.edgeInsets.left;
+    NSLayoutConstraint *fill = [view.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-inset];
+    if (limit) {
+        fill.priority = NSLayoutPriorityDragThatCannotResizeWindow;
+        [NSLayoutConstraint activateConstraints:@[
+            [view.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor constant:-inset],
+            [view.widthAnchor constraintLessThanOrEqualToConstant:limit],
+        ]];
+    }
+    fill.active = YES;
 }
 
-static void Add(NSStackView *stack, NSView *view) {
-    Insert(stack, view, stack.arrangedSubviews.count);
+static void Add(NSStackView *stack, NSView *view, CGFloat limit) {
+    Insert(stack, view, stack.arrangedSubviews.count, limit);
 }
 
 static NSTextField *Label(const BurinElement *element) {
@@ -148,8 +159,8 @@ static NSString *SecureValue(NSSecureTextField *field) {
     layout.alignment = NSLayoutAttributeLeading;
     layout.spacing = 0;
     layout.distribution = NSStackViewDistributionFill;
-    Add(layout, _error);
-    Add(layout, _scroll);
+    Add(layout, _error, 0);
+    Add(layout, _scroll, 0);
     _error.hidden = YES;
     layout.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:layout];
@@ -573,25 +584,28 @@ static NSString *SecureValue(NSSecureTextField *field) {
     uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
     uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
     const BurinLayout *layouts = burin_ui_layouts();
+    CGFloat limit = burin_ui_max_width();
     for (uint32_t i = start; i < end; ++i) {
         BurinElement e = items[i];
         BurinLayout layout = layouts[i];
         id container = parents.lastObject;
         BurinFlow *group = [container isKindOfClass:BurinFlow.class] ? container : nil;
         BurinStack *parent = group ? nil : container;
-        if (layout.arranged && (e.role == BURIN_ROW || e.role == BURIN_COLUMN)) {
+        if (BurinUsesFlow(e, layout, limit, group.row)) {
             BurinFlow *flow = [[BurinFlow alloc] initWithElement:e layout:layout viewport:_scroll
                                                                 index:i offsets:offsets];
             BurinApplyStyle(flow, e);
-            if (group) [group addSlot:flow track:layout];
-            else Add(parent, flow);
+            if (group) [group addSlot:flow track:layout element:e];
+            else Add(parent, flow, parent == _root ? limit : 0);
             [parents addObject:flow];
             continue;
         }
         if (group && e.role != BURIN_END) {
             parent = Stack((BurinElement){ .role = BURIN_COLUMN });
-            [group addSlot:parent track:layout];
+            [group addSlot:parent track:layout element:e];
         }
+        // Only the app's own children are capped, never nested groups.
+        CGFloat cap = parent == _root ? limit : 0;
         NSString *text = String(e.text);
         switch (e.role) {
             case BURIN_END:
@@ -602,17 +616,18 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 NSStackView *stack = Stack(e);
                 if (e.role == BURIN_APP) {
                     _root = stack;
+                    if (limit) stack.alignment = NSLayoutAttributeCenterX;
                     self.layer.backgroundColor = Color(e.background).CGColor;
                     stack.layer.backgroundColor = NULL;
                 } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
-                    Insert(parent, stack, pageIndex);
-                } else Add(parent, stack);
+                    Insert(parent, stack, pageIndex, cap);
+                } else Add(parent, stack, cap);
                 if (e.role == BURIN_PAGE && parent == _root) _page = stack;
                 [parents addObject:stack];
                 break;
             }
             case BURIN_TEXTAREA: {
-                Add(parent, Label(&items[i]));
+                Add(parent, Label(&items[i]), cap);
                 if (burin_ui_password(e.id)) {
                     NSSecureTextField *secure = [NSSecureTextField new];
                     secure.tag = e.id;
@@ -624,7 +639,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
                     secure.delegate = self;
                     BurinApplyStyle(secure, e);
                     [_secureFields addObject:secure];
-                    Add(parent, secure);
+                    Add(parent, secure, cap);
                     break;
                 }
                 NSScrollView *box = [NSScrollView new];
@@ -653,7 +668,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 CGFloat line = [field.layoutManager defaultLineHeightForFont:field.font];
                 [box.heightAnchor constraintEqualToConstant:MAX(e.min_height, line + 2*e.padding)].active = YES;
                 [_fields addObject:field];
-                Add(parent, box);
+                Add(parent, box, cap);
                 break;
             }
             case BURIN_LINK: case BURIN_SUBMIT: {
@@ -671,6 +686,9 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 button.tag = e.id;
                 if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
                 BurinApplyStyle(button, e);
+                // A long title may wrap. It must not enlarge a capped window.
+                if (limit) [button setContentCompressionResistancePriority:NSLayoutPriorityDragThatCannotResizeWindow - 1
+                                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
                 NSSize size = button.intrinsicContentSize;
                 [button.heightAnchor constraintGreaterThanOrEqualToConstant:size.height + 2*e.padding].active = YES;
                 if (parent.orientation == NSUserInterfaceLayoutOrientationHorizontal) {
@@ -679,13 +697,13 @@ static NSString *SecureValue(NSSecureTextField *field) {
                     width.priority = NSLayoutPriorityDefaultHigh;
                     width.active = YES;
                 }
-                Add(parent, button);
+                Add(parent, button, cap);
                 break;
             }
             default: {
                 NSStackView *box = Stack(e);
-                Add(box, Label(&items[i]));
-                Add(parent, box);
+                Add(box, Label(&items[i]), 0);
+                Add(parent, box, cap);
                 break;
             }
         }

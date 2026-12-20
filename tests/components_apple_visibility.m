@@ -221,8 +221,8 @@ static void ScrollTo(Scroll *scroll, CGFloat y) {
 #endif
 }
 
-// The row and each visible side pane are arranged groups. Pre-order puts the
-// row first; each visible pane is one slot and hidden panes leave no track.
+// The row, its draft column and each visible side pane use flow layout.
+// The row comes first. Each visible pane occupies one slot.
 static NSArray *Groups(View *host) {
     return All(host, NSClassFromString(@"BurinFlow"));
 }
@@ -246,7 +246,7 @@ static BOOL Matches(View *host, CGFloat width) {
     return !!Button(host, @"Sidebar") == !!(visible & 1) && !!Field(host, @"Inspector") == !!(visible & 2) &&
         Field(host, @"Draft") && Button(host, @"Save") &&
         Tracks(host) == (NSUInteger)(1 + !!(visible & 1) + !!(visible & 2)) &&
-        Groups(host).count == (NSUInteger)(1 + !!(visible & 1) + !!(visible & 2) + (visible == 1));
+        Groups(host).count == (NSUInteger)(2 + !!(visible & 1) + !!(visible & 2) + (visible == 1));
 }
 
 static int Check(void) {

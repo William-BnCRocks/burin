@@ -16,6 +16,8 @@ typedef void (*Effect)(void *, int, const char *, const char *);
 HWND burin_components_create(HWND, Effect, void *);
 #endif
 static int changed, horizontal, vertical, wide_row, builds;
+static uint16_t app_max_width, app_padding;
+uint16_t burin_ui_max_width(void) { return app_max_width; }
 static unsigned commands_enabled, palettes, hidden_palette;
 // The field model holds at most 15 UTF-8 bytes and keeps its value on rejection.
 static char field[16];
@@ -68,6 +70,7 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
     count = 0;
     builds++;
     add(BURIN_APP, 0, "", 0);
+    tree[0].padding = app_padding;
     add(BURIN_PAGE, 0, "", 0);
     // Command triggers are ordinary app controls with app-chosen IDs.
     if (commands_enabled && palettes) add(BURIN_SUBMIT, 7, "Commands", 32);
@@ -825,6 +828,67 @@ static void test_navigation_width(HWND parent) {
     puts("Win32 navigation activated at the usable width the source page refused");
 }
 
+// Resize the view so that its client is exactly width logical units wide,
+// whatever the classic scrollbar and border occupy.
+static RECT client_of(HWND view, int width) {
+    RECT outer, client;
+    MoveWindow(view, 0, 0, DP(width), DP(400), TRUE);
+    assert(GetWindowRect(view, &outer) && GetClientRect(view, &client));
+    MoveWindow(view, 0, 0, DP(width) + (outer.right-outer.left) - client.right, DP(400), TRUE);
+    assert(GetClientRect(view, &client) && client.right == DP(width));
+    return client;
+}
+
+// The app's maximum centres its content inside the padded client width.
+// Narrow views and an absent maximum keep the full padded width, while the
+// model, the root background and the pointer still see the whole client.
+static void test_max_width(HWND parent) {
+    commands_enabled = palettes = 0;
+    wide_row = 1;
+    app_padding = 16;
+    app_max_width = 1080;
+    model_width = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    RECT client = client_of(view, 1440);
+    assert(fabsf(model_width - 1440) < 1);
+    HWND first = FindWindowExW(view, NULL, L"BUTTON", L"First");
+    HWND second = FindWindowExW(view, NULL, L"BUTTON", L"Second");
+    int left = DP(16) + (client.right - 2*DP(16) - DP(1080))/2;
+    assert(dpi != 96 || left == 180);
+    assert(bounds(view, first).left == left && bounds(view, first).top == DP(16));
+    assert(bounds(view, second).right == left + DP(600));
+    HRGN region = CreateRectRgn(0,0,0,0);
+    RECT clip;
+    assert(GetWindowRgn(second, region) == SIMPLEREGION);
+    GetRgnBox(region, &clip);
+    assert(clip.left == 0 && clip.right == DP(300));
+    DeleteObject(region);
+    POINT inside = {left + DP(1), DP(20)}, margin = {left - DP(1), DP(20)};
+    assert(ChildWindowFromPointEx(view, inside, CWP_SKIPINVISIBLE) == first);
+    assert(ChildWindowFromPointEx(view, margin, CWP_SKIPINVISIBLE) == view);
+    SetFocus(second);
+    assert(GetFocus() == second && bounds(view, first).left == left);
+
+    // Narrower than the maximum: the full padded width and its own scrolling.
+    client = client_of(view, 400);
+    assert(fabsf(model_width - 400) < 1);
+    assert(bounds(view, first).left == DP(16));
+    SetFocus(first);
+    SetFocus(second);
+    assert(GetFocus() == second && bounds(view, second).right == client.right - DP(16));
+    DestroyWindow(view);
+
+    app_max_width = 0;
+    view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    client = client_of(view, 1440);
+    assert(bounds(view, FindWindowExW(view, NULL, L"BUTTON", L"First")).left == DP(16));
+    DestroyWindow(view);
+    app_padding = 0;
+    puts("Win32 app maximum width centred wide content and kept narrow layout");
+}
+
 #ifdef BURIN_TEST_OOM
 // Use the fixture's message-box recorder so that rejection stays observable
 // on unattended desktops and the test can check the real focus owner.
@@ -1018,6 +1082,7 @@ int main(void) {
     test_commands(parent);
     test_capacity_retry(parent);
     test_navigation_width(parent);
+    test_max_width(parent);
 #ifdef BURIN_TEST_OOM
     test_rejected_draft(parent);
 #endif

@@ -38,6 +38,64 @@ static BurinElement reflow[] = {
     {0}, {0}
 };
 static BurinLayout reflow_layouts[8];
+// A padded app whose content honours an authored maximum width.
+static BurinElement journal[] = {
+    { .role = BURIN_APP, .padding = 16, .gap = 8 },
+    { .role = BURIN_TEXT },
+    { .role = BURIN_COLUMN },
+    { .role = BURIN_LINK, .text = "Open", .id = 2 },
+    {0}, {0}
+};
+// Links in the navigation and in a custom row of the page or the panel.
+static const char *const titles[] = {
+    "Introduction", "Field notes", "Observations", "Specimens", "Weather records",
+    "Sketches", "Correspondence", "Bibliography", "Acknowledgements", "Appendix",
+    "Maps", "Glossary", "Errata", "List of plates"
+};
+static guint nav_links, row_links;
+static gboolean row_in_panel, keyed, noted;
+static const char long_note[] = "A long note that must wrap inside a narrow editor so that every word "
+                                "stays reachable from the keyboard without a pointer.";
+static BurinElement crowded[40];
+static BurinElement *crowd(BurinElement *e, guint role, guint links, guint first) {
+    *e++ = (BurinElement){ .role = role, .gap = 4 };
+    for (guint i = 0; i < links; i++)
+        *e++ = (BurinElement){ .role = BURIN_LINK, .text = titles[i], .id = first + i };
+    *e++ = (BurinElement){0};
+    return e;
+}
+static guint build_crowded(void) {
+    BurinElement *e = crowded;
+    *e++ = (BurinElement){ .role = BURIN_APP, .padding = 16, .gap = 8 };
+    // The last navigation link has the ID that activation accepts.
+    e = crowd(e, BURIN_NAV, nav_links, 20);
+    e[-2].id = 2;
+    *e++ = (BurinElement){ .role = BURIN_PAGE, .text = "Journal", .value = "/" };
+    if (!row_in_panel) e = crowd(e, BURIN_ROW, row_links, 40);
+    *e++ = (BurinElement){ .role = BURIN_TEXT, .text = "Entries" };
+    if (keyed) *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Key", .id = 3 };
+    // Text areas that lay out wide first, one beside a link in a custom row.
+    if (noted) {
+        *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Account", .value = "someone@example.org",
+                               .id = 5, .padding = 10, .border_width = 1 };
+        *e++ = (BurinElement){ .role = BURIN_ROW, .gap = 4 };
+        *e++ = (BurinElement){ .role = BURIN_TEXTAREA, .text = "Note", .value = long_note,
+                               .id = 1, .padding = 10, .border_width = 1 };
+        *e++ = (BurinElement){ .role = BURIN_LINK, .text = "Forgotten password", .id = 41 };
+        *e++ = (BurinElement){0};
+    }
+    *e++ = (BurinElement){0};
+    *e++ = (BurinElement){ .role = BURIN_PANEL };
+    if (row_in_panel) e = crowd(e, BURIN_ROW, row_links, 40);
+    *e++ = (BurinElement){ .role = BURIN_TEXT, .text = "Index" };
+    *e++ = (BurinElement){0};
+    *e++ = (BurinElement){0};
+    return e - crowded;
+}
+static BurinLayout journal_layouts[G_N_ELEMENTS(crowded)];
+static gboolean journaling, crowding;
+static uint16_t limit;
+uint16_t burin_ui_max_width(void) { return limit; }
 static gboolean crossing;
 static int model_width;
 static guint width_calls;
@@ -62,7 +120,25 @@ int burin_ui_set_viewport_width(float width) {
 }
 float burin_ui_viewport_width(void) { return model_width; }
 
+// A capped form row whose editor shares a line with a link, and a row of
+// links only.
+static gboolean filling;
+static BurinElement filled[] = {
+    { .role = BURIN_APP, .padding = 16, .gap = 8 },
+    { .role = BURIN_ROW, .gap = 10 },
+    { .role = BURIN_TEXTAREA, .text = "Note", .value = "Keep my draft.", .id = 1 },
+    { .role = BURIN_LINK, .text = "Forgotten password", .id = 2 },
+    {0},
+    { .role = BURIN_ROW, .gap = 4 },
+    { .role = BURIN_LINK, .text = "Maps", .id = 2 },
+    { .role = BURIN_LINK, .text = "Errata", .id = 2 },
+    {0}, {0}
+};
 const BurinElement *burin_ui_elements(uint32_t *count) {
+    if (filling) {
+        *count = G_N_ELEMENTS(filled);
+        return filled;
+    }
     if (room) {
         BurinElement *e = fitted;
         *e++ = (BurinElement){ .role = BURIN_APP };
@@ -74,6 +150,14 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
         *e++ = (BurinElement){0};
         *count = e - fitted;
         return fitted;
+    }
+    if (crowding) {
+        *count = build_crowded();
+        return crowded;
+    }
+    if (journaling) {
+        *count = G_N_ELEMENTS(journal);
+        return journal;
     }
     if (crossing) {
         *count = G_N_ELEMENTS(reflow);
@@ -98,9 +182,11 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     }
     return elements;
 }
-const BurinLayout *burin_ui_layouts(void) { return crossing ? reflow_layouts : layouts; }
+const BurinLayout *burin_ui_layouts(void) {
+    return journaling || crowding ? journal_layouts : crossing ? reflow_layouts : layouts;
+}
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
-int burin_ui_password(uint32_t id) { return id != 1; }
+int burin_ui_password(uint32_t id) { return id != 1 && id != 5; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
     if ((id != 1 && !(room && id == 3)) || strlen(text) != length || length > 4096) return 0;
     if (crossing) {
@@ -741,6 +827,497 @@ static void test_navigation_width(void) {
     g_clear_pointer(&secret, g_free);
 }
 
+// The app fills and paints the viewport. Only its content, centered within
+// the padding, is limited, and it measures at the width it is allocated.
+static void assert_journal(int width, int x, int inner) {
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, width);
+    GtkWidget *app = content(child(root, 1));
+    GtkWidget *text = child(app, 0), *column = child(app, 1), *link = child(column, 0);
+    GtkAllocation a, t, c, l;
+    gtk_widget_get_allocation(app, &a);
+    gtk_widget_get_allocation(text, &t);
+    gtk_widget_get_allocation(column, &c);
+    gtk_widget_get_allocation(link, &l);
+    g_assert_cmpint(gtk_widget_get_allocated_width(root), ==, width);
+    g_assert_cmpint(a.x, ==, 0);
+    g_assert_cmpint(a.width, ==, width);
+    g_assert_cmpint(t.x, ==, x);
+    g_assert_cmpint(t.width, ==, inner);
+    g_assert_cmpint(c.x, ==, x);
+    g_assert_cmpint(c.width, ==, inner);
+    g_assert_cmpint(l.x, ==, x);
+    int lines, rest, height;
+    gtk_widget_get_preferred_height_for_width(text, inner, NULL, &lines);
+    gtk_widget_get_preferred_height_for_width(column, inner, NULL, &rest);
+    gtk_widget_get_preferred_height_for_width(app, width, NULL, &height);
+    g_assert_cmpint(t.height, ==, lines);
+    g_assert_cmpint(t.y - a.y, ==, 16);
+    g_assert_cmpint(c.y - a.y, ==, 16 + lines + 8);
+    g_assert_cmpint(height, ==, 16 + lines + 8 + rest + 16);
+    g_assert_cmpint(a.height, ==, MAX(400, height));
+    // Pointer input reaches the link where it is drawn.
+    GdkWindow *input = NULL;
+    for (GList *p = gdk_window_peek_children(gtk_widget_get_window(link)); p; p = p->next) {
+        gpointer owner;
+        gdk_window_get_user_data(p->data, &owner);
+        if (owner == link) input = p->data;
+    }
+    g_assert_nonnull(input);
+    int ix, iy;
+    gdk_window_get_position(input, &ix, &iy);
+    g_assert_cmpint(ix, ==, l.x);
+    g_assert_cmpint(iy, ==, l.y);
+    g_assert_cmpint(gdk_window_get_width(input), ==, l.width);
+    gtk_widget_destroy(window);
+    pump();
+}
+
+static void test_max_width(void) {
+    GString *words = g_string_new(NULL);
+    for (int i = 0; i < 120; i++) g_string_append(words, "journal ");
+    journal[1].text = words->str;
+    journaling = TRUE;
+    enabled = FALSE;
+    limit = 1080;
+    assert_journal(1440, 180, 1080);
+    assert_journal(1441, 180, 1080); // Odd slack leaves the extra pixel on the right.
+    assert_journal(1112, 16, 1080);
+    assert_journal(900, 16, 868);
+    limit = 0;
+    assert_journal(1440, 16, 1408);
+    journaling = FALSE;
+    g_string_free(words, TRUE);
+}
+
+// Links that cannot share a line wrap onto further lines inside their row, as
+// on the web. Returns the number of lines.
+static guint assert_links(GtkWidget *row) {
+    GtkAllocation r, previous = {0};
+    gtk_widget_get_allocation(row, &r);
+    GList *children = gtk_container_get_children(GTK_CONTAINER(row));
+    guint lines = 0;
+    int needed = -4;
+    for (GList *it = children; it; it = it->next) {
+        GtkWidget *link = it->data;
+        GtkAllocation l;
+        gtk_widget_get_allocation(link, &l);
+        int natural;
+        gtk_widget_get_preferred_width(link, NULL, &natural);
+        needed += natural + 4;
+        g_assert_cmpint(l.x, >=, r.x);
+        g_assert_cmpint(l.x + l.width, <=, r.x + r.width);
+        g_assert_cmpint(l.y, >=, r.y);
+        g_assert_cmpint(l.y + l.height, <=, r.y + r.height);
+        if (!lines || l.y >= previous.y + previous.height) lines++;
+        else g_assert_cmpint(l.x, >=, previous.x + previous.width);
+        // Pointer input reaches each link where it is drawn.
+        GdkWindow *input = NULL;
+        for (GList *w = gdk_window_peek_children(gtk_widget_get_window(link)); w; w = w->next) {
+            gpointer owner;
+            gdk_window_get_user_data(w->data, &owner);
+            if (owner == link) input = w->data;
+        }
+        g_assert_nonnull(input);
+        int ix, iy;
+        gdk_window_get_position(input, &ix, &iy);
+        g_assert_cmpint(ix, ==, l.x);
+        g_assert_cmpint(iy, ==, l.y);
+        g_assert_cmpint(gdk_window_get_width(input), ==, l.width);
+        previous = l;
+    }
+    g_list_free(children);
+    int height;
+    gtk_widget_get_preferred_height_for_width(row, r.width, NULL, &height);
+    g_assert_cmpint(r.height, ==, height);
+    // Wrapping follows the links' real intrinsic widths.
+    if (needed > r.width)
+        g_assert_cmpuint(lines, >, 1);
+    else
+        g_assert_cmpuint(lines, ==, 1);
+    return lines;
+}
+
+static GtkWidget *mount_crowded(int width) {
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    // Measure the requested client width even when a title bar would impose
+    // a larger minimum, as it does on Broadway.
+    gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, width);
+    return window;
+}
+
+// The navigation, the page and the panel share the capped width whatever
+// their rows need. Nothing reaches beyond the app or into a sibling. Zero
+// inner width expects the entire viewport within the padding.
+static guint assert_crowded(int width, int x, int inner) {
+    GtkWidget *window = mount_crowded(width);
+    GtkWidget *outer = child(gtk_bin_get_child(GTK_BIN(window)), 1), *app = content(outer);
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(outer));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(h), ==, gtk_adjustment_get_page_size(h));
+    GtkAllocation a, previous = {0};
+    gtk_widget_get_allocation(app, &a);
+    g_assert_cmpint(a.x, ==, 0);
+    g_assert_cmpint(a.width, ==, gtk_widget_get_allocated_width(gtk_bin_get_child(GTK_BIN(outer))));
+    if (inner)
+        g_assert_cmpint(a.width, ==, width);
+    else
+        inner = a.width - 32;
+    for (guint i = 0; i < 3; i++) {
+        GtkAllocation g;
+        gtk_widget_get_allocation(child(app, i), &g);
+        g_assert_cmpint(g.x, ==, x);
+        g_assert_cmpint(g.width, ==, inner);
+        if (i) g_assert_cmpint(g.y, ==, previous.y + previous.height + 8);
+        previous = g;
+    }
+    GtkWidget *row = child(child(app, row_in_panel ? 2 : 1), 0);
+    g_assert_cmpint(gtk_widget_get_allocated_width(row), ==, inner);
+    guint lines = assert_links(child(app, 0)) + assert_links(row);
+    // A field whose own minimum exceeds the maximum still keeps to it, and
+    // asks for no more so that its height is measured at that width.
+    if (keyed) {
+        GtkWidget *field = child(child(app, 1), 2);
+        int own, least;
+        GTK_WIDGET_CLASS(g_type_class_peek(GTK_TYPE_ENTRY))->get_preferred_width(child(field, 1), &own, NULL);
+        gtk_widget_get_preferred_width(field, &least, NULL);
+        g_assert_cmpint(own, >, inner);
+        g_assert_cmpint(least, <=, inner);
+        g_assert_cmpint(gtk_widget_get_allocated_width(field), ==, inner);
+    }
+    gtk_widget_destroy(window);
+    pump();
+    return lines;
+}
+
+static void test_crowded_rows(void) {
+    crowding = TRUE;
+    enabled = FALSE;
+    limit = 1080;
+    nav_links = 14;
+    row_links = 6;
+    g_assert_cmpuint(assert_crowded(1440, 180, 1080), ==, 3);
+    // A custom row in the page, then in the panel, needs more than the maximum.
+    limit = 560;
+    nav_links = 3;
+    row_links = 8;
+    g_assert_cmpuint(assert_crowded(1440, 440, 560), >, 2);
+    g_assert_cmpuint(assert_crowded(1441, 440, 560), >, 2);
+    g_assert_cmpuint(assert_crowded(400, 16, 368), >, 2);
+    // Labels longer than a line wrap within their links.
+    g_assert_cmpuint(assert_crowded(100, 16, 0), >, 2);
+    row_in_panel = TRUE;
+    g_assert_cmpuint(assert_crowded(1440, 440, 560), >, 2);
+    // Links that fit keep one line without reserved space.
+    row_links = 3;
+    g_assert_cmpuint(assert_crowded(1440, 440, 560), ==, 2);
+    row_in_panel = FALSE;
+    limit = 120;
+    nav_links = row_links = 1;
+    keyed = TRUE;
+    g_assert_cmpuint(assert_crowded(1440, 660, 120), ==, 2);
+    // Narrower, it fits the visible width within the padding instead.
+    nav_links = row_links = 2;
+    g_assert_cmpuint(assert_crowded(152, 16, 120), >, 2);
+    g_assert_cmpuint(assert_crowded(100, 16, 68), >, 2);
+    keyed = FALSE;
+
+    // Activation reprojects onto the same navigation, which stays wrapped.
+    limit = 1080;
+    nav_links = 14;
+    GtkWidget *window = mount_crowded(1440);
+    GtkWidget *app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    GtkWidget *nav = child(app, 0), *last = child(nav, 13);
+    // Links stay direct children of their row, inside the page scroller only.
+    g_assert_true(gtk_widget_get_ancestor(last, GTK_TYPE_SCROLLED_WINDOW) ==
+                  child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    gtk_widget_grab_focus(last);
+    guint before = activations;
+    gtk_button_clicked(GTK_BUTTON(last));
+    pump();
+    g_assert_cmpuint(activations, ==, before + 1);
+    g_assert_true(child(app, 0) == nav && child(nav, 13) == last);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == last);
+    g_assert_cmpuint(assert_links(nav), >, 1);
+    gtk_widget_destroy(window);
+    pump();
+
+    // Without a maximum, the links keep widening the content as before.
+    limit = 0;
+    window = mount_crowded(1440);
+    app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    g_assert_true(G_OBJECT_TYPE(child(app, 0)) == GTK_TYPE_BOX);
+    GtkWidget *row = child(child(app, 1), 0);
+    g_assert_true(G_OBJECT_TYPE(row) == GTK_TYPE_BOX);
+    g_assert_cmpint(gtk_widget_get_allocated_width(row), ==, 1408);
+    gtk_widget_destroy(window);
+    pump();
+    // And a field's minimum still scrolls a narrow viewport.
+    keyed = TRUE;
+    nav_links = row_links = 1;
+    window = mount_crowded(100);
+    GtkWidget *outer = child(gtk_bin_get_child(GTK_BIN(window)), 1);
+    GtkWidget *field = child(child(content(outer), 1), 2);
+    int least;
+    gtk_widget_get_preferred_width(field, &least, NULL);
+    g_assert_cmpint(gtk_widget_get_allocated_width(content(outer)), ==, least + 32);
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(outer));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(h), ==, least + 32);
+    g_assert_cmpfloat(gtk_adjustment_get_page_size(h), ==, 100);
+    gtk_widget_destroy(window);
+    pump();
+    keyed = FALSE;
+    crowding = FALSE;
+}
+
+static guint allocations;
+static void allocated(GtkWidget *widget, GtkAllocation *allocation, gpointer data) {
+    (void)widget;
+    (void)allocation;
+    (void)data;
+    allocations++;
+}
+
+// Every shown native scrollbar has its minimum, and nothing lays out below
+// the bottom of the app.
+static void assert_fitted(GtkWidget *widget, gpointer bottom) {
+    if (!gtk_widget_get_visible(widget)) return;
+    GtkAllocation a;
+    gtk_widget_get_allocation(widget, &a);
+    if (GTK_IS_SCROLLBAR(widget)) {
+        int width, height;
+        gtk_widget_get_preferred_width(widget, &width, NULL);
+        gtk_widget_get_preferred_height(widget, &height, NULL);
+        if (gtk_widget_get_child_visible(widget)) {
+            g_assert_cmpint(a.width, >=, width);
+            g_assert_cmpint(a.height, >=, height);
+        }
+        return;
+    }
+    g_assert_cmpint(a.y + a.height, <=, GPOINTER_TO_INT(bottom));
+    if (GTK_IS_SCROLLED_WINDOW(widget)) {
+        GtkScrolledWindow *scroll = GTK_SCROLLED_WINDOW(widget);
+        assert_fitted(gtk_scrolled_window_get_hscrollbar(scroll), bottom);
+        assert_fitted(gtk_scrolled_window_get_vscrollbar(scroll), bottom);
+    } else if (GTK_IS_CONTAINER(widget) && !GTK_IS_BUTTON(widget)) {
+        gtk_container_forall(GTK_CONTAINER(widget), assert_fitted, bottom);
+    }
+}
+
+// The narrowest that an editor can wrap its text in its own font, with the
+// pixel GtkTextView keeps for its caret and the editor's padding and border.
+static int narrowest(GtkWidget *editor) {
+    GtkTextIter start, end;
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    char *text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+    PangoLayout *layout = gtk_widget_create_pango_layout(editor, text);
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_width(layout, PANGO_SCALE);
+    int width;
+    pango_layout_get_pixel_size(layout, &width, NULL);
+    g_object_unref(layout);
+    g_free(text);
+    GtkStyleContext *style = gtk_widget_get_style_context(editor);
+    GtkBorder padding, border;
+    gtk_style_context_get_padding(style, gtk_style_context_get_state(style), &padding);
+    gtk_style_context_get_border(style, gtk_style_context_get_state(style), &border);
+    return width + 1 + padding.left + padding.right + border.left + border.right;
+}
+
+// A capped page narrower than its editors' last layout, with one beside a
+// link in a wrapped row. Each editor wraps within its width and lays out
+// only once, its text intact, and the page follows the keyboard to it.
+static void assert_editors(GtkWidget *window, int width) {
+    resize(window, width);
+    resize(window, width);
+    GtkWidget *outer = child(gtk_bin_get_child(GTK_BIN(window)), 1), *app = content(outer);
+    GtkWidget *page = child(app, 1);
+    GtkWidget *editors[] = { gtk_bin_get_child(GTK_BIN(child(child(page, 2), 1))),
+                             gtk_bin_get_child(GTK_BIN(child(child(child(page, 3), 0), 1))) };
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(outer));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(h), ==, gtk_adjustment_get_page_size(h));
+    gtk_container_forall(GTK_CONTAINER(app), assert_fitted,
+                         GINT_TO_POINTER(gtk_widget_get_allocated_height(app)));
+    // Each editor wraps within its width, or as narrowly as it can, and the
+    // note onto more lines than its pane shows.
+    for (guint i = 0; i < 2; i++) {
+        GtkAdjustment *wrap = gtk_scrollable_get_hadjustment(GTK_SCROLLABLE(editors[i]));
+        g_assert_cmpfloat(gtk_adjustment_get_upper(wrap), <=,
+                          MAX(gtk_adjustment_get_page_size(wrap), narrowest(editors[i])));
+    }
+    GtkAdjustment *lines = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(editors[1]));
+    g_assert_cmpfloat(gtk_adjustment_get_upper(lines), >, gtk_adjustment_get_page_size(lines));
+    allocations = 0;
+    for (guint i = 0; i < 2; i++)
+        g_signal_connect(gtk_widget_get_parent(editors[i]), "size-allocate", G_CALLBACK(allocated), NULL);
+    resize(window, width);
+    g_assert_cmpuint(allocations, ==, 0);
+    GtkTextIter start, end;
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editors[1]));
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    char *text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
+    g_assert_cmpstr(text, ==, long_note);
+    g_free(text);
+    gtk_widget_grab_focus(editors[0]);
+    gtk_widget_grab_focus(editors[1]);
+    GtkAdjustment *v = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(outer));
+    GtkWidget *scroll = gtk_widget_get_parent(editors[1]);
+    int x, y;
+    gtk_widget_translate_coordinates(scroll, app, 0, 0, &x, &y);
+    g_assert_cmpfloat(y, >=, gtk_adjustment_get_value(v));
+    g_assert_cmpfloat(y + gtk_widget_get_allocated_height(scroll), <=,
+                      gtk_adjustment_get_value(v) + gtk_adjustment_get_page_size(v));
+    for (guint i = 0; i < 2; i++)
+        g_signal_handlers_disconnect_by_func(gtk_widget_get_parent(editors[i]), allocated, NULL);
+}
+
+static void test_narrow_editors(void) {
+    crowding = noted = TRUE;
+    enabled = FALSE;
+    limit = 120;
+    // A long navigation pushes the editors below the fold when narrow.
+    nav_links = 14;
+    row_links = 1;
+    GtkWidget *window = mount_crowded(720);
+    assert_editors(window, 720);
+    assert_editors(window, 100);
+    assert_editors(window, 60);
+    assert_editors(window, 720);
+    gtk_widget_destroy(window);
+    pump();
+    // Without a maximum, focus leaves the page where it is.
+    limit = 0;
+    window = mount_crowded(720);
+    GtkWidget *app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    g_assert_null(gtk_container_get_focus_vadjustment(GTK_CONTAINER(app)));
+    gtk_widget_destroy(window);
+    pump();
+    noted = crowding = FALSE;
+}
+
+// Counts the display lines of an editor's text.
+static int display_lines(GtkWidget *editor) {
+    GtkTextIter it;
+    gtk_text_buffer_get_start_iter(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), &it);
+    int lines = 1;
+    while (gtk_text_view_forward_display_line(GTK_TEXT_VIEW(editor), &it)) lines++;
+    return lines;
+}
+
+// A field takes the width its line leaves, beside the link or alone on a
+// wrapped line, and shares a line only with room for twenty average
+// characters. Links only keep their natural widths and gap. Returns the
+// field's allocation.
+static GtkAllocation assert_filled(GtkWidget *window, int width, gboolean rtl) {
+    resize(window, width);
+    GtkWidget *app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    GtkWidget *row = child(app, 0), *field = child(row, 0), *link = child(row, 1);
+    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(field, 1)));
+    int inner = MIN(width - 32, 360), basis, natural;
+    GtkAllocation r, f, l;
+    gtk_widget_get_allocation(row, &r);
+    gtk_widget_get_allocation(field, &f);
+    gtk_widget_get_allocation(link, &l);
+    g_assert_cmpint(r.width, ==, inner);
+    gtk_widget_get_preferred_width(row, NULL, &basis);
+    gtk_widget_get_preferred_width(link, NULL, &natural);
+    GdkRectangle visible;
+    gtk_text_view_get_visible_rect(GTK_TEXT_VIEW(editor), &visible);
+    if (basis <= inner) {
+        PangoFontMetrics *metrics = pango_context_get_metrics(gtk_widget_get_pango_context(editor), NULL, NULL);
+        g_assert_cmpint(visible.width, >=, PANGO_PIXELS(20 * pango_font_metrics_get_approximate_char_width(metrics)));
+        pango_font_metrics_unref(metrics);
+        g_assert_cmpint(l.width, ==, natural);
+        g_assert_cmpint(f.width, ==, inner - 10 - natural);
+        g_assert_cmpint(f.y, ==, l.y);
+        g_assert_cmpint(rtl ? l.x : f.x, ==, r.x);
+        g_assert_cmpint(rtl ? f.x + f.width : l.x + l.width, ==, r.x + r.width);
+    } else {
+        g_assert_cmpint(f.width, ==, inner);
+        g_assert_cmpint(f.x, ==, r.x);
+        g_assert_cmpint(l.y, ==, f.y + f.height + 10);
+    }
+    // The text wraps only where the editor is narrower than its value.
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), &start, &end);
+    char *value = gtk_text_iter_get_text(&start, &end);
+    PangoLayout *note = gtk_widget_create_pango_layout(editor, value);
+    g_free(value);
+    int text;
+    pango_layout_get_pixel_size(note, &text, NULL);
+    g_object_unref(note);
+    if (visible.width >= text) g_assert_cmpint(display_lines(editor), ==, 1);
+    else g_assert_cmpint(display_lines(editor), >, 1);
+    GtkWidget *links = child(app, 1), *first = child(links, 0), *second = child(links, 1);
+    GtkAllocation a, b;
+    gtk_widget_get_allocation(links, &r);
+    gtk_widget_get_allocation(first, &a);
+    gtk_widget_get_allocation(second, &b);
+    int left, right;
+    gtk_widget_get_preferred_width(first, NULL, &left);
+    gtk_widget_get_preferred_width(second, NULL, &right);
+    g_assert_cmpint(rtl ? r.x + r.width - a.x - a.width : a.x - r.x, ==, 0);
+    if (left + 4 + right <= inner) {
+        g_assert_cmpint(a.width, ==, left);
+        g_assert_cmpint(b.width, ==, right);
+        g_assert_cmpint(rtl ? a.x - b.x - b.width : b.x - a.x - a.width, ==, 4);
+    } else {
+        g_assert_cmpint(b.y, >, a.y);
+    }
+    return f;
+}
+
+static void test_filled_rows(void) {
+    filling = journaling = TRUE; // Plain layouts, as for the journal.
+    enabled = FALSE;
+    limit = 360;
+    for (int rtl = 0; rtl < 2; rtl++) {
+        gtk_widget_set_default_direction(rtl ? GTK_TEXT_DIR_RTL : GTK_TEXT_DIR_LTR);
+        GtkWidget *window = mount_crowded(720);
+        GtkAllocation wide = assert_filled(window, 720, rtl);
+        g_assert_cmpint(wide.width, >, 360 / 2);
+        // The row needs the field's basis, whatever its value or allocation.
+        GtkWidget *row = child(content(child(gtk_bin_get_child(GTK_BIN(window)), 1)), 0);
+        GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(row, 0), 1)));
+        int basis, now;
+        gtk_widget_get_preferred_width(row, NULL, &basis);
+        g_assert_cmpint(basis, <=, 360);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "Keep my draft. Keep my draft. Keep my draft.", -1);
+        // One pixel short of sharing a line, the field has a line to itself.
+        g_assert_cmpint(assert_filled(window, 32 + basis - 1, rtl).width, ==, basis - 1);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "Keep my draft.", -1);
+        assert_filled(window, 32 + basis, rtl);
+        assert_filled(window, 100, rtl);
+        gtk_widget_get_preferred_width(row, NULL, &now);
+        g_assert_cmpint(now, ==, basis);
+        // Widening again restores the same line, whatever the editor last laid out.
+        GtkAllocation again = assert_filled(window, 720, rtl);
+        g_assert_cmpint(again.x, ==, wide.x);
+        g_assert_cmpint(again.width, ==, wide.width);
+        gtk_widget_destroy(window);
+        pump();
+    }
+    gtk_widget_set_default_direction(GTK_TEXT_DIR_LTR);
+    // Without a maximum, a plain box keeps the field at its own width.
+    limit = 0;
+    GtkWidget *window = mount_crowded(720);
+    GtkWidget *row = child(content(child(gtk_bin_get_child(GTK_BIN(window)), 1)), 0);
+    g_assert_true(G_OBJECT_TYPE(row) == GTK_TYPE_BOX);
+    gboolean expand;
+    gtk_box_query_child_packing(GTK_BOX(row), child(row, 0), &expand, NULL, NULL, NULL);
+    g_assert_false(expand);
+    gtk_widget_destroy(window);
+    pump();
+    filling = journaling = FALSE;
+}
+
 int main(int argc, char **argv) {
     // Compose sequences come from the built-in input method.
     g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE);
@@ -814,5 +1391,9 @@ int main(int argc, char **argv) {
     test_composition();
     test_capacity();
     test_navigation_width();
+    test_max_width();
+    test_crowded_rows();
+    test_narrow_editors();
+    test_filled_rows();
     return 0;
 }

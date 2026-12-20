@@ -167,6 +167,9 @@ Link the library and one framework adapter into the platform shell. Mount once
 on the UI thread. The adapter creates, styles and updates controls. The host
 handles external links and data delivery through an effect callback. Copy the
 path and URL-encoded body before deferring work. The example has no delivery service.
+A custom host reads `burin_ui_max_width()` once it mounts. When the value is
+nonzero, center the APP children in the width that remains after APP padding,
+limited to that many logical units. Zero means use the full width.
 
 | Platform | Framework entry | Integration |
 | --- | --- | --- |

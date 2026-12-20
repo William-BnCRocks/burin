@@ -29,9 +29,13 @@ public final class AndroidNavigationSmoke extends Activity {
 
     private void layout() {
         // Both routes must be long enough that a stale offset cannot be clamped away.
-        root.measure(View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY),
+        layout(640);
+    }
+
+    private void layout(int width) {
+        root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(240, View.MeasureSpec.EXACTLY));
-        root.layout(0, 0, 640, 240);
+        root.layout(0, 0, width, 240);
     }
 
     private void navigate(String label, String destination, int expected) {
@@ -49,20 +53,73 @@ public final class AndroidNavigationSmoke extends Activity {
         return (EditText)group.getChildAt(1);
     }
 
-    // Swap the attached view and run its pre-draw hook until the tree settles.
-    // A cancelled draw is a rebuild. Returns the number of rebuilds.
+    // Run the pre-draw hook until the tree settles at this width. A cancelled
+    // draw is a rebuild. Returns the number of rebuilds.
+    private int settle(int width) {
+        for (int pass = 0; pass < 3; pass++) {
+            layout(width);
+            if (!root.getViewTreeObserver().dispatchOnPreDraw()) return pass;
+        }
+        throw new AssertionError("view did not settle at " + width);
+    }
+
+    // Swap the attached view and settle it at the navigation width.
     private int show(BurinComponents view) {
         root = view;
         setContentView(view);
-        for (int pass = 0; pass < 3; pass++) {
-            layout();
-            if (!view.getViewTreeObserver().dispatchOnPreDraw()) return pass;
-        }
-        throw new AssertionError("view did not settle");
+        return settle(640);
     }
 
     private void check(boolean ok, String what) {
         if (!ok) throw new AssertionError(what);
+    }
+
+    // Children of the app box at their expected inset and width.
+    private void expectContent(int left, int width, String what) {
+        ViewGroup app = (ViewGroup)root.getChildAt(0);
+        check(app.getLeft() == root.getPaddingLeft()
+                && app.getRight() == root.getWidth() - root.getPaddingRight(), "full app box");
+        check(app.getChildCount() > 0, "app content");
+        for (int i = 0; i < app.getChildCount(); i++) {
+            View child = app.getChildAt(i);
+            check(child.getLeft() == left && child.getWidth() == width,
+                    what + " " + i + " at " + child.getLeft() + "+" + child.getWidth());
+        }
+    }
+
+    // Follow a link and settle without changing the width.
+    private void follow(String label, String destination, String previous, int width) {
+        TextView button = find(root, label);
+        check(button instanceof Button && button.performClick(), label);
+        settle(width);
+        check(find(root, destination) != null && find(root, previous) == null, label + " route");
+    }
+
+    private void expectCapped(int pad, int limit) {
+        int inner = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight() - 2 * pad;
+        check(inner > limit, "wide fixture");
+        expectContent(pad + (inner - limit) / 2, limit, "capped child");
+    }
+
+    // The authored 1120dp limit centres the app content inside its padding.
+    // The app box itself, and so its background, keeps the full width.
+    private void capped() {
+        float density = getResources().getDisplayMetrics().density;
+        int pad = Math.round(20 * density), limit = Math.round(1120 * density);
+        int wide = Math.round(1600 * density);
+        settle(wide);
+        check(find(root, "First light, final proofs") != null, "wide Inbox");
+        expectCapped(pad, limit);
+        // Each page a link projects at the wide width keeps the limit.
+        follow("Sent", "Re: Winter issue", "First light, final proofs", wide);
+        expectCapped(pad, limit);
+        follow("Inbox", "First light, final proofs", "Re: Winter issue", wide);
+        expectCapped(pad, limit);
+        // Narrower than the limit, the content keeps the padded width.
+        settle(640);
+        int inner = root.getWidth() - root.getPaddingLeft() - root.getPaddingRight() - 2 * pad;
+        check(inner < limit, "narrow fixture");
+        expectContent(pad, inner, "uncapped child");
     }
 
     // A replaced view returns at the same width with the current model: an
@@ -117,6 +174,7 @@ public final class AndroidNavigationSmoke extends Activity {
             navigate("Sent", "Re: Winter issue", 80);
             navigate("Inbox", "First light, final proofs", 0);
             reattach();
+            capped();
             android.util.Log.i("BurinSmoke", "Android navigation offsets passed");
             finish();
         });

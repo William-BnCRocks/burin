@@ -265,6 +265,13 @@ export fn burin_ui_set_viewport_width(width: f32) c_int {
 export fn burin_ui_viewport_width() f32 {
     return state.viewport_width orelse 0;
 }
+export fn burin_ui_max_width() u16 {
+    return maxWidth(app);
+}
+/// Zero means unlimited, whether the app omits the cap or sets it to zero.
+fn maxWidth(application: ui.App) u16 {
+    return application.max_width orelse 0;
+}
 fn setViewportWidth(application: ui.App, width: f32) c_int {
     return resize(application, width) catch 0;
 }
@@ -1484,6 +1491,21 @@ test "bare apps project only authored content and opt-in name text" {
     try t.expectEqualStrings("Bare", std.mem.span(items[1].text));
     try t.expectEqual(ui.resolve(app, .text, .{}), items[1].style);
     try t.expectEqual(ui.Role.nav, items[2].role);
+}
+
+test "the app width cap reports the authored limit, or zero when unlimited" {
+    const t = std.testing;
+    var capped: ui.App = .{ .name = "Cap", .pages = &.{.{ .path = "/", .title = "One", .children = &.{} }} };
+    try t.expectEqual(0, maxWidth(capped));
+    capped.max_width = 0;
+    try t.expectEqual(0, maxWidth(capped));
+    capped.max_width = 1080;
+    try t.expectEqual(1080, maxWidth(capped));
+    capped.max_width = std.math.maxInt(u16);
+    try t.expectEqual(std.math.maxInt(u16), maxWidth(capped));
+    // The export reads the linked app and does not depend on mounted state.
+    burin_ui_reset();
+    try t.expectEqual(maxWidth(app), burin_ui_max_width());
 }
 
 test "palette buttons project as submits and open commands without submitting" {
