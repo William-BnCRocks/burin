@@ -867,19 +867,69 @@ typedef GtkBox BurinRow;
 typedef GtkBoxClass BurinRowClass;
 G_DEFINE_TYPE(BurinRow, burin_row, GTK_TYPE_BOX)
 
-// Like a wrapping flex row, wrap whenever the natural widths do not fit.
+// A field expands into the width its line leaves. An editor's natural width
+// follows its last allocation, so a field starts from its own basis instead.
+static gboolean burin_row_grows(GtkWidget *widget, GtkWidget *child) {
+    gboolean expand;
+    gtk_box_query_child_packing(GTK_BOX(widget), child, &expand, NULL, NULL, NULL);
+    return expand && gtk_widget_get_visible(child);
+}
+
+// Like a wrapping flex row, wrap whenever the natural widths do not fit. A
+// row with a field always flows, so each line shares its leftover width.
 static gboolean burin_row_fits(GtkWidget *widget, int width) {
+    GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
+    gboolean grows = FALSE;
+    for (GList *it = children; it && !grows; it = it->next) grows = burin_row_grows(widget, it->data);
+    g_list_free(children);
+    if (grows) return FALSE;
     int minimum, natural;
     GTK_WIDGET_CLASS(burin_row_parent_class)->get_preferred_width(widget, &minimum, &natural);
     return width >= natural;
 }
 
-// A visible child's natural width, never wider than the line, or zero.
-static int burin_row_size(GtkWidget *child, int line) {
+// A field's basis is the intrinsic width of an unsized web textarea or input:
+// twenty average characters of its font, with its edges, text margins and any
+// scrollbar beside the text. It follows neither the value nor an allocation.
+static int burin_row_basis(GtkWidget *field) {
+    if (!g_object_get_data(G_OBJECT(field), "burin-buffer") && !g_object_get_data(G_OBJECT(field), "burin-password"))
+        return 0;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(field));
+    GtkWidget *editable = g_list_last(children)->data;
+    g_list_free(children);
+    GtkBorder edges;
+    burin_gtk_edges(field, &edges);
+    int basis = edges.left + edges.right;
+    if (GTK_IS_SCROLLED_WINDOW(editable)) {
+        int outer, inner;
+        gtk_widget_get_preferred_width(editable, &outer, NULL);
+        editable = gtk_bin_get_child(GTK_BIN(editable));
+        gtk_widget_get_preferred_width(editable, &inner, NULL);
+        GtkTextView *view = GTK_TEXT_VIEW(editable);
+        basis += outer - inner + gtk_text_view_get_left_margin(view) + gtk_text_view_get_right_margin(view);
+    }
+    burin_gtk_edges(editable, &edges);
+    PangoFontMetrics *metrics = pango_context_get_metrics(gtk_widget_get_pango_context(editable), NULL, NULL);
+    int column = MAX(pango_font_metrics_get_approximate_char_width(metrics),
+                     pango_font_metrics_get_approximate_digit_width(metrics));
+    pango_font_metrics_unref(metrics);
+    return basis + edges.left + edges.right + PANGO_PIXELS_CEIL(20 * column);
+}
+
+// A visible child's basis, never wider than the line, or zero.
+static int burin_row_size(GtkWidget *widget, GtkWidget *child, int line) {
     if (!gtk_widget_get_visible(child)) return 0;
-    int natural;
-    gtk_widget_get_preferred_width(child, NULL, &natural);
+    int minimum, natural;
+    gtk_widget_get_preferred_width(child, &minimum, &natural);
+    if (burin_row_grows(widget, child)) natural = MAX(minimum, burin_row_basis(child));
     return CLAMP(natural, 1, line);
+}
+
+// A child's width on its line. Fields split the leftover width in order.
+static int burin_row_share(GtkWidget *widget, GtkWidget *child, int line, int leftover, int growers, int *nth) {
+    int size = burin_row_size(widget, child, line);
+    if (!size || !burin_row_grows(widget, child)) return size;
+    return size + leftover / growers + ((*nth)++ < leftover % growers);
 }
 
 // Fill each line in order, then start another. Returns the height.
@@ -892,20 +942,26 @@ static int burin_row_flow(GtkWidget *widget, int width, const GtkAllocation *all
     GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
     int y = 0;
     for (GList *start = children, *end; start; start = end) {
-        int x = 0, height = 0;
+        int x = 0, height = 0, growers = 0, nth = 0;
         for (end = start; end; end = end->next) {
-            int size = burin_row_size(end->data, line);
+            int size = burin_row_size(widget, end->data, line);
             if (!size) continue;
             if (x && x + size > line) break;
-            int natural;
-            gtk_widget_get_preferred_height_for_width(end->data, size, NULL, &natural);
-            height = MAX(height, natural);
+            growers += burin_row_grows(widget, end->data);
             x += size + spacing;
         }
         if (!x) break;
-        x = 0;
+        int leftover = MAX(0, line - x + spacing);
+        for (GList *it = start; it != end; it = it->next) {
+            int size = burin_row_share(widget, it->data, line, leftover, growers, &nth);
+            if (!size) continue;
+            int natural;
+            gtk_widget_get_preferred_height_for_width(it->data, size, NULL, &natural);
+            height = MAX(height, natural);
+        }
+        x = nth = 0;
         for (GList *it = start; allocation && it != end; it = it->next) {
-            int size = burin_row_size(it->data, line);
+            int size = burin_row_share(widget, it->data, line, leftover, growers, &nth);
             if (!size) continue;
             GtkAllocation a = { allocation->x + edges.left + x, allocation->y + edges.top + y, size, height };
             if (rtl) a.x = allocation->x + allocation->width - edges.right - x - size;
@@ -924,13 +980,18 @@ static void burin_row_width(GtkWidget *widget, int *minimum, int *natural) {
     GtkBorder edges;
     burin_gtk_edges(widget, &edges);
     *minimum = edges.left + edges.right;
+    int basis = 0, growers = 0;
     GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
     for (GList *it = children; it; it = it->next) {
-        int least = 0;
+        int least = 0, size = burin_row_size(widget, it->data, G_MAXINT);
         if (gtk_widget_get_visible(it->data)) gtk_widget_get_preferred_width(it->data, &least, NULL);
         *minimum = MAX(*minimum, edges.left + edges.right + least);
+        if (size) basis += size + (basis ? gtk_box_get_spacing(GTK_BOX(widget)) : 0);
+        growers += burin_row_grows(widget, it->data);
     }
     g_list_free(children);
+    // Fields add only their basis, never the width they last laid out.
+    if (growers) *natural = MAX(*minimum, edges.left + edges.right + basis);
 }
 
 static void burin_row_height_for_width(GtkWidget *widget, int width, int *minimum, int *natural,
@@ -1119,7 +1180,10 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
                     gtk_widget_set_valign(child, align);
                 else if (e->align && !layout.arranged)
                     gtk_widget_set_halign(child, align);
-                gtk_box_pack_start(GTK_BOX(widget), child, FALSE, TRUE, 0);
+                // A capped plain row gives its fields the remaining width.
+                gboolean grows = first->role == BURIN_TEXTAREA &&
+                    G_TYPE_CHECK_INSTANCE_TYPE(widget, burin_row_get_type());
+                gtk_box_pack_start(GTK_BOX(widget), child, grows, TRUE, 0);
             }
             if (slot && (child != prior || match != slot))
                 gtk_box_reorder_child(GTK_BOX(widget), child, index);

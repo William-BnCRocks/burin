@@ -120,7 +120,25 @@ int burin_ui_set_viewport_width(float width) {
 }
 float burin_ui_viewport_width(void) { return model_width; }
 
+// A capped form row whose editor shares a line with a link, and a row of
+// links only.
+static gboolean filling;
+static BurinElement filled[] = {
+    { .role = BURIN_APP, .padding = 16, .gap = 8 },
+    { .role = BURIN_ROW, .gap = 10 },
+    { .role = BURIN_TEXTAREA, .text = "Note", .value = "Keep my draft.", .id = 1 },
+    { .role = BURIN_LINK, .text = "Forgotten password", .id = 2 },
+    {0},
+    { .role = BURIN_ROW, .gap = 4 },
+    { .role = BURIN_LINK, .text = "Maps", .id = 2 },
+    { .role = BURIN_LINK, .text = "Errata", .id = 2 },
+    {0}, {0}
+};
 const BurinElement *burin_ui_elements(uint32_t *count) {
+    if (filling) {
+        *count = G_N_ELEMENTS(filled);
+        return filled;
+    }
     if (room) {
         BurinElement *e = fitted;
         *e++ = (BurinElement){ .role = BURIN_APP };
@@ -1181,6 +1199,122 @@ static void test_narrow_editors(void) {
     noted = crowding = FALSE;
 }
 
+// Counts the display lines of an editor's text.
+static int display_lines(GtkWidget *editor) {
+    GtkTextIter it;
+    gtk_text_buffer_get_start_iter(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), &it);
+    int lines = 1;
+    while (gtk_text_view_forward_display_line(GTK_TEXT_VIEW(editor), &it)) lines++;
+    return lines;
+}
+
+// A field takes the width its line leaves, beside the link or alone on a
+// wrapped line, and shares a line only with room for twenty average
+// characters. Links only keep their natural widths and gap. Returns the
+// field's allocation.
+static GtkAllocation assert_filled(GtkWidget *window, int width, gboolean rtl) {
+    resize(window, width);
+    GtkWidget *app = content(child(gtk_bin_get_child(GTK_BIN(window)), 1));
+    GtkWidget *row = child(app, 0), *field = child(row, 0), *link = child(row, 1);
+    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(field, 1)));
+    int inner = MIN(width - 32, 360), basis, natural;
+    GtkAllocation r, f, l;
+    gtk_widget_get_allocation(row, &r);
+    gtk_widget_get_allocation(field, &f);
+    gtk_widget_get_allocation(link, &l);
+    g_assert_cmpint(r.width, ==, inner);
+    gtk_widget_get_preferred_width(row, NULL, &basis);
+    gtk_widget_get_preferred_width(link, NULL, &natural);
+    GdkRectangle visible;
+    gtk_text_view_get_visible_rect(GTK_TEXT_VIEW(editor), &visible);
+    if (basis <= inner) {
+        PangoFontMetrics *metrics = pango_context_get_metrics(gtk_widget_get_pango_context(editor), NULL, NULL);
+        g_assert_cmpint(visible.width, >=, PANGO_PIXELS(20 * pango_font_metrics_get_approximate_char_width(metrics)));
+        pango_font_metrics_unref(metrics);
+        g_assert_cmpint(l.width, ==, natural);
+        g_assert_cmpint(f.width, ==, inner - 10 - natural);
+        g_assert_cmpint(f.y, ==, l.y);
+        g_assert_cmpint(rtl ? l.x : f.x, ==, r.x);
+        g_assert_cmpint(rtl ? f.x + f.width : l.x + l.width, ==, r.x + r.width);
+    } else {
+        g_assert_cmpint(f.width, ==, inner);
+        g_assert_cmpint(f.x, ==, r.x);
+        g_assert_cmpint(l.y, ==, f.y + f.height + 10);
+    }
+    // The text wraps only where the editor is narrower than its value.
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), &start, &end);
+    char *value = gtk_text_iter_get_text(&start, &end);
+    PangoLayout *note = gtk_widget_create_pango_layout(editor, value);
+    g_free(value);
+    int text;
+    pango_layout_get_pixel_size(note, &text, NULL);
+    g_object_unref(note);
+    if (visible.width >= text) g_assert_cmpint(display_lines(editor), ==, 1);
+    else g_assert_cmpint(display_lines(editor), >, 1);
+    GtkWidget *links = child(app, 1), *first = child(links, 0), *second = child(links, 1);
+    GtkAllocation a, b;
+    gtk_widget_get_allocation(links, &r);
+    gtk_widget_get_allocation(first, &a);
+    gtk_widget_get_allocation(second, &b);
+    int left, right;
+    gtk_widget_get_preferred_width(first, NULL, &left);
+    gtk_widget_get_preferred_width(second, NULL, &right);
+    g_assert_cmpint(rtl ? r.x + r.width - a.x - a.width : a.x - r.x, ==, 0);
+    if (left + 4 + right <= inner) {
+        g_assert_cmpint(a.width, ==, left);
+        g_assert_cmpint(b.width, ==, right);
+        g_assert_cmpint(rtl ? a.x - b.x - b.width : b.x - a.x - a.width, ==, 4);
+    } else {
+        g_assert_cmpint(b.y, >, a.y);
+    }
+    return f;
+}
+
+static void test_filled_rows(void) {
+    filling = journaling = TRUE; // Plain layouts, as for the journal.
+    enabled = FALSE;
+    limit = 360;
+    for (int rtl = 0; rtl < 2; rtl++) {
+        gtk_widget_set_default_direction(rtl ? GTK_TEXT_DIR_RTL : GTK_TEXT_DIR_LTR);
+        GtkWidget *window = mount_crowded(720);
+        GtkAllocation wide = assert_filled(window, 720, rtl);
+        g_assert_cmpint(wide.width, >, 360 / 2);
+        // The row needs the field's basis, whatever its value or allocation.
+        GtkWidget *row = child(content(child(gtk_bin_get_child(GTK_BIN(window)), 1)), 0);
+        GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(row, 0), 1)));
+        int basis, now;
+        gtk_widget_get_preferred_width(row, NULL, &basis);
+        g_assert_cmpint(basis, <=, 360);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "Keep my draft. Keep my draft. Keep my draft.", -1);
+        // One pixel short of sharing a line, the field has a line to itself.
+        g_assert_cmpint(assert_filled(window, 32 + basis - 1, rtl).width, ==, basis - 1);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "Keep my draft.", -1);
+        assert_filled(window, 32 + basis, rtl);
+        assert_filled(window, 100, rtl);
+        gtk_widget_get_preferred_width(row, NULL, &now);
+        g_assert_cmpint(now, ==, basis);
+        // Widening again restores the same line, whatever the editor last laid out.
+        GtkAllocation again = assert_filled(window, 720, rtl);
+        g_assert_cmpint(again.x, ==, wide.x);
+        g_assert_cmpint(again.width, ==, wide.width);
+        gtk_widget_destroy(window);
+        pump();
+    }
+    gtk_widget_set_default_direction(GTK_TEXT_DIR_LTR);
+    // Without a maximum, a plain box keeps the field at its own width.
+    limit = 0;
+    GtkWidget *window = mount_crowded(720);
+    GtkWidget *row = child(content(child(gtk_bin_get_child(GTK_BIN(window)), 1)), 0);
+    g_assert_true(G_OBJECT_TYPE(row) == GTK_TYPE_BOX);
+    gboolean expand;
+    gtk_box_query_child_packing(GTK_BOX(row), child(row, 0), &expand, NULL, NULL, NULL);
+    g_assert_false(expand);
+    gtk_widget_destroy(window);
+    pump();
+    filling = journaling = FALSE;
+}
+
 int main(int argc, char **argv) {
     // Compose sequences come from the built-in input method.
     g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE);
@@ -1257,5 +1391,6 @@ int main(int argc, char **argv) {
     test_max_width();
     test_crowded_rows();
     test_narrow_editors();
+    test_filled_rows();
     return 0;
 }
