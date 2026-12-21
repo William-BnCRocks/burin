@@ -28,7 +28,9 @@ typedef struct {
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
     // Refit: a shorter edit or selection may let the model accept the width it refused.
-    gboolean syncing, projecting, refit, invalid;
+    gboolean syncing, projecting, refit, invalid, restore_sensitive;
+    guint lost_focus;
+    GType lost_focus_type;
     // A width deferred while an editor composes, and its one-shot retry.
     int width, pending;
     guint retry;
@@ -330,7 +332,7 @@ static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root) {
 
 static GtkWidget *burin_gtk_choice(GtkWidget *root, const BurinElement *e, const BurinChoice *choice,
                                    const char *font_family) {
-    char *text = g_strndup(choice->label, choice->label_len);
+    char *text = choice->label_len ? g_strndup(choice->label, choice->label_len) : g_strdup("");
     GtkWidget *outer, *widget;
     if (choice->kind == BURIN_CHECKBOX) {
         outer = widget = gtk_check_button_new_with_label(text);
@@ -1299,7 +1301,8 @@ static GList *burin_gtk_sibling(GList *slot, const BurinElement *child,
 static gboolean burin_gtk_same_choice(GtkWidget *widget, guint id, const BurinChoice *choice) {
     if (!widget) return FALSE;
     const char *label = g_object_get_data(G_OBJECT(widget), "burin-choice-label");
-    if (strlen(label) != choice->label_len || memcmp(label, choice->label, choice->label_len))
+    if (!label || strlen(label) != choice->label_len ||
+        (choice->label_len && memcmp(label, choice->label, choice->label_len)))
         return FALSE;
     if (choice->kind == BURIN_CHECKBOX) return GTK_IS_CHECK_BUTTON(widget);
     if (!GTK_IS_COMBO_BOX(widget)) return FALSE;
@@ -1542,7 +1545,6 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
         if (!burin_gtk_preflight(view, &projection)) goto invalid;
         GtkWidget *app = burin_gtk_element(root, old, &cursor, &projection, &layouts);
         if (app && cursor == end) {
-            view->invalid = FALSE;
             view->element_count = count;
             for (guint i = 0; i < count; ++i) view->ids[i] = projection.items[i].id;
             if (app != old) {
@@ -1559,6 +1561,9 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)), 0);
             }
             burin_gtk_restore(view, path);
+            if (view->invalid && view->restore_sensitive)
+                gtk_widget_set_sensitive(view->viewport, TRUE);
+            view->invalid = FALSE;
             // Only a successful projection retires a display error or the last refused edit.
             const char *refusal = burin_gtk_refusal(view);
             if (clear_message || refusal) burin_gtk_message(view, refusal);
@@ -1571,7 +1576,11 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
 invalid:
     // The model may already have advanced. Keep the last complete tree inert
     // until it can be reconciled against a successful projection.
+    // Rewriting the error on every allocation would queue another resize.
+    if (view->invalid) return FALSE;
     view->invalid = TRUE;
+    view->restore_sensitive = gtk_widget_get_sensitive(view->viewport);
+    gtk_widget_set_sensitive(view->viewport, FALSE);
     burin_gtk_message(view, "Unable to display this page.");
     return FALSE;
 }
@@ -1612,7 +1621,7 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
         // A breakpoint can remount the editor and discard its preedit. Keep
         // the projection and the model at the last applied width until then.
         gboolean composing = view->width && burin_gtk_composing(view);
-        gboolean retry = width != view->width || view->refit;
+        gboolean retry = width != view->width || view->refit || view->invalid;
         view->pending = composing && retry ? width : 0;
         if (composing || !retry) return;
     }
@@ -1628,15 +1637,27 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
         guint id = focus && gtk_widget_is_ancestor(focus, view->scroll) ?
             GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(focus), "burin-id")) : 0;
         GType type = id ? G_OBJECT_TYPE(focus) : G_TYPE_INVALID;
+        if (view->invalid && !focus && GTK_IS_WINDOW(top)) {
+            id = view->lost_focus;
+            type = view->lost_focus_type;
+        }
         // A projection change can replace the anchor and focus target.
-        if (view->popup && view->mode) {
+        if (!view->invalid && view->popup && view->mode) {
             view->syncing = TRUE;
             gtk_popover_set_relative_to(GTK_POPOVER(view->popup), view->scroll);
             view->syncing = FALSE;
         }
         gboolean same_page = burin_gtk_project(view);
-        GtkWidget *target = same_page ? control(view->scroll, id) : NULL;
-        if (target && G_OBJECT_TYPE(target) == type && target != gtk_window_get_focus(GTK_WINDOW(top)))
+        if (view->invalid) {
+            // Disabling the viewport can clear the window's focus.
+            view->lost_focus = id;
+            view->lost_focus_type = type;
+            view->projecting = FALSE;
+            return;
+        }
+        GtkWidget *target = same_page && id ? control(view->scroll, id) : NULL;
+        if (target && G_OBJECT_TYPE(target) == type && gtk_widget_is_sensitive(target) &&
+            target != gtk_window_get_focus(GTK_WINDOW(top)))
             gtk_widget_grab_focus(target);
         if (!force) refresh_commands(view);
     }

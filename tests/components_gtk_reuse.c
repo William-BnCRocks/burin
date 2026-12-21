@@ -2,7 +2,7 @@
 
 enum { rows = 24 };
 static BurinElement items[rows * 4 + 4];
-static guint count, actions, edits;
+static guint count, actions, edits, projections;
 static float viewport;
 static char draft[64] = "initial";
 static gboolean secure = TRUE, reject;
@@ -27,8 +27,12 @@ static void project(int first, int second, const char *label) {
     items[count++] = (BurinElement){ .role = BURIN_END };
 }
 
-const BurinElement *burin_ui_elements(uint32_t *n) { *n = count; return items; }
-int burin_ui_set_viewport_width(float w) { viewport = w; return 1; }
+const BurinElement *burin_ui_elements(uint32_t *n) { projections++; *n = count; return items; }
+int burin_ui_set_viewport_width(float w) {
+    gboolean changed = viewport != w;
+    viewport = w;
+    return changed;
+}
 float burin_ui_viewport_width(void) { return viewport; }
 uint16_t burin_ui_max_width(void) { return 0; }
 const BurinLayout *burin_ui_layouts(void) { return NULL; }
@@ -46,6 +50,10 @@ int burin_ui_disclosure_state(guint id) { (void)id; return -1; }
 int burin_ui_choice(guint id, BurinChoice *out) {
     if (!choice_kind || id != rows + 1) return 0;
     *out = (BurinChoice){ .kind = choice_kind, .count = 1, .label = "Save", .label_len = 4 };
+    if (choice_kind == BURIN_CHECKBOX) {
+        out->label = NULL;
+        out->label_len = 0;
+    }
     return 1;
 }
 const char *burin_ui_path(void) { return "/"; }
@@ -142,22 +150,50 @@ int main(int argc, char **argv) {
     g_assert_true(gtk_widget_child_focus(page, GTK_DIR_TAB_FORWARD));
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
 
+    reject = TRUE;
+    gtk_entry_set_text(GTK_ENTRY(entry), "unsaved");
+    before = edits;
+    gtk_widget_set_sensitive(second, FALSE);
     project(1, 2, "Wrong");
     count--;
     burin_gtk_update(view, 480, TRUE);
     g_assert_true(view->invalid);
+    g_assert_false(gtk_widget_is_sensitive(entry));
+    g_assert_false(gtk_widget_is_sensitive(button));
+    guint failed = projections;
+    for (guint i = 1; i <= 4; ++i) {
+        burin_gtk_update(view, 480, FALSE);
+        g_assert_cmpuint(projections, ==, failed + i);
+        g_assert_true(view->invalid);
+        g_assert_false(gtk_widget_is_sensitive(entry));
+        g_assert_false(gtk_widget_is_sensitive(button));
+        g_assert_cmpuint(view->retry, ==, 0);
+    }
     g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(button)), ==, "Save");
     gtk_button_clicked(GTK_BUTTON(button));
     g_assert_cmpuint(actions, ==, 2);
     project(1, 1, "Wrong");
     burin_gtk_update(view, 480, TRUE);
     g_assert_true(view->invalid);
-    project(1, 2, "Save");
-    burin_gtk_update(view, 480, TRUE);
+    project(2, 1, "Save");
+    burin_gtk_update(view, 480, FALSE);
     g_assert_false(view->invalid);
+    g_assert_true(gtk_widget_is_sensitive(entry));
+    g_assert_true(gtk_widget_is_sensitive(button));
+    g_assert_false(gtk_widget_is_sensitive(second));
+    gtk_widget_set_sensitive(second, TRUE);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
+    g_assert_cmpstr(gtk_entry_get_text(GTK_ENTRY(entry)), ==, "unsaved");
+    g_assert_cmpuint(view->rejected, ==, 1);
+    g_assert_cmpuint(edits, ==, before);
+    reject = FALSE;
+    gtk_entry_set_text(GTK_ENTRY(entry), "updated");
+    g_assert_cmpuint(view->rejected, ==, 0);
     g_assert_true(control(root, 2) == second);
     g_assert_true(control(root, 1) == entry);
 
+    project(1, 2, "Save");
+    burin_gtk_update(view, 480, TRUE);
     gtk_widget_hide(button);
     gtk_button_clicked(GTK_BUTTON(button));
     g_assert_cmpuint(actions, ==, 2);
@@ -170,7 +206,12 @@ int main(int argc, char **argv) {
     choice_kind = BURIN_CHECKBOX;
     secure = FALSE;
     burin_gtk_update(view, 480, TRUE);
-    g_assert_true(GTK_IS_CHECK_BUTTON(control(root, rows + 1)));
+    GtkWidget *check = g_object_ref(control(root, rows + 1));
+    g_assert_true(GTK_IS_CHECK_BUTTON(check));
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(check)), ==, "");
+    burin_gtk_update(view, 480, TRUE);
+    g_assert_true(check == control(root, rows + 1));
+    g_object_unref(check);
     GtkWidget *editor = control(root, 1);
     g_assert_true(GTK_IS_TEXT_VIEW(editor));
     g_assert_cmpuint(view->rejected, ==, 0);
