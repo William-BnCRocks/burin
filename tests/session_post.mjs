@@ -1,18 +1,48 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext, runInNewContext } from "node:vm";
 
 // Exercise the private helpers without starting the navigation script.
 const source = readFileSync(new URL("../src/navigation.js", import.meta.url), "utf8");
-const helpers = source.slice(source.indexOf("    const posting ="), source.indexOf("    const notice ="));
+const helpers = source.slice(source.indexOf("    const posting ="), source.indexOf("    // popstate fires"));
 const owners = new Map([["1", "10"], ["2", "20"], ["3", "30"]]);
 let forms = [];
-const context = {
+const attached = new Map();
+class Element {
+    constructor(localName) {
+        this.localName = localName;
+        this.dataset = {};
+        this.children = [];
+    }
+    setAttribute(name, value) { this[name] = value; }
+    set textContent(value) { this.children = [value]; }
+    get textContent() { return this.children.map(child => child.textContent ?? child).join(""); }
+    append(...children) {
+        for (const child of children) {
+            child.remove?.();
+            this.children.push(child);
+        }
+    }
+    remove() {
+        attached.delete(this);
+        for (const node of liveNodes()) node.children = node.children.filter(child => child !== this);
+    }
+    get isConnected() { return liveNodes().includes(this); }
+}
+
+function liveNodes() {
+    const nodes = [...attached.keys()].filter(node => attached.get(node).isConnected);
+    for (const node of nodes) nodes.push(...node.children.filter(child => child instanceof Element));
+    return nodes;
+}
+
+const context = createContext({
+    document: { baseURI: "https://example.test/", createElement: name => new Element(name) },
     session: true, navigation: 0, revision: 1,
     owner: id => owners.get(id),
     scope: { contains: form => forms.includes(form), querySelectorAll: () => forms },
-};
-const { posting, formKey, formPosting, markPosting, refreshPosting, postOutcome } = runInNewContext(
+});
+const { posting, formKey, formPosting, markPosting, refreshPosting, postOutcome } = runInContext(
     helpers + "({ posting, formKey, formPosting, markPosting, refreshPosting, postOutcome })", context);
 
 class Button {
@@ -40,7 +70,7 @@ class Form {
     matches(selector) { return selector === "form[data-burin-nav]"; }
     getAttribute(name) { return this[name]; }
     get isConnected() { return forms.includes(this); }
-    after(node) { alerts.push([this, node.textContent]); }
+    after(node) { node.remove(); attached.set(node, this); }
 }
 
 function record(position, ids, draft) {
@@ -116,27 +146,30 @@ context.session = true;
 const startSubmit = source.indexOf('    document.addEventListener("submit"');
 const endSubmit = source.indexOf("    early.abort();", startSubmit);
 assert(startSubmit !== -1 && endSubmit > startSubmit);
-const alerts = [], requests = [], visits = [];
-let submit, response;
+const requests = [], visits = [];
+let submit, response, prevented;
+context.document.addEventListener = (_, fn) => { submit = fn; };
+const sendForm = target => submit({ target, submitter: target.buttons[0], preventDefault() { prevented++; } });
+function reset() {
+    attached.clear();
+    prevented = requests.length = visits.length = 0;
+}
 Object.assign(context, {
     URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
     HTMLFormElement: Form, HTMLButtonElement: Button,
     synchronize: () => 0,
     FormData: class { *[Symbol.iterator]() {} },
-    document: { baseURI: "https://example.test/", addEventListener: (_, fn) => { submit = fn; } },
-    local: () => true, visit: url => visits.push(url.href),
-    notice: { remove() { this.textContent = ""; } }, main: { after: Form.prototype.after },
+    local: url => url.origin === "https://example.test" && !url.hash, visit: url => visits.push(url.href),
+    main: { isConnected: true, after: Form.prototype.after },
     fetch: async (_, options) => { requests.push(options.method); return response; },
 });
-runInNewContext(source.slice(startSubmit, endSubmit), context);
+runInContext(source.slice(startSubmit, endSubmit), context);
 
 for (const scenario of ["back", "remount", "removed", "late success"]) {
     const original = record(1, ["1", "2"], "");
     forms = [original];
-    alerts.length = requests.length = visits.length = 0;
+    reset();
     response = { ok: scenario !== "back", redirected: scenario === "late success", url: "https://example.test/done" };
-    let prevented = 0;
-    const sendForm = target => submit({ target, submitter: target.buttons[0], preventDefault() { prevented++; } });
     const pending = sendForm(original);
     assert(original.busy);
     if (scenario === "remount") {
@@ -159,14 +192,100 @@ for (const scenario of ["back", "remount", "removed", "late success"]) {
     assert.deepEqual(visits, []);
     assert(!original.busy && !current?.busy && posting.size === 0);
     if (scenario === "late success") {
-        assert.equal(context.notice.textContent, "");
-        assert.equal(alerts.length, 0);
+        assert.equal(attached.size, 0);
     } else {
-        assert.equal(alerts.length, 1, scenario);
-        assert.equal(alerts[0][0], current ?? context.main);
-        assert.equal(alerts[0][1], "Could not confirm submission. Check before retrying.");
+        assert.equal(attached.size, 1, scenario);
+        const [[warning, anchor]] = attached;
+        assert.equal(anchor, current ?? context.main);
+        if (current) assert.equal(warning.textContent, "Could not confirm submission. Check before retrying.");
+        else assert.match(warning.textContent, /Could not confirm .*submission.*Check before retrying\./i);
     }
 }
+
+function deferredPost(form) {
+    let finish;
+    response = new Promise(resolve => { finish = resolve; });
+    const pending = sendForm(form);
+    assert(form.busy);
+    return result => { finish(result); return pending; };
+}
+
+const confirmation = "https://example.test/receipts/42?view=full";
+function checkConfirmation() {
+    const links = liveNodes().filter(node => node.localName === "a");
+    assert.equal(links.length, 1);
+    assert.equal(links[0].textContent, "View confirmation");
+    assert.equal(links[0].href, confirmation);
+}
+
+function checkWarning(form) {
+    const warnings = [...attached].filter(([node, anchor]) =>
+        anchor.isConnected && /could not confirm/i.test(node.textContent));
+    assert.equal(warnings.length, 1);
+    const [[warning, anchor]] = warnings;
+    assert.equal(warning.textContent.match(/check before retrying/gi)?.length, 1);
+    if (form.isConnected) assert.equal(anchor, form);
+    else {
+        assert.equal(anchor, context.main);
+        assert.match(warning.textContent, /earlier|previous|archive/i);
+    }
+    return warning;
+}
+
+for (const failureFirst of [false, true]) {
+    reset();
+    const first = record(1, ["1"], "private draft");
+    first.action = "/archive";
+    first.buttons[0].textContent = "Archive";
+    forms = [first];
+    const fail = deferredPost(first);
+    context.navigation++;
+    const second = record(1, ["2"], "");
+    second.buttons[0].textContent = "Send";
+    forms = [second];
+    refreshPosting();
+    const succeed = deferredPost(second);
+    context.revision++;
+    if (failureFirst) {
+        await fail({ ok: false });
+        checkWarning(first);
+        assert(second.busy);
+    }
+    await succeed({ ok: true, redirected: true, url: confirmation });
+    if (!failureFirst) {
+        checkConfirmation();
+        await fail({ ok: false });
+    }
+    checkConfirmation();
+    const warning = checkWarning(first);
+    assert.match(warning.textContent, /earlier submission.*Archive/);
+    assert.doesNotMatch(warning.textContent, /private draft|\/archive/);
+    // A local workspace refresh replaces both anchors without navigating.
+    attached.clear();
+    forms = [record(1, ["2"], "new draft")];
+    refreshPosting(true);
+    checkConfirmation();
+    assert.equal(checkWarning(first), warning);
+    runInContext("clearOutcomes()", context);
+    assert.equal(liveNodes().length, 0);
+    assert.equal(prevented, 2);
+    assert.deepEqual(requests, ["POST", "POST"]);
+    assert.deepEqual(visits, []);
+    assert(!first.busy && !second.busy && posting.size === 0);
+}
+
+reset();
+forms = [record(1, ["1"], "")];
+for (let attempt = 0; attempt < 2; attempt++) {
+    await deferredPost(forms[0])({ ok: false });
+    checkWarning(forms[0]);
+    assert(!forms[0].busy && posting.size === 0);
+    forms = [record(2, ["1"], "edited")];
+    refreshPosting(true);
+    checkWarning(forms[0]);
+}
+assert.deepEqual(requests, ["POST", "POST"]);
+assert.deepEqual(visits, []);
 
 // Drive the adapter with the real Zig disclosure fixture. A field from a
 // separate form may prevent a local commit, but only Zig can delegate a POST.

@@ -202,7 +202,7 @@
         main.replaceChildren(...next.childNodes);
         next.replaceWith(main);
         scope.replaceChildren(fragment);
-        refreshPosting();
+        refreshPosting(true);
         document.title = title;
         if (!sheet) {
             sheet = document.createElement("style");
@@ -599,8 +599,8 @@
         if (previous && !formPosting(previous)) previous.removeAttribute("aria-busy");
         form?.setAttribute("aria-busy", "true");
     }
-    function refreshPosting() {
-        if (!posting.size) return;
+    function refreshPosting(keepOutcomes = false) {
+        if (!posting.size && !(keepOutcomes && outcomes.size)) return;
         // Keep the guard even while the record is absent from the workspace.
         for (const key of posting.keys()) markPosting(key, null);
         for (const form of scope.querySelectorAll("form[data-burin-form]")) {
@@ -608,12 +608,41 @@
             for (const button of form.querySelectorAll('button[type="submit"][data-burin-id]:not([formaction],[formmethod])')) {
                 const key = formKey(form, button);
                 if (posting.has(key)) markPosting(key, form);
+                // Only a local edit keeps outcomes across a workspace remount.
+                const outcome = keepOutcomes && outcomes.get(key);
+                if (outcome?.near && !outcome.node.isConnected) form.after(outcome.node);
+            }
+        }
+        if (!keepOutcomes) return;
+        for (const [key, outcome] of outcomes) {
+            if (!outcome.node.isConnected) main.after(outcome.node);
+            // An untagged form cannot be matched again. Release its detached DOM.
+            if (typeof key === "object" && !key.isConnected) {
+                outcomes.delete(key);
+                outcomes.set(Symbol(), outcome);
             }
         }
     }
     function postOutcome(source, start) {
         if (source !== navigation) return "ignore";
         return start === revision ? "visit" : "confirm";
+    }
+    // Each submission reports on its own node, so a late reply never rewrites
+    // another's. A retry replaces its earlier one and navigation clears all.
+    const outcomes = new Map();
+    function setOutcome(key, node, near) {
+        outcomes.get(key)?.node.remove();
+        outcomes.delete(key);
+        if (node) outcomes.set(key, { node, near });
+    }
+    function clearOutcomes() {
+        for (const { node } of outcomes.values()) node.remove();
+        outcomes.clear();
+    }
+    // Name the action by its authored label, never by drafted values or URLs.
+    function actionLabel(button) {
+        const text = button?.localName === "input" ? button.value : button?.textContent;
+        return (text ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
     }
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
@@ -915,6 +944,7 @@
             if (!result) return false;
             forget();
             notice.remove();
+            clearOutcomes();
             shown = true;
             // Once Wasm replaces the view, Burin restores both the page and its panes.
             // Browser restoration after popstate would overwrite a canceled offset.
@@ -1057,9 +1087,13 @@
         }
         event.preventDefault();
         notice.remove();
+        setOutcome(key);
         markPosting(key, form);
         const source = navigation;
         const start = revision;
+        const label = actionLabel(button);
+        const report = document.createElement("p");
+        report.setAttribute("role", "alert");
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 15000);
         try {
@@ -1075,21 +1109,26 @@
             }
             // The write succeeded. Keep a newer or unsynchronized draft and
             // let the user decide when to open the confirmation.
-            notice.textContent = "Submission received. ";
+            report.textContent = label ? `"${label}" received. ` : "Submission received. ";
             if (local(next)) {
                 const link = document.createElement("a");
                 link.href = next.href;
                 link.dataset.burinNav = "";
                 link.textContent = "View confirmation";
-                notice.append(link);
+                report.append(link);
             }
-            main.after(notice);
+            main.after(report);
+            setOutcome(key, report, false);
         } catch {
             // A network error cannot tell us whether the server applied a write.
-            notice.textContent = "Could not confirm submission. Check before retrying.";
             const currentForm = posting.get(key);
-            if (currentForm?.isConnected) currentForm.after(notice);
-            else main.after(notice);
+            const action = label ? `"${label}"` : "submission";
+            const subject = currentForm?.isConnected ? action
+                : "an earlier submission" + (label ? ` ("${label}")` : "");
+            report.textContent = `Could not confirm ${subject}. Check before retrying.`;
+            if (currentForm?.isConnected) currentForm.after(report);
+            else main.after(report);
+            setOutcome(key, report, true);
         } finally {
             clearTimeout(timeout);
             markPosting(key);
