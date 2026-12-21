@@ -43,7 +43,8 @@ int burin_ui_disclosure_state(uint32_t id);
 // Choices still project as SUBMIT with legacy display text and empty value.
 // Query current projected IDs after burin_ui_elements. Reproject after a
 // visibility change or navigation. Labels borrow UTF-8 bytes from the app
-// (no terminating NUL guaranteed). All indices are zero based.
+// (no terminating NUL guaranteed). Copy choice and option labels before
+// a local update or reset replaces the app view. All indices are zero based.
 enum BurinChoiceKind { BURIN_CHECKBOX = 1, BURIN_SELECT = 2 };
 typedef struct BurinChoice {
     uint32_t kind, checked, selected, count; // UINT32_MAX selected when none
@@ -75,6 +76,10 @@ const char *burin_ui_font_family(const BurinElement *element);
 // Available excludes gaps and padding. A negative value means unconstrained.
 // Returns nonzero on success. No implicit shrinking below declared minima.
 int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available);
+// The current record generation for an ID, including a hidden editor.
+// Zero for static apps and apps with unique IDs. Keep the value from mount
+// alongside the ID when retaining controls, focus, or unsaved drafts.
+uint64_t burin_ui_owner(uint32_t id);
 // Nonzero for secure text fields. Query before creating an editor.
 int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.
@@ -82,7 +87,7 @@ int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
 // Nonzero if this active submit includes the editor, even when the viewport
 // hides the editor. Does not activate the control or change path or body.
 int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id);
-// 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,
+// 0 none, 1 rerender after navigation, choice change or local update, 2 open external path, 3 submit,
 // 4 command palette opened: refresh command UI only, opener is command_get(9, 0),
 // -1 invalid action, -2 required field missing, -3 capacity exceeded. A link
 // whose page cannot project at the current width returns -3 and stays put.

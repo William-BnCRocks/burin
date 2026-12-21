@@ -27,6 +27,13 @@ static char status[32];
 static unsigned sort, checked, option_set, activations, edits, builds;
 static float model_width;
 static BOOL responsive;
+static const char *first_label = "Name";
+static unsigned first_size = 14, first_padding, first_gap = 4;
+static uint64_t first_owner;
+uint64_t burin_ui_owner(uint32_t id) {
+    assert(id);
+    return id == 10 || id == 200 || id == SORT ? first_owner : 0;
+}
 static BurinElement tree[RECORDS];
 static BurinLayout specs[RECORDS];
 static unsigned count;
@@ -56,7 +63,12 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
         // Narrow views stack each row.
         add(BURIN_ROW, 0, "", NULL)->collapse_below = 400;
         add(BURIN_TEXT, 0, rows[k].label, NULL);
-        add(BURIN_TEXTAREA, 10 + k, "Name", rows[k].value);
+        add(BURIN_TEXTAREA, 10 + k, k ? "Name" : first_label, rows[k].value);
+        if (!k) {
+            tree[count-1].font_size = first_size;
+            tree[count-1].padding = first_padding;
+            tree[count-1].gap = first_gap;
+        }
         add(rows[k].link ? BURIN_LINK : BURIN_SUBMIT, 200 + k, "Remove", rows[k].link ? "/gone" : "remove");
         add(BURIN_END, 0, "", NULL);
     }
@@ -80,6 +92,7 @@ uint16_t burin_ui_max_width(void) { return 0; }
 int burin_ui_set_viewport_width(float width) {
     if (width == model_width) return 0;
     model_width = width;
+    if (first_owner) rows[0].hidden = width < 300;
     return responsive;
 }
 float burin_ui_viewport_width(void) { return model_width; }
@@ -104,18 +117,24 @@ int burin_ui_select(uint32_t id, uint32_t index) {
 }
 int burin_ui_password(uint32_t id) { return id >= 10 && id < 10 + ROWS && rows[id - 10].password; }
 int burin_ui_edit(uint32_t id, const char *s, uint32_t n) {
-    assert(id >= 10 && id < 10 + ROWS && n < sizeof rows[0].value);
+    assert(id >= 10 && id < 10 + ROWS);
+    if (n >= sizeof rows[0].value) return 0;
     memcpy(rows[id - 10].value, s, n);
     rows[id - 10].value[n] = 0;
     edits++;
     return 1;
 }
-int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) { (void)submit_id; (void)editor_id; return 0; }
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
+    return submit_id == DONE && editor_id == 10;
+}
 int burin_ui_activate(uint32_t id) {
     activations++;
     if (id == DONE) checked = !checked;
     else if (id >= 200 && id < 200 + ROWS) rows[id - 200].hidden = TRUE;
-    else assert(id == REFRESH);
+    else {
+        assert(id == REFRESH);
+        if (first_owner) first_owner += UINT64_C(1) << 32;
+    }
     return 1;
 }
 int burin_ui_activate_at_width(uint32_t id, float width) { (void)width; return burin_ui_activate(id); }
@@ -155,6 +174,38 @@ static unsigned noted_message(HWND h, UINT m) {
     if (m == CB_RESETCONTENT) note(L"reset", h);
     return m == WM_SETFONT ? ++fonts_set : m == CB_RESETCONTENT ? ++resets : 0;
 }
+static unsigned moves, regions;
+static HWND fail_move, fail_region;
+static BOOL noted_move(HWND h, int x, int y, int w, int height, BOOL repaint) {
+    ++moves;
+    if (h == fail_move) {
+        fail_move = NULL;
+        return FALSE;
+    }
+    return MoveWindow(h, x, y, w, height, repaint);
+}
+static int noted_region(HWND h, HRGN region, BOOL repaint) {
+    ++regions;
+    if (h == fail_region) {
+        fail_region = NULL;
+        return 0;
+    }
+    return SetWindowRgn(h, region, repaint);
+}
+static UINT test_dpi;
+static unsigned widths, wraps;
+static int noted_draw(HDC dc, LPCWSTR text, int length, RECT *r, UINT flags) {
+    if (test_dpi && (flags & DT_CALCRECT) &&
+        (!wcsncmp(text, L"Row ", 4) || !wcsncmp(text, L"Name", 4))) {
+        if (flags & DT_WORDBREAK) ++wraps;
+        else ++widths;
+    }
+    return DrawTextW(dc, text, length, r, flags);
+}
+#define DrawTextW noted_draw
+#define GetDpiForWindow(h) (test_dpi ? test_dpi : GetDpiForWindow(h))
+#define MoveWindow noted_move
+#define SetWindowRgn noted_region
 #define CreateWindowExW(...) noted_create(CreateWindowExW(__VA_ARGS__))
 #define DestroyWindow(h) noted_destroy(h)
 #define SendMessageW(h, m, w, l) (noted_message(h, m), SendMessageW(h, m, w, l))
@@ -163,6 +214,10 @@ static unsigned noted_message(HWND h, UINT m) {
 #define BURIN_COMPONENTS_SOURCE "../hosts/windows/burin_components.c"
 #endif
 #include BURIN_COMPONENTS_SOURCE
+#undef DrawTextW
+#undef GetDpiForWindow
+#undef MoveWindow
+#undef SetWindowRgn
 #undef CreateWindowExW
 #undef DestroyWindow
 #undef SendMessageW
@@ -182,6 +237,11 @@ static void reset_model(void) {
     }
     page = "/people";
     sort = checked = option_set = 0;
+    first_label = "Name";
+    first_size = 14;
+    first_padding = 0;
+    first_gap = 4;
+    first_owner = 0;
     responsive = FALSE;
 }
 
@@ -293,6 +353,211 @@ static HWND row_text(View *v, unsigned k) {
     Item *it = current_item(v, editor(v, k));
     assert(it && it > v->items && it[-1].label && !it[-1].control);
     return it[-1].label;
+}
+
+// Compare the retained layout with fresh GDI measurements at the current width.
+static void check_metrics(View *v, HWND h) {
+    Item *it = current_item(v, h);
+    assert(it && it->label);
+    int pad = inset(v, it);
+    RECT full = {0}, wrapped = {0, 0, max(1, it->width-2*pad), 0};
+    HDC dc = GetDC(v->window);
+    HGDIOBJ old = SelectObject(dc, it->font);
+    TEXTMETRICW tm;
+    assert(old && GetTextMetricsW(dc, &tm));
+    assert(DrawTextW(dc, it->text, -1, &full, DT_CALCRECT | DT_NOPREFIX));
+    assert(DrawTextW(dc, it->text, -1, &wrapped, DT_CALCRECT | TEXT_FLAGS));
+    SelectObject(dc, old);
+    ReleaseDC(v->window, dc);
+    int height = max(tm.tmHeight, wrapped.bottom);
+    assert(it->preferred == full.right + 2*pad && it->label_height == height);
+    if (it->control) height += px(v, it->s.gap) + 3*tm.tmHeight;
+    assert(it->natural == max(px(v, it->s.min_height), height + 2*pad));
+}
+
+static void test_metrics(HWND parent) {
+    reset_model();
+    test_dpi = 96;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, 480, 600, TRUE);
+    View *v = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
+    HWND field = editor(v, 0), name = label(v, 0);
+    widths = wraps = 0;
+    strcpy(rows[0].value, "Updated");
+    click(v, REFRESH);
+    assert(!widths && !wraps);
+    caption(field, L"Updated");
+
+    first_label = "Name as it should be printed on the mailing label";
+    strcpy(rows[0].label, "Row zero");
+    click(v, REFRESH);
+    assert(widths == 2 && wraps == 2 && label(v, 0) == name);
+    check_metrics(v, field);
+    check_metrics(v, row_text(v, 0));
+    int tall = current_item(v, field)->label_height;
+    widths = wraps = 0;
+    MoveWindow(view, 0, 0, 360, 600, TRUE);
+    assert(!widths && wraps == 2*ROWS);
+    check_metrics(v, field);
+    assert(current_item(v, field)->label_height < tall);
+
+    widths = wraps = 0;
+    first_padding = 12;
+    click(v, REFRESH);
+    assert(!widths && wraps == 1);
+    check_metrics(v, field);
+    widths = wraps = 0;
+    first_gap = 17;
+    click(v, REFRESH);
+    assert(!widths && !wraps);
+    check_metrics(v, field);
+    first_size = 21;
+    click(v, REFRESH);
+    assert(widths == 1 && wraps == 1);
+    check_metrics(v, field);
+
+    widths = wraps = 0;
+    test_dpi = 144;
+    SendMessageW(view, WM_DPICHANGED_AFTERPARENT, 0, 0);
+    assert(widths == 2*ROWS && wraps == 2*ROWS);
+    check_metrics(v, field);
+    check_metrics(v, row_text(v, 0));
+    DestroyWindow(view);
+    test_dpi = 0;
+}
+
+static void test_placement(HWND parent) {
+    reset_model();
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, 480, 600, TRUE);
+    View *v = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
+    HWND field = editor(v, 0), name = label(v, 0), submit = command_target(v, REFRESH);
+    SetFocus(field);
+    // Deliver the submit without scrolling its offscreen button into focus.
+    WPARAM click_id = MAKEWPARAM(GetDlgCtrlID(submit), BN_CLICKED);
+    SendMessageW(view, WM_COMMAND, click_id, (LPARAM)submit);
+    unsigned built = builds;
+    moves = regions = 0;
+    SendMessageW(view, WM_COMMAND, click_id, (LPARAM)submit);
+    assert(builds == built + 1 && !moves && !regions && GetFocus() == field);
+
+    SendMessageW(view, WM_VSCROLL, SB_TOP, 0);
+    RECT original = bounds(view, field), label_box = bounds(view, name);
+    // A native move and a lost region affect only their respective windows.
+    assert(MoveWindow(name, label_box.left+1, label_box.top, label_box.right-label_box.left,
+                      label_box.bottom-label_box.top, FALSE));
+    assert(SetWindowRgn(field, NULL, FALSE));
+    fail_move = name;
+    fail_region = field;
+    position(v, 0);
+    assert(!fail_move && !fail_region);
+    moves = regions = 0;
+    position(v, 0);
+    RECT restored = bounds(view, name);
+    assert(moves == 1 && regions == 1 && EqualRect(&restored, &label_box));
+
+    // Only the bottom half of the editor can receive pointer input.
+    int half = (original.bottom-original.top)/2;
+    assert(half > 0);
+    moves = regions = 0;
+    position(v, original.top + half);
+    assert(moves && regions && top(view, field) == -half);
+    HRGN hit = CreateRectRgn(0, 0, 0, 0);
+    assert(hit && GetWindowRgn(field, hit) == SIMPLEREGION);
+    assert(!PtInRegion(hit, 0, half-1) && PtInRegion(hit, 0, half));
+    assert(GetWindowRgn(name, hit) == NULLREGION);
+    moves = regions = 0;
+    SendMessageW(view, WM_VSCROLL, SB_BOTTOM, 0);
+    assert(moves && regions && GetWindowRgn(field, hit) == NULLREGION);
+    SendMessageW(view, WM_VSCROLL, SB_TOP, 0);
+    restored = bounds(view, field);
+    assert(EqualRect(&restored, &original));
+    assert(GetWindowRgn(field, hit) == SIMPLEREGION && PtInRegion(hit, 0, 0));
+
+    moves = regions = 0;
+    MoveWindow(view, 0, 0, 360, 600, TRUE);
+    RECT narrow = bounds(view, field);
+    assert(moves && regions && !EqualRect(&original, &narrow));
+    assert(GetWindowRgn(field, hit) == SIMPLEREGION);
+    assert(PtInRegion(hit, narrow.right-narrow.left-1, 0));
+    assert(!PtInRegion(hit, narrow.right-narrow.left, 0));
+    DeleteObject(hit);
+    DestroyWindow(view);
+}
+
+static void test_owners(HWND parent) {
+    reset_model();
+    first_owner = UINT64_C(0x100000007);
+    responsive = TRUE;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    int wide = MulDiv(600, GetDpiForWindow(view), 96);
+    MoveWindow(view, 0, 0, wide, 600, TRUE);
+    View *v = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
+    HWND field = editor(v, 0), name = label(v, 0), remove = remover(v, 0);
+    HWND combo = command_target(v, SORT), title = current_item(v, combo)->label;
+    int slot = GetDlgCtrlID(remove);
+    FocusTarget original = focus_target(v, 10);
+    SetFocus(field);
+    SendMessageW(field, EM_SETSEL, 1, 4);
+    click(v, DONE);
+    assert(editor(v, 0) == field && label(v, 0) == name && GetFocus() == field);
+    selection(field, 1, 4);
+    command_focus(v, original);
+    assert(GetFocus() == field);
+    assert(command_target(v, SORT) == combo && current_item(v, combo)->label == title);
+
+    // Refresh replaces the record during dispatch, changing only the high bits.
+    click(v, REFRESH);
+    assert(!IsWindow(field) && !IsWindow(name) && !IsWindow(remove));
+    assert(!IsWindow(combo) && !IsWindow(title) && GetFocus() != editor(v, 0));
+    command_focus(v, original);
+    assert(GetFocus() == view);
+    unsigned acted = activations;
+    SendMessageW(view, WM_COMMAND, MAKEWPARAM(slot, BN_CLICKED), (LPARAM)remove);
+    assert(activations == acted && !rows[0].hidden);
+
+    static const WCHAR long_text[] = L"012345678901234567890123456789012345";
+    field = editor(v, 0);
+    SetFocus(field);
+    SendMessageW(field, EM_SETSEL, 0, -1);
+    SendMessageW(field, EM_REPLACESEL, TRUE, (LPARAM)long_text);
+    assert(current_item(v, field)->dirty && !strcmp(rows[0].value, "Name 0"));
+    MoveWindow(view, 0, 0, wide/3, 600, TRUE);
+    assert(!editor(v, 0) && v->draft_count == 1);
+    unsigned warned = warnings;
+    click(v, DONE);
+    assert(warnings == warned + 1 && activations == acted);
+    MoveWindow(view, 0, 0, wide, 600, TRUE);
+    caption(editor(v, 0), long_text);
+    assert(current_item(v, editor(v, 0))->dirty);
+
+    MoveWindow(view, 0, 0, wide/3, 600, TRUE);
+    click(v, REFRESH);
+    click(v, DONE);
+    assert(activations == acted + 2 && warnings == warned + 1 && !v->draft_count);
+    MoveWindow(view, 0, 0, wide, 600, TRUE);
+    field = editor(v, 0);
+    caption(field, L"Name 0");
+    assert(!current_item(v, field)->dirty);
+
+    // A forced projection can also retire a mounted, composing editor.
+    SetFocus(field);
+    SendMessageW(field, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(field, EM_SETSEL, 0, -1);
+    SendMessageW(field, EM_REPLACESEL, TRUE, (LPARAM)long_text);
+    assert(current_item(v, field)->composing && current_item(v, field)->dirty);
+    first_owner += UINT64_C(1) << 32;
+    combo = command_target(v, SORT);
+    SendMessageW(combo, CB_SETCURSEL, 2, 0);
+    SendMessageW(view, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(combo), CBN_SELCHANGE), (LPARAM)combo);
+    assert(sort == 0);
+    assert(update_view(v, TRUE));
+    assert(!IsWindow(field) && !current_item(v, editor(v, 0))->composing);
+    caption(editor(v, 0), L"Name 0");
+    DestroyWindow(view);
 }
 
 static void test_reuse(HWND parent) {
@@ -504,6 +769,9 @@ int main(void) {
     assert(parent);
 #ifndef BURIN_REUSE_BASELINE
     test_reuse(parent);
+    test_owners(parent);
+    test_placement(parent);
+    test_metrics(parent);
 #endif
     benchmark(parent);
     DestroyWindow(parent);

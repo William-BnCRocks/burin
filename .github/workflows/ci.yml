@@ -164,6 +164,19 @@ jobs:
             hosts/android/burin_components_jni.c tests/components_jni.c "$RUNNER_TEMP/fonts/lib/libburin-components.a" \
             -o "$RUNNER_TEMP/font-jni"
           "$RUNNER_TEMP/font-jni"
+      - name: Check local actions, projection limits and ordinary form fallback
+        run: |
+          for case in TASKS:examples/tasks.zig SESSION_CAPACITY:tests/components_session_abi.zig STATIC_NAVIGATION:examples/navigation.zig; do
+            name=${case%:*}
+            prefix="$RUNNER_TEMP/session-$name"
+            zig build components -Dcomponent-app="${case#*:}" -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$prefix"
+            cc -std=c11 -Wall -Wextra -Werror -Iinclude -D"$name" tests/components_session_abi.c \
+              "$prefix/lib/libburin-components.a" -o "$prefix/check"
+            "$prefix/check"
+          done
+          cc -Wall -Wextra -Werror -Iinclude tests/components_session_gtk.c hosts/linux/burin_components_gtk.c \
+            "$RUNNER_TEMP/session-TASKS/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0) -lm -o "$RUNNER_TEMP/task-gtk"
+          GTK_OVERLAY_SCROLLING=0 G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/task-gtk"
       - name: Exercise shared commands with the GTK host
         run: |
           zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix commands-out
@@ -188,6 +201,11 @@ jobs:
           CHROME="$(command -v google-chrome)" python tests/component_visibility.py
           zig build navigation verify-wasm -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_slides.py
+          zig build navigation verify-wasm -Dcomponent-app=examples/tasks.zig -Dout-dir=tasks -Doptimize=ReleaseSmall -Dsluice=false -j2
+          zig build navigation verify-wasm -Dcomponent-app=tests/session_disclosures.zig -Dout-dir=disclosures -Doptimize=ReleaseSmall -Dsluice=false -j2
+          node tests/session_post.mjs zig-out/disclosures/_burin/views.wasm
+          node tests/session_history.mjs zig-out/tasks/_burin/views.wasm
+          CHROME="$(command -v google-chrome)" python tests/component_session_web.py zig-out/tasks zig-out/disclosures
           zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j2
           node tests/etch_preview_wasm.mjs
           CHROME="$(command -v google-chrome)" python tests/etch_preview.py
@@ -250,7 +268,12 @@ jobs:
             tests/AndroidReuseSmoke.java \
             tests/ComponentSmoke.java tests/AndroidChoicesSmoke.java tests/AndroidChoiceCommandsSmoke.java \
             tests/FontSmoke.java tests/ComponentsVisibility.java \
-            tests/AndroidDraftNavigationSmoke.java tests/AndroidNavigationSmoke.java
+            tests/AndroidDraftNavigationSmoke.java tests/AndroidNavigationSmoke.java tests/AndroidSessionSmoke.java
+          zig build components -Dcomponent-app=examples/tasks.zig -Dtarget=x86_64-linux-android \
+            -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/android-tasks"
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android30-clang" \
+            -std=c11 -fPIC -shared -Wl,-z,defs -Iinclude hosts/android/burin_components_jni.c \
+            "$RUNNER_TEMP/android-tasks/lib/libburin-components.a" -lm -o "$RUNNER_TEMP/android-tasks/libburinui.so"
           zig build components -Dcomponent-app=tests/components_android_choices.zig -Dtarget=x86_64-linux-android \
             -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/android-choice-commands"
           for arch in aarch64 x86_64; do
@@ -349,6 +372,14 @@ jobs:
           .\oom-test.exe
       - name: Run test suite
         run: zig build test -j2 --summary all
+      - name: Exercise local task actions through Win32 controls
+        shell: pwsh
+        run: |
+          zig build components "-Dcomponent-app=examples/tasks.zig" -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix tasks-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -Wall -Wextra -Werror -Iinclude tests/components_session_windows.c tasks-out/lib/burin-components.lib -luser32 -lgdi32 -lole32 -loleacc -loleaut32 -luuid -o task-windows.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\task-windows.exe
       - name: Exercise Win32 per-surface image atlas binding
         run: zig build test-win32-image -j2 --summary all
       - name: Run native Etch frame and input roundtrip
@@ -385,19 +416,6 @@ jobs:
           version: 0.17.1
       - name: Exercise typed choices in AppKit
         run: bash tests/components_apple_choices.sh --mac-only
-      - name: Check widget identity in AppKit and UIKit
-        timeout-minutes: 10
-        run: |
-          if [[ '${{ runner.environment }}' != github-hosted ]]; then
-            bash tests/components_apple_reuse.sh --mac-only
-            exit 0
-          fi
-          device=$(xcrun simctl list devices available -j | python3 -c 'import json, sys
-          print(next(d["udid"] for r, devices in json.load(sys.stdin)["devices"].items()
-                     if ".iOS-" in r for d in devices if d["name"].startswith("iPhone") and d["state"] == "Shutdown"))')
-          trap 'xcrun simctl shutdown "$device" || true' EXIT
-          xcrun simctl bootstatus "$device" -b
-          bash tests/components_apple_reuse.sh "$device"
       - name: Exercise AppKit command focus and keyboard routing
         run: |
           zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
@@ -428,6 +446,33 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -DBURIN_DISABLED_COMMANDS -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
             zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-disabled-test"
           "$RUNNER_TEMP/apple-disabled-test"
+      - name: Check widget identity and Tasks actions in AppKit and UIKit
+        timeout-minutes: 10
+        run: |
+          zig build components -Dcomponent-app=examples/tasks.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/task-mac"
+          xcrun clang -mmacosx-version-min="$(sw_vers -productVersion)" -fobjc-arc -Wall -Wextra -Werror -Iinclude \
+            hosts/macos/BurinComponents.m tests/components_session_apple.m \
+            "$RUNNER_TEMP/task-mac/lib/libburin-components.a" -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/task-appkit"
+          "$RUNNER_TEMP/task-appkit"
+          cpu=$(uname -m)
+          zig build components -Dtarget="${cpu/arm64/aarch64}-ios.18.0-simulator" -Dcomponent-app=examples/tasks.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/task-ios"
+          xcrun --sdk iphonesimulator clang -target "$cpu-apple-ios18.0-simulator" -isysroot "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/ios/BurinComponents.m tests/components_session_apple.m \
+            "$RUNNER_TEMP/task-ios/lib/libburin-components.a" -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Foundation -framework CoreText -o "$RUNNER_TEMP/task-uikit"
+          if [[ '${{ runner.environment }}' != github-hosted ]]; then
+            bash tests/components_apple_reuse.sh --mac-only
+            exit 0
+          fi
+          # Pick a compatible model/runtime pair and boot only our own simulator.
+          pair=$(xcrun simctl list devices available -j | python3 -c 'import json, sys
+          print(next(d["deviceTypeIdentifier"] + " " + r for r, devices in json.load(sys.stdin)["devices"].items()
+                     if ".iOS-" in r and int(r.split(".iOS-")[1].split("-")[0]) >= 18
+                     for d in devices if ".iPhone-" in d["deviceTypeIdentifier"]))')
+          device=$(xcrun simctl create Burin "${pair% *}" "${pair#* }")
+          trap 'xcrun simctl shutdown "$device" || true; xcrun simctl delete "$device"' EXIT
+          xcrun simctl bootstatus "$device" -b
+          bash tests/components_apple_reuse.sh "$device"
+          xcrun simctl spawn "$device" "$RUNNER_TEMP/task-uikit"
       - name: Exercise AppKit controls against the Zig application
         run: |
           zig build components -Doptimize=ReleaseSmall -Dsluice=false -j2

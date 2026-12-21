@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-APPS = ("examples/navigation.zig", "examples/departures.zig", "examples/templates/workspace.zig")
+APPS = ("examples/navigation.zig", "examples/departures.zig", "examples/templates/workspace.zig", "examples/tasks.zig")
 ENTRIES = ("src/component_wasm.zig", "scripts/component_site.zig", "src/component_abi.zig",
            "scripts/etch_preview_gen.zig")
 PREVIEW = ("scripts/component_preview.py", "scripts/verify_views.mjs", "tests/etch_preview_fixture.zig",

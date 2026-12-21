@@ -472,7 +472,7 @@ fn ViewClient(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, com
         var content: [capacity]u8 = undefined;
         var title: [512]u8 = undefined;
         var title_len: usize = 0;
-        var rendered = false;
+        var status: enum { failed, native, rendered } = .failed;
 
         fn routePtr() callconv(.c) usize {
             return @intFromPtr(&route);
@@ -490,18 +490,24 @@ fn ViewClient(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, com
             return title_len;
         }
         fn viewOk() callconv(.c) u32 {
-            return @intFromBool(rendered);
+            return @intFromBool(status == .rendered);
+        }
+        fn viewNative() callconv(.c) u32 {
+            return @intFromBool(status == .native);
         }
         fn view(len: usize) callconv(.c) usize {
-            rendered = false;
+            status = .failed;
             title_len = 0;
             if (len == 0 or len > route.len) return 0;
             var out = Writer.fixed(&content);
-            const name = render(route[0..len], &out) catch return 0;
+            const name = render(route[0..len], &out) catch |err| {
+                if (err == error.NativeRoute) status = .native;
+                return 0;
+            };
             if (name.len > title.len) return 0;
             @memcpy(title[0..name.len], name);
             title_len = name.len;
-            rendered = true;
+            status = .rendered;
             return out.buffered().len;
         }
     };
@@ -509,7 +515,8 @@ fn ViewClient(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, com
 
 /// Export a client-rendered view from a freestanding Zig application.
 /// The callback gets the local path + query and writes trusted main content.
-/// Return a title on success. Unknown routes or exhausted buffers stay native.
+/// Return a title on success. Only error.NativeRoute sets view_native,
+/// so a session can distinguish unsupported routes from failed renders.
 /// render_view returns a byte count. view_ok disambiguates a successful
 /// empty page from an error without adding a placeholder to the document.
 pub fn exportViews(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, comptime capacity: usize) void {
@@ -521,6 +528,7 @@ pub fn exportViews(comptime render: fn ([]const u8, *Writer) anyerror![]const u8
     @export(&Client.titleLen, .{ .name = "title_len" });
     @export(&Client.view, .{ .name = "render_view" });
     @export(&Client.viewOk, .{ .name = "view_ok" });
+    @export(&Client.viewNative, .{ .name = "view_native" });
 }
 
 test "an empty client view succeeds and a failed render never reuses its status" {
@@ -538,21 +546,31 @@ test "an empty client view succeeds and a failed render never reuses its status"
     };
     const Client = ViewClient(Fixture.render, 2);
     const t = std.testing;
-    for ("bt?") |bad| {
+    for ("?bt") |bad| {
         Client.route[0] = 'e';
         try t.expectEqual(0, Client.view(1));
         try t.expectEqual(1, Client.viewOk());
+        try t.expectEqual(0, Client.viewNative());
         try t.expectEqualStrings("Empty", Client.title[0..Client.titleLen()]);
         Client.route[0] = bad;
         try t.expectEqual(0, Client.view(1));
         try t.expectEqual(0, Client.viewOk());
+        try t.expectEqual(@as(u32, @intFromBool(bad == '?')), Client.viewNative());
         try t.expectEqual(0, Client.titleLen());
     }
     Client.route[0] = 'v';
     try t.expectEqual(2, Client.view(1));
     try t.expectEqual(1, Client.viewOk());
+    try t.expectEqual(0, Client.viewNative());
     try t.expectEqualStrings("ok", &Client.content);
+    try t.expectEqual(0, Client.view(0));
+    try t.expectEqual(0, Client.viewOk());
+    try t.expectEqual(0, Client.viewNative());
+    Client.route[0] = '?';
+    try t.expectEqual(0, Client.view(1));
+    try t.expectEqual(1, Client.viewNative());
     try t.expectEqual(0, Client.view(Client.routeCap() + 1));
+    try t.expectEqual(0, Client.viewNative());
     try t.expectEqual(0, Client.viewOk());
 }
 

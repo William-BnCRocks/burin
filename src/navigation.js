@@ -17,7 +17,8 @@
     const scope = main.closest(".burin");
     const commandIntent = scope?.hasAttribute("data-burin-command-ui");
     const integrity = scope?.getAttribute("data-burin-wasm");
-    if (commandIntent && !integrity) return;
+    const session = scope?.hasAttribute("data-burin-session");
+    if ((commandIntent || session) && !integrity) return;
     if (integrity != null && (!/^sha256-[A-Za-z0-9+/]{43}=$/.test(integrity) ||
         !("integrity" in Request.prototype))) return;
     // Scrolling input states where the reader wants to be even when nothing
@@ -43,25 +44,45 @@
         });
     const app = instance.exports;
     if ((commandIntent && !app.burin_ui_command_get) || (app.burin_ui_command_get && !integrity)) { early.abort(); return; }
+    if (!!session !== !!app.burin_ui_session_submit || session &&
+        (!app.burin_ui_session_buffer || !app.burin_ui_session_begin || !app.burin_ui_session_edit ||
+            !app.burin_ui_session_owner || !app.burin_ui_session_focus || !TextEncoder.prototype.encodeInto)) { early.abort(); return; }
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
     const bytes = (ptr, len) => new Uint8Array(app.memory.buffer, ptr, len);
 
-    function render(url) {
+    function render(url, beforeMount) {
         if (!url.pathname.startsWith(root.pathname)) return false;
         const path = encoder.encode("/" + url.pathname.slice(root.pathname.length) + url.search);
+        // A URL outside the module's input range belongs to the browser.
+        // Check before staging any drafts or attempting a local render.
         if (path.length > app.route_cap()) return false;
+        const synced = !session || synchronize(0) >= 0;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
-        // Older modules use zero exclusively for native fallback.
-        if (!size && app.view_ok?.() !== 1) return false;
+        if (!size && app.view_ok?.() !== 1) {
+            // A failed projection of a known page would lose the live model.
+            // Older modules only distinguish failure from an empty view.
+            const native = app.view_native?.() ?? synced;
+            return session && !native ? null : false;
+        }
+        if (!synced) return null;
         // The Zig app owns this markup and must escape untrusted text.
         const html = decoder.decode(bytes(app.body_ptr(), size));
         const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
         const template = document.createElement("template");
         template.innerHTML = html;
         pin(template.content, url);
+        beforeMount();
+        if (session) {
+            if (app.burin_ui_session_submit(0, 0) !== 0) return false;
+            for (const field of scope.querySelectorAll('input[type="password"][data-burin-id]')) {
+                field.value = "";
+                field.setCustomValidity("");
+            }
+        }
         main.replaceChildren(template.content);
+        if (session) refreshPosting();
         document.title = title;
         return true;
     }
@@ -84,12 +105,136 @@
     }
     pin(document, location.href);
     let displayed = location.href;
-    let generation = 0;
-    function mountCommands() {
+    let navigation = 0, revision = 0;
+    const fields = "input[data-burin-id],textarea[data-burin-id],select[data-burin-id]";
+    const owner = (id, previous = 0) => String(app.burin_ui_session_owner(Number(id), previous));
+    function synchronize(id, form, partial = false) {
+        if (form && (!id || id !== (id >>> 0))) return -1;
+        const path = encoder.encode("/" + new URL(displayed).pathname.slice(root.pathname.length));
+        if (path.length > app.route_cap()) return -1;
+        const ptr = app.burin_ui_session_buffer();
+        bytes(ptr, path.length).set(path);
+        const capacity = app.burin_ui_session_begin(path.length, innerWidth);
+        if (!capacity) return -1;
+        // Send native state parent first, including summaries inside closed details.
+        for (const node of scope.querySelectorAll("details > summary[data-burin-id]"))
+            if (!app.burin_ui_session_edit(Number(node.dataset.burinId), +node.parentElement.open, 1)) return -1;
+        for (const node of scope.querySelectorAll(fields)) {
+            if (partial && node.form !== form) continue;
+            if (!id && node.type === "password") continue;
+            const value = node.type === "checkbox" && !node.checked ? "" : node.value;
+            const result = encoder.encodeInto(value, bytes(ptr, capacity));
+            if (result.read !== value.length) {
+                // Restart staging before dispatch. Only Zig can authorize delegation.
+                if (!partial && form && node.form !== form && app.burin_ui_session_delegate)
+                    return synchronize(id, form, true);
+                return -1;
+            }
+            if (!app.burin_ui_session_edit(Number(node.dataset.burinId), result.written, 0)) return -1;
+        }
+        const submit = partial ? app.burin_ui_session_delegate : app.burin_ui_session_submit;
+        return id && submit(id, Number(document.activeElement?.dataset.burinId) || 0);
+    }
+
+    let sheet;
+    function updateWorkspace(address) {
+        const lengths = new DataView(app.memory.buffer, address, 12);
+        let cursor = address + 12;
+        function read(index) {
+            const length = lengths.getUint32(index * 4, true);
+            const text = decoder.decode(bytes(cursor, length));
+            cursor += length;
+            return text;
+        }
+        const title = read(0);
+        const template = document.createElement("template");
+        template.innerHTML = read(1);
+        const css = read(2);
+        const fragment = template.content;
+        pin(fragment, location.href);
+        const active = document.activeElement;
+        const focus = app.burin_ui_session_focus() >>> 0;
+        const pane = active.dataset.burinScroll;
+        const selection = active.selectionStart == null ? null :
+            [active.selectionStart, active.selectionEnd, active.selectionDirection];
+        const viewport = position(window);
+        const offsets = new Map(Array.from(scope.querySelectorAll("[data-burin-scroll]"),
+            node => [node.dataset.burinScroll, position(node)]));
+        forget();
+        // A form ordinal can change when rows move. Compare the submission
+        // destination and the record owning the control instead.
+        function compatible(old, fresh) {
+            const id = fresh.dataset.burinId;
+            return old && +id > 0 && old.dataset.burinId === id &&
+                old.localName === fresh.localName && old.type === fresh.type &&
+                old.name === fresh.name && owner(id, 1) === owner(id) &&
+                old.form?.method === fresh.form?.method &&
+                old.form?.getAttribute("action") === fresh.form?.getAttribute("action") &&
+                (!old.matches("button,input[type=checkbox]") || old.value === fresh.value);
+        }
+        const replacement = focus && fragment.querySelector(`[data-burin-id="${focus}"]`);
+        const keepFocus = replacement && compatible(active, replacement);
+        let keepSelection = false;
+        for (const fresh of fragment.querySelectorAll(fields)) {
+            const old = scope.querySelector(`[data-burin-id="${fresh.dataset.burinId}"]`);
+            if (!compatible(old, fresh)) continue;
+            const value = fresh.type === "password" && fresh.hasAttribute("data-burin-edited")
+                ? old.value : fresh.value;
+            const changed = old.type === "checkbox" ? old.checked !== fresh.checked : old.value !== value;
+            if (old === active) keepSelection = !changed;
+            if (changed) old.setCustomValidity("");
+            const checked = fresh.checked;
+            const selected = fresh.selectedIndex;
+            const offset = position(old);
+            for (const key of old.getAttributeNames()) if (!fresh.hasAttribute(key)) old.removeAttribute(key);
+            for (const attr of fresh.attributes)
+                if (old.getAttribute(attr.name) !== attr.value) old.setAttribute(attr.name, attr.value);
+            if (old.localName !== "input") old.replaceChildren(...fresh.childNodes);
+            // Moving options can change the selected index in both selects.
+            if (old.localName === "select") {
+                if (selected >= 0) old.selectedIndex = selected;
+            } else if (old.value !== value) old.value = value;
+            if (old.type === "checkbox") old.checked = checked;
+            fresh.replaceWith(old);
+            offsets.set(old, offset);
+        }
+        const next = fragment.querySelector("main[data-burin-view]");
+        main.replaceChildren(...next.childNodes);
+        next.replaceWith(main);
+        scope.replaceChildren(fragment);
+        refreshPosting(true);
+        document.title = title;
+        if (!sheet) {
+            sheet = document.createElement("style");
+            const link = Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
+                .find(el => el.href === new URL("_burin/components.css", root).href);
+            if (link) link.replaceWith(sheet);
+            else document.head.append(sheet);
+        }
+        sheet.textContent = portable ? css.replaceAll('src:url("/', 'src:url("' + root.pathname) : css;
+        revision++;
+        commandPage?.(location, true);
+        const target = keepFocus ? scope.querySelector(`[data-burin-id="${focus}"]`) :
+            pane ? scope.querySelector(`[data-burin-scroll="${pane}"]`) : active === main ? main : null;
+        if (target?.getClientRects().length) {
+            target.focus({ preventScroll: true });
+            if (keepSelection && selection && target === active) target.setSelectionRange(...selection);
+        }
+        for (const node of scope.querySelectorAll("[data-burin-scroll]")) {
+            const pos = offsets.get(node.dataset.burinScroll);
+            if (pos) pending.set(node, { pos });
+        }
+        for (const [node, pos] of offsets) if (typeof node !== "string") node.scrollTo(...pos);
+        pending.set(window, { pos: viewport });
+        settle(loaded());
+        follow();
+    }
+
+    function mountCommands(signal) {
         const { burin_ui_command_get: rawGet, burin_ui_command_event: send,
             burin_ui_command_len: length, burin_ui_command_text: pointer,
             burin_ui_command_page: page } = app;
-        if (!rawGet?.(0, 0) || !send || !length || !pointer || !page ||
+        if (!send || !length || !pointer || !page ||
             !window.HTMLDialogElement?.prototype.showModal) return;
         // Wasm i32 results carry u32 identifiers as signed JavaScript numbers.
         const get = (kind, index) => rawGet(kind, index) >>> 0;
@@ -302,7 +447,7 @@
                 syncTargets();
                 refresh();
             }
-        }, true);
+        }, { capture: true, signal });
 
         function dispatch(kind, arg = 0, ptr = 0, size = 0) {
             if (sequence && (kind === 3 || kind === 5 || kind === 7)) {
@@ -323,7 +468,14 @@
                 if (action instanceof HTMLSelectElement && action.options.length) {
                     action.selectedIndex = (action.selectedIndex + 1) % action.options.length;
                     action.dispatchEvent(new Event("change", { bubbles: true }));
-                } else action.click();
+                } else {
+                    const active = document.activeElement;
+                    action.click();
+                    if (session && !active.isConnected && document.activeElement === document.body) {
+                        main.tabIndex = -1;
+                        main.focus({ preventScroll: true });
+                    }
+                }
             }
             return true;
         }
@@ -347,8 +499,8 @@
                 syncTargets();
                 refresh();
             }
-        });
-        document.addEventListener("scroll", position, true);
+        }, { signal });
+        document.addEventListener("scroll", position, { capture: true, signal });
         function query() {
             const value = encoder.encode(input.value);
             if (value.length > app.route_cap()) {
@@ -383,13 +535,19 @@
             const editable = target.isContentEditable || target.matches?.("input:not([type=checkbox]), textarea, select");
             if (dispatch(5, code | shiftKey << 8 | ctrlKey << 9 | altKey << 10 |
                 metaKey << 11 | editable << 12)) event.preventDefault();
-        });
-        return url => {
+        }, { signal });
+        signal.onabort = () => {
+            launchers = [];
+            if (mode) refresh();
+            clearTimeout(timer);
+            for (const node of [dialog, toast, status, alert]) node.remove();
+        };
+        return (url, updating) => {
             const path = encoder.encode("/" + url.pathname.slice(root.pathname.length));
             if (path.length > app.route_cap()) return;
             const ptr = app.route_ptr();
             bytes(ptr, path.length).set(path);
-            page(ptr, path.length);
+            if (!updating) page(ptr, path.length);
             app.burin_ui_command_width?.(innerWidth);
             launchers = scope.querySelectorAll('button[data-burin-palette][data-burin-id]');
             for (const button of launchers) {
@@ -399,19 +557,92 @@
                     if (scope.contains(button) && reachable(button)) dispatch(1, Number(button.dataset.burinId));
                 };
             }
+            if (session) syncTargets();
             refresh();
         };
     }
-    const commandPage = mountCommands();
+    let commands, commandListeners;
+    function commandPage(url, updating = false) {
+        const enabled = !!app.burin_ui_command_get?.(0, 0);
+        if (session) scope.toggleAttribute("data-burin-command-ui", enabled);
+        if (!enabled) {
+            commandListeners?.abort();
+            commandListeners = commands = undefined;
+            return;
+        }
+        if (!commandListeners) {
+            commandListeners = new AbortController();
+            commands = mountCommands(commandListeners.signal);
+        }
+        commands?.(url, updating);
+    }
     commandPage?.(location);
-    // Page content is replaced on navigation. Generated keys are scoped by
-    // page and form ordinal, including the persistent panel's own scope.
-    const posting = new Set();
-    function formKey(form) {
+    const posting = new Map();
+    function formKey(form, button) {
+        if (session && form.dataset.burinForm && scope.contains(form)) {
+            const id = button?.dataset.burinId;
+            return id ? JSON.stringify([form.method, form.action, id, owner(id)]) : form;
+        }
         if (form.dataset.burinForm) return "component:" + form.dataset.burinForm;
         if (!main.contains(form)) return form;
         const position = Array.prototype.indexOf.call(main.querySelectorAll("form"), form);
         return JSON.stringify([location.pathname, form.action, form.id, position]);
+    }
+    function formPosting(form) {
+        for (const current of posting.values()) if (current === form) return true;
+        return false;
+    }
+    function markPosting(key, form) {
+        const previous = posting.get(key);
+        if (form === undefined) posting.delete(key);
+        else posting.set(key, form);
+        if (previous && !formPosting(previous)) previous.removeAttribute("aria-busy");
+        form?.setAttribute("aria-busy", "true");
+    }
+    function refreshPosting(keepOutcomes = false) {
+        if (!posting.size && !(keepOutcomes && outcomes.size)) return;
+        // Keep the guard even while the record is absent from the workspace.
+        for (const key of posting.keys()) markPosting(key, null);
+        for (const form of scope.querySelectorAll("form[data-burin-form]")) {
+            if (posting.has(form)) markPosting(form, form);
+            for (const button of form.querySelectorAll('button[type="submit"][data-burin-id]:not([formaction],[formmethod])')) {
+                const key = formKey(form, button);
+                if (posting.has(key)) markPosting(key, form);
+                // Only a local edit keeps outcomes across a workspace remount.
+                const outcome = keepOutcomes && outcomes.get(key);
+                if (outcome?.near && !outcome.node.isConnected) form.after(outcome.node);
+            }
+        }
+        if (!keepOutcomes) return;
+        for (const [key, outcome] of outcomes) {
+            if (!outcome.node.isConnected) main.after(outcome.node);
+            // An untagged form cannot be matched again. Release its detached DOM.
+            if (typeof key === "object" && !key.isConnected) {
+                outcomes.delete(key);
+                outcomes.set(Symbol(), outcome);
+            }
+        }
+    }
+    function postOutcome(source, start) {
+        if (source !== navigation) return "ignore";
+        return start === revision ? "visit" : "confirm";
+    }
+    // Each submission reports on its own node, so a late reply never rewrites
+    // another's. A retry replaces its earlier one and navigation clears all.
+    const outcomes = new Map();
+    function setOutcome(key, node, near) {
+        outcomes.get(key)?.node.remove();
+        outcomes.delete(key);
+        if (node) outcomes.set(key, { node, near });
+    }
+    function clearOutcomes() {
+        for (const { node } of outcomes.values()) node.remove();
+        outcomes.clear();
+    }
+    // Name the action by its authored label, never by drafted values or URLs.
+    function actionLabel(button) {
+        const text = button?.localName === "input" ? button.value : button?.textContent;
+        return (text ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
     }
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
@@ -432,6 +663,33 @@
         return id;
     }
     let entry = current();
+    // Same-document entries count from the one this document loaded in, so
+    // the difference between two is the traversal from one to the other.
+    // Null marks an entry whose count could not be stored.
+    function locate(at = null) {
+        const known = history.state?.burinDepth;
+        if (Number.isInteger(known)) return known;
+        if (at == null) return null;
+        try {
+            history.replaceState({ ...history.state, burinDepth: at }, "");
+        } catch { return null; }
+        return at;
+    }
+    let depth = locate(0);
+    // A fragment visited before Wasm loaded may be behind us. Without an
+    // index, look for a stack change or the native link that caused the move.
+    const entryIndex = () => window.navigation?.currentEntry?.index;
+    let lastIndex = entryIndex(), lastLength = history.length, fragmentClick;
+    function historyStep(url) {
+        const now = entryIndex(), was = lastIndex, changed = history.length !== lastLength;
+        const click = fragmentClick;
+        fragmentClick = null;
+        lastIndex = now;
+        lastLength = history.length;
+        if (now >= 0 && was >= 0 && now !== was) return now - was;
+        const pushed = click && !click.event.defaultPrevented && click.href === url?.href;
+        return changed || pushed ? 1 : null;
+    }
     // Each snapshot is stamped with a version: the time in milliseconds, raised
     // past every version this document has seen, so it grows across loads too.
     // Of two kept for an entry the higher is newer. History from an older
@@ -539,6 +797,8 @@
             viewport: offset(window),
             panes: Array.from(panes(), el => [el.dataset.burinScroll, offset(el)]),
             control: main.contains(active) ? active.dataset.burinId : undefined,
+            owner: session && main.contains(active) && active.dataset.burinId
+                ? owner(active.dataset.burinId) : undefined,
             pane: main.contains(active) ? active.dataset.burinScroll : undefined,
             version: stamp(),
         };
@@ -660,7 +920,8 @@
             }
             if (saved.control) {
                 for (const el of main.querySelectorAll("[data-burin-id]"))
-                    if (el.dataset.burinId === saved.control) target = el;
+                    if (el.dataset.burinId === saved.control &&
+                        (!session || saved.owner === owner(saved.control))) target = el;
             }
         }
         if (!skip.size) {
@@ -683,23 +944,36 @@
             // History has already moved on popstate, so keep the entry left
             // before rendering. A failure, even midway, then reloads with it.
             if (back) remember(entry, outgoing);
-            else history.replaceState({ ...history.state, burin: outgoing }, "");
+
             // Only a replaced view drops the targets. One still shown after a
             // failure keeps them for the pagehide of the full navigation.
-            if (!render(url)) return false;
+            const result = render(url, () => {
+                if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
+            });
+            if (result === null) {
+                notice.textContent = "Could not keep unsaved changes, so this page stayed open.";
+                main.after(notice);
+                return null;
+            }
+            if (!result) return false;
             forget();
+            notice.remove();
+            clearOutcomes();
             shown = true;
             // Once Wasm replaces the view, Burin restores both the page and its panes.
             // Browser restoration after popstate would overwrite a canceled offset.
             history.scrollRestoration = "manual";
             if (back) {
                 entry = current();
+                depth = locate();
             } else {
                 remember(entry, outgoing, true);
                 entry = fresh();
-                history.pushState({ burinEntry: entry }, "", url);
+                depth = depth == null ? null : depth + 1;
+                history.pushState({ burinEntry: entry, burinDepth: depth }, "", url);
+                historyStep();
             }
-            generation++;
+            navigation++;
             displayed = location.href;
             commandPage?.(url);
             restore(back ? kept(entry) : null);
@@ -717,22 +991,54 @@
             !url.hash && !url.username && !url.password;
     }
 
+    // The entry a refused traversal is returning to. Arriving there again
+    // changes nothing, since its view never left.
+    let returning = null;
     addEventListener("popstate", () => {
         const url = new URL(location.href);
+        const step = historyStep(url);
+        if (returning != null) {
+            const left = returning;
+            returning = null;
+            if (history.state?.burinEntry === left && url.href === displayed) return;
+        }
         if (displayed.split("#")[0] === url.href.split("#")[0]) {
             // Fragment hops, #top included, stay native. Their popstate comes
             // before the browser scrolls, so keep where the entry left was.
             // Manual mode stops traversal restoring, so restore the one reached.
             if (entry != null) remember(entry, snapshot());
-            generation++;
+            const created = history.state?.burinEntry == null;
+            const at = created && depth != null && step != null ? depth + step : null;
+            navigation++;
             displayed = url.href;
             entry = current();
+            depth = locate(at);
             const saved = kept(entry);
             if (history.scrollRestoration === "manual" && saved) restore(saved);
             else forget();
             return;
         }
-        if (visit(url, true)) return;
+        const shown = visit(url, true);
+        if (shown) return;
+        // Go back to the entry still shown, keeping the entries after it.
+        const target = locate();
+        if (shown === null) {
+            if (depth != null && target != null && target !== depth) {
+                returning = entry;
+                try {
+                    history.go(depth - target);
+                    return;
+                } catch { returning = null; }
+            }
+            // An unnumbered entry has no reliable traversal distance. Keep
+            // the live document even if the browser also refuses URL repair.
+            entry = fresh();
+            depth = target;
+            try {
+                history.replaceState({ ...history.state, burinEntry: entry }, "", displayed);
+            } catch { /* The draft is still available for correction. */ }
+            return;
+        }
         // The view shown, partly replaced or not, is not the destination's,
         // so hiding it must not save over the destination entry's state.
         entry = null;
@@ -742,11 +1048,21 @@
     document.addEventListener("click", event => {
         if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
             event.ctrlKey || event.shiftKey || event.altKey) return;
-        const link = event.target.closest?.("a[data-burin-nav][href]");
-        if (!(link instanceof HTMLAnchorElement) ||
-            link.matches("[download],[target],[ping],[data-burin-reload]")) return;
-        const url = new URL(link.href);
-        if (local(url) && visit(url)) event.preventDefault();
+        const link = event.target.closest?.("a[href]");
+        if (!(link instanceof HTMLAnchorElement) || link.hasAttribute("download")) return;
+        const href = link.href;
+        if (href.includes("#") && href.split("#")[0] === location.href.split("#")[0]) {
+            // A native jump can replace Forward without growing history.
+            // Keep the click only for this jump, including a later cancellation.
+            if (href !== location.href && (!link.target || link.target.toLowerCase() === "_self")) {
+                const click = fragmentClick = { event, href };
+                setTimeout(() => { if (fragmentClick === click) fragmentClick = null; }, 0);
+            }
+            return;
+        }
+        if (!link.hasAttribute("data-burin-nav") || link.matches("[target],[ping],[data-burin-reload]")) return;
+        const url = new URL(href);
+        if (local(url) && visit(url) !== false) event.preventDefault();
     });
 
     // Unsupported forms keep the browser's native validation and submission.
@@ -760,8 +1076,26 @@
             !["get", "post"].includes(form.method)) return;
         const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
         if (!local(url)) return;
-        const key = formKey(form);
-        if (posting.has(key)) return event.preventDefault();
+        const key = formKey(form, button);
+        if (posting.has(key) || (session && formPosting(form))) return event.preventDefault();
+        if (session && scope.contains(form) && button instanceof HTMLButtonElement &&
+            button.type === "submit" && button.dataset.burinId && form.dataset.burinForm) {
+            let result;
+            try {
+                result = synchronize(Number(button.dataset.burinId), form);
+            } catch {
+                result = -1;
+            }
+            if (result !== 0) {
+                event.preventDefault();
+                notice.remove();
+                if (result === -1) {
+                    notice.textContent = "Could not apply this change.";
+                    form.after(notice);
+                } else updateWorkspace(result >>> 0);
+                return;
+            }
+        }
         const data = new FormData(form, button ?? undefined);
         if (button?.name && !data.has(button.name)) return;
         const params = new URLSearchParams();
@@ -772,31 +1106,56 @@
         }
         if (form.method === "get") {
             url.search = params.toString();
-            if (visit(url)) event.preventDefault();
+            if (visit(url) !== false) event.preventDefault();
             return;
         }
         event.preventDefault();
         notice.remove();
-        posting.add(key);
-        form.setAttribute("aria-busy", "true");
-        const start = generation;
+        setOutcome(key);
+        markPosting(key, form);
+        const source = navigation;
+        const start = revision;
+        const label = actionLabel(button);
+        const report = document.createElement("p");
+        report.setAttribute("role", "alert");
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 15000);
         try {
             const response = await fetch(url, { method: "POST", body: params, mode: "same-origin", signal: controller.signal });
             if (!response.redirected || !response.ok) throw Error();
-            if (generation !== start) return;
+            const outcome = postOutcome(source, start);
+            if (outcome === "ignore") return;
             const next = new URL(response.url);
-            if (!local(next) || !visit(next)) location.assign(next);
+            if (outcome === "visit") {
+                const result = local(next) && visit(next);
+                if (result === false) location.assign(next);
+                if (result !== null) return;
+            }
+            // The write succeeded. Keep a newer or unsynchronized draft and
+            // let the user decide when to open the confirmation.
+            report.textContent = label ? `"${label}" received. ` : "Submission received. ";
+            if (local(next)) {
+                const link = document.createElement("a");
+                link.href = next.href;
+                link.dataset.burinNav = "";
+                link.textContent = "View confirmation";
+                report.append(link);
+            }
+            main.after(report);
+            setOutcome(key, report, false);
         } catch {
             // A network error cannot tell us whether the server applied a write.
-            notice.textContent = "Could not confirm submission. Check before retrying.";
-            if (form.isConnected) form.after(notice);
-            else main.after(notice);
+            const currentForm = posting.get(key);
+            const action = label ? `"${label}"` : "submission";
+            const subject = currentForm?.isConnected ? action
+                : "an earlier submission" + (label ? ` ("${label}")` : "");
+            report.textContent = `Could not confirm ${subject}. Check before retrying.`;
+            if (currentForm?.isConnected) currentForm.after(report);
+            else main.after(report);
+            setOutcome(key, report, true);
         } finally {
             clearTimeout(timeout);
-            posting.delete(key);
-            form.removeAttribute("aria-busy");
+            markPosting(key);
         }
     });
     early.abort();

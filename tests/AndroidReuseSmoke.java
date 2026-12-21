@@ -185,7 +185,18 @@ public final class AndroidReuseSmoke extends Activity {
         masked.setText("refused!");
         if (masked.getError() == null) fail("unmask", "expected refusal");
         settle(400);
-        replacement(masked, false, "unmask refused draft");
+        plain = replacement(masked, false, "unmask refused draft");
+
+        plain.setText("refused!");
+        if (plain.getError() == null) fail("hidden mask", "expected refusal");
+        settle(280);
+        if (editor(1) != null || plain.isAttachedToWindow()) fail("hidden mask", "still mounted");
+        settle(320);
+        masked = replacement(plain, true, "mask hidden refused draft");
+        count = edits(101);
+        plain.setText("stale");
+        if (edits(101) != count || !"sample".contentEquals(masked.getText()))
+            fail("hidden mask", "stale sender reached model");
     }
 
     private void verify() {
@@ -305,9 +316,62 @@ public final class AndroidReuseSmoke extends Activity {
 
         click("Save");
         if (submitted == null || !submitted.contains("item2=abc")) fail("Save", "missing edit");
+        verifyReplacement();
         verifyModes();
         Log.i("BurinSmoke", "Android reuse passed " + getIntent().getStringExtra("run"));
         finish();
+    }
+
+    private void verifyReplacement() {
+        EditText one = editor(1);
+        EditText two = editor(2);
+        String oversized = new String(new char[65]).replace('\0', 'x');
+        one.setText(oversized);
+        one.setSelection(3, 7);
+        if (one.getError() == null) fail("draft", "oversize edit accepted");
+        settle(280);
+        if (editor(1) != null) fail("draft", "editor still visible");
+        int saves = calls(6);
+        click("Save");
+        if (calls(6) != saves) fail("draft", "submitted hidden refusal");
+        settle(400);
+        if (editor(1) != one || !oversized.contentEquals(one.getText()) || one.getError() == null
+                || one.getSelectionStart() != 3 || one.getSelectionEnd() != 7)
+            fail("draft", "lost same-owner edit");
+
+        settle(280);
+        click("Replace");
+        click("Save");
+        if (calls(6) != saves + 1) fail("replacement", "old refusal blocked save");
+        settle(400);
+        EditText next = editor(1);
+        if (next == null || next == one || !next.isAttachedToWindow() || one.isAttachedToWindow()
+                || next.length() != 0 || next.getError() != null
+                || editor(2) != two) fail("replacement", "restored stale editor");
+        int writes = edits(101);
+        one.setText("stale");
+        if (edits(101) != writes) fail("replacement", "hidden sender reached model");
+
+        Button remove = (Button)find(root, "Remove 1");
+        next.setShowSoftInputOnFocus(false);
+        if (!next.requestFocus()) fail("replacement", "focus");
+        InputConnection ime = next.onCreateInputConnection(new EditorInfo());
+        ime.setComposingText("x", 1);
+        composing(next, "x", "replacement");
+        click("Replace");
+        EditText fresh = editor(1);
+        if (fresh == null || fresh == next || !fresh.isAttachedToWindow()
+                || next.isAttachedToWindow() || remove.isAttachedToWindow()
+                || !"x".contentEquals(fresh.getText()) || fresh.hasFocus()
+                || BaseInputConnection.getComposingSpanStart(fresh.getText()) >= 0
+                || find(root, "Remove 1") == remove || editor(2) != two)
+            fail("replacement", "reused mounted controls");
+        int removals = calls(201);
+        writes = edits(101);
+        remove.performClick();
+        next.setText("stale");
+        if (calls(201) != removals || edits(101) != writes)
+            fail("replacement", "stale sender reached model");
     }
 
     // The same operations on 48 rows. Reports host time per operation, the

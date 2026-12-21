@@ -32,6 +32,31 @@ const Viewer = struct {
     highlight: u32 = 0,
 };
 
+// Field positions are stable until clearEdits. Focus shares the edit clock
+// but contributes no field to the projection.
+const FieldJournal = struct {
+    const capacity = 128;
+    const focus_only = max_fields;
+    slots: [capacity]u16 = undefined,
+    latest: u64 = 0,
+    retained: usize = 0,
+    inspected: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
+
+    fn record(self: *FieldJournal, version: u64, index: usize) void {
+        if (self.latest != version - 1) self.retained = 0;
+        self.slots[@intCast(version % capacity)] = @intCast(index);
+        self.latest = version;
+        self.retained = @min(capacity, self.retained + 1);
+    }
+
+    fn covers(self: *const FieldJournal, cursor: u64, edits: u64, count: usize) bool {
+        if (cursor == 0 or cursor >= edits or edits != self.latest) return false;
+        const lag = edits - cursor;
+        // Avoid building a bitset for small or dense updates.
+        return lag <= self.retained and count >= 128 and lag * 4 <= count;
+    }
+};
+
 pub const Session = struct {
     // Keep at a stable address. Never move a connected session.
     compositor: etch.EtchCompositor = undefined,
@@ -46,6 +71,7 @@ pub const Session = struct {
     path: Text = "",
     history: std.ArrayList(Text) = .empty,
     fields: std.ArrayList(Field) = .empty,
+    journal: FieldJournal = .{},
     // The shared logical highlight. Each browser keeps its own caret.
     focus_control: u32 = 0,
     focus_owner: u32 = 0,
@@ -130,6 +156,7 @@ pub const Session = struct {
         }
         self.fields.clearRetainingCapacity();
         self.edits = 0;
+        self.journal = .{};
         self.focus_control = 0;
         self.focus_owner = 0;
     }
@@ -220,12 +247,12 @@ pub const Session = struct {
         if (key.len == 0) return error.StaleInput;
         if (key.len > max_bytes or value.len > max_bytes - key.len) return error.FieldLimit;
         var remaining: usize = max_bytes - key.len - value.len;
-        var existing: ?*Field = null;
-        for (self.fields.items) |*field| {
+        var existing: ?usize = null;
+        for (self.fields.items, 0..) |field, index| {
             if (std.mem.eql(u8, field.key, key)) {
                 if (std.mem.eql(u8, field.value, value) and field.checked == checked) return;
                 if (field.version > self.viewers[id - 1].edits) return error.StaleInput;
-                existing = field;
+                existing = index;
             } else {
                 const size = field.key.len + field.value.len;
                 if (size > remaining) return error.FieldLimit;
@@ -240,7 +267,8 @@ pub const Session = struct {
         _ = try self.channel.readPeers(self.producer);
         const content = try self.allocator.dupe(u8, value);
         errdefer self.allocator.free(content);
-        if (existing) |field| {
+        if (existing) |index| {
+            const field = &self.fields.items[index];
             try self.announce(self.revision, version, self.slide);
             self.allocator.free(field.value);
             field.value = content;
@@ -253,6 +281,7 @@ pub const Session = struct {
             try self.announce(self.revision, version, self.slide);
             self.fields.appendAssumeCapacity(.{ .key = saved, .value = content, .checked = checked, .version = version });
         }
+        self.journal.record(version, existing orelse (self.fields.items.len - 1));
         self.edits = version;
     }
 
@@ -268,6 +297,7 @@ pub const Session = struct {
         try self.announce(self.revision, version, self.slide);
         self.focus_control = if (active) control else 0;
         self.focus_owner = if (active) id else 0;
+        self.journal.record(version, FieldJournal.focus_only);
         self.edits = version;
     }
 
@@ -382,7 +412,7 @@ pub const Session = struct {
                     v.highlight = 0;
                 }
                 if (v.edits != edits) {
-                    for (self.fields.items) |field| if (field.version > v.edits and !projected(sink.field(id, field))) break :project false;
+                    if (!self.projectFields(sink, id, v.edits, edits)) break :project false;
                     v.edits = edits;
                 }
                 if (@hasDecl(Sink, "highlight") and v.highlight != highlight) {
@@ -405,6 +435,39 @@ pub const Session = struct {
                 self.failed |= bit;
             }
         }
+    }
+
+    fn projectFields(self: *Session, sink: anytype, id: u32, cursor: u64, edits: u64) bool {
+        const journal = &self.journal;
+        if (!journal.covers(cursor, edits, self.fields.items.len)) {
+            for (self.fields.items) |field| {
+                if (@import("builtin").is_test) journal.inspected += 1;
+                if (field.version > cursor and !projected(sink.field(id, field))) return false;
+            }
+            return true;
+        }
+
+        // Collapse repeats and enumerate in insertion order, skipping empty words.
+        var words: [max_fields / 64]u64 = @splat(0);
+        var occupied: u64 = 0;
+        var version = cursor;
+        while (version < edits) {
+            version += 1;
+            const index = journal.slots[@intCast(version % FieldJournal.capacity)];
+            if (index == FieldJournal.focus_only) continue;
+            words[index / 64] |= @as(u64, 1) << @truncate(index);
+            occupied |= @as(u64, 1) << @intCast(index / 64);
+        }
+        while (occupied != 0) : (occupied &= occupied - 1) {
+            const word: usize = @ctz(occupied);
+            var bits = words[word];
+            while (bits != 0) : (bits &= bits - 1) {
+                const index = word * 64 + @ctz(bits);
+                if (@import("builtin").is_test) journal.inspected += 1;
+                if (!projected(sink.field(id, self.fields.items[index]))) return false;
+            }
+        }
+        return true;
     }
 
     /// A sink method returns void, or false when the host could not project.
@@ -1077,4 +1140,122 @@ test "retained HTML: a highlight changed during projection arrives on the next f
     try t.expectEqual(5, sink.applied);
     try app.flush(&sink);
     try t.expectEqual(7, sink.applied);
+}
+
+test "retained HTML: seeded sparse delivery, checkpoint boundary and independent retries" {
+    const t = std.testing;
+    const n = 512;
+    const Reader = struct {
+        cursor: u64 = 0,
+        mounts: usize = 0,
+        writes: usize = 0,
+        fail_at: ?usize = null,
+        seen: [n]u64 = undefined,
+
+        fn mount(self: *@This(), _: u32, _: u64, _: u64, _: Text) void {
+            self.mounts += 1;
+        }
+        fn field(self: *@This(), _: u32, f: Field) bool {
+            self.seen[self.writes] = f.version;
+            self.writes += 1;
+            return self.fail_at != self.writes;
+        }
+        fn present(_: *@This(), _: u32, _: u32) void {}
+
+        fn check(self: *@This(), app: *Session, id: u32, versions: []const u64, clock: u64) !usize {
+            self.writes = 0;
+            app.journal.inspected = 0;
+            try app.deliver(self, id);
+            var expected: usize = 0;
+            for (versions) |version| {
+                if (version <= self.cursor) continue;
+                try t.expect(expected < self.writes);
+                try t.expectEqual(version, self.seen[expected]);
+                expected += 1;
+                if (self.fail_at == expected) break;
+            }
+            try t.expectEqual(expected, self.writes);
+            self.cursor = if (self.fail_at != null) 0 else clock;
+            try t.expectEqual(self.cursor, app.viewers[id - 1].edits);
+            return app.journal.inspected;
+        }
+    };
+    const app = try testSession();
+    defer t.allocator.destroy(app);
+    defer app.deinit();
+    try app.connect();
+    for (1..4) |id| try app.attach(@intCast(id), 0, 10, 10);
+    const visit = try app.begin(.visit, "/");
+    try app.commit(visit.token, "/", "page", 0, 0, 0, 0);
+    try app.flush(TestSink);
+    const token = app.viewers[0].token;
+    var versions: [n]u64 = undefined;
+    var clock: u64 = 0;
+    var fast = Reader{};
+    var scan = Reader{};
+    for (&versions, 0..) |*version, i| {
+        clock += 1;
+        try app.edit(1, 1, token, std.mem.asBytes(&i), "", false);
+        version.* = clock;
+        if (i == 15) try t.expectEqual(16, try fast.check(app, 2, versions[0..16], clock));
+        if (i == 16) try t.expectEqual(17, try fast.check(app, 2, versions[0..17], clock));
+    }
+    try app.deliver(TestSink, 1);
+    _ = try fast.check(app, 2, &versions, clock);
+    _ = try scan.check(app, 3, &versions, clock);
+
+    var seed: u32 = 823;
+    for ([_]usize{ 128, 129, 1, 7, 63, 128, 2, 9 }) |lag| {
+        for (0..lag) |i| {
+            seed = seed *% 1664525 +% 1013904223;
+            const index: usize = if (i == 0) n - 1 else (seed >> 16) % 8 * 64;
+            clock += 1;
+            try app.edit(1, 1, token, std.mem.asBytes(&index), std.mem.asBytes(&clock), false);
+            versions[index] = clock;
+            try app.deliver(TestSink, 1);
+        }
+        const inspected = try fast.check(app, 2, &versions, clock);
+        try t.expectEqual(if (lag > 128) @as(usize, n) else fast.writes, inspected);
+        if (lag == 128) try t.expectEqual(9, inspected);
+        try t.expectEqual(0, try fast.check(app, 2, &versions, clock));
+
+        // Force a gap for the reference viewer on exactly the same edits.
+        const retained = app.journal.retained;
+        app.journal.retained = 0;
+        try t.expectEqual(n, try scan.check(app, 3, &versions, clock));
+        app.journal.retained = retained;
+    }
+    try app.focus(1, 1, token, 42, true);
+    clock += 1;
+    try t.expectEqual(0, try fast.check(app, 2, &versions, clock));
+    try app.attach(4, 0, 10, 10);
+    var late = Reader{};
+    try t.expectEqual(n, try late.check(app, 4, &versions, clock));
+    for ([_]usize{ 400, 8 }) |index| {
+        clock += 1;
+        try app.edit(1, 1, token, std.mem.asBytes(&index), "new", true);
+        versions[index] = clock;
+    }
+    fast.fail_at = 2;
+    try t.expectEqual(2, try fast.check(app, 2, &versions, clock));
+    try t.expectEqual(2, try late.check(app, 4, &versions, clock));
+    fast.fail_at = null;
+    try t.expectEqual(n, try fast.check(app, 2, &versions, clock));
+    try t.expectEqual(1, fast.mounts);
+    try t.expectEqual(1, late.mounts);
+
+    try app.connect();
+    try app.attach(1, 0, 10, 10);
+    try app.attach(2, 0, 10, 10);
+    fast.cursor = 0;
+    try t.expectEqual(n, try fast.check(app, 2, &versions, clock));
+    try t.expectEqual(2, fast.mounts);
+    const next = try app.begin(.visit, "/next");
+    try app.commit(next.token, "/next", "next", 0, 0, 0, 0);
+    try t.expectEqual(0, app.journal.retained);
+    try app.deliver(TestSink, 1);
+    try app.edit(1, 2, app.viewers[0].token, "fresh", "first", false);
+    fast.cursor = 0;
+    try t.expectEqual(1, try fast.check(app, 2, &.{1}, 1));
+    try t.expectEqual(3, fast.mounts);
 }

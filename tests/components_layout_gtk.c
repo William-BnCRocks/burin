@@ -138,6 +138,8 @@ static BurinElement filled[] = {
     { .role = BURIN_LINK, .text = "Errata", .id = 43 },
     {0}, {0}
 };
+uint64_t burin_ui_owner(uint32_t id) { g_assert_true(id != 0); return 0; }
+
 const BurinElement *burin_ui_elements(uint32_t *count) {
     if (filling) {
         *count = G_N_ELEMENTS(filled);

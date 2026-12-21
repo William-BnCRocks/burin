@@ -23,6 +23,13 @@ static jbyteArray bytes(JNIEnv *env, const char *s) {
     return slice(env, s, s ? strlen(s) : 0);
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_burin_ui_BurinComponents_recordOwner(JNIEnv *env, jclass cls, jint id) {
+    (void)env;
+    (void)cls;
+    return (jlong)burin_ui_owner((uint32_t)id);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_burin_ui_BurinComponents_optionLabel(JNIEnv *env, jclass cls, jint id, jint index) {
     (void)cls;

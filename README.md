@@ -13,6 +13,8 @@ Try [interactive option cards](examples/native_forms.md#offer-choices-in-a-discu
 
 [Create and style controls once in Zig](examples/navigation.md) for native HTML, Win32, GTK, AppKit, UIKit and Android. Copy the [field journal template](examples/templates/workspace.md), or try the [mail reader](examples/navigation.zig) and [departure board](examples/departures.zig). Browser navigation runs locally in Wasm with static HTML fallback.
 
+Try the [offline task list](examples/tasks.md) to add, reorder, filter and restore rows from one Zig model. The same application runs in browser Wasm, native controls and custom drawing.
+
 ## Why Burin
 
 - **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.

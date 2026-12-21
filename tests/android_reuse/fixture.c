@@ -8,13 +8,14 @@
 #include <string.h>
 
 enum { ROWS = 64, CAP = 32 + ROWS * 5, IDS = 400, DRAFT = 64 };
-enum { ADD = 1, FILTER, RETITLE, RESTYLE, SWAP, SAVE, SORT, CLEAR, MOVE };
+enum { ADD = 1, FILTER, RETITLE, RESTYLE, SWAP, SAVE, SORT, CLEAR, MOVE, REPLACE };
 // Row controls add the row key, 1 through ROWS.
 enum { EDITOR = 100, REMOVE = 200, UP = 300 };
 
 static int order[ROWS], count, next_key, filtered, retitled, restyled, swapped;
 static uint32_t sort_index;
 static float width;
+static uint64_t owner;
 static int calls[IDS], edits[IDS];
 static char drafts[ROWS + 1][DRAFT];
 static char names[ROWS + 1][3][16];
@@ -30,6 +31,7 @@ static void reset(int rows) {
     filtered = retitled = restyled = swapped = 0;
     sort_index = 0;
     width = 0;
+    owner = UINT64_C(0x8000000100000001);
     count = 0;
     next_key = 1;
     for (int key = 1; key <= ROWS; key++) {
@@ -41,11 +43,17 @@ static void reset(int rows) {
 }
 
 static int shown(int key) { return !filtered || key % 2 == 0; }
+static int compact(float w) { return w > 0 && w < 300; }
 static int wide(float w) { return w == 0 || w >= 360; }
 
 static int find(int key) {
     for (int i = 0; i < count; i++) if (order[i] == key) return i;
     return -1;
+}
+
+uint64_t burin_ui_owner(uint32_t id) {
+    if (id == EDITOR + 1 || id == REMOVE + 1 || id == UP + 1) return owner;
+    return 0;
 }
 
 static void push(uint32_t role, uint32_t id, const char *text, const char *value,
@@ -65,19 +73,20 @@ const BurinElement *burin_ui_elements(uint32_t *out) {
     static const char *const tools[][2] = {
         { "Add", "add" }, { "Filter", "filter" }, { "Retitle", "retitle" }, { "Restyle", "restyle" },
         { "Swap", "swap" }, { "Save", "save" }, { "Sort", "" }, { "Clear", "clear" }, { "Move", "move" },
+        { "Replace", "replace" },
     };
     used = 0;
     push(BURIN_APP, 0, "Reuse", "", 8, 0);
     push(BURIN_PAGE, 0, "Rows", "/", 0, 0);
     push(BURIN_TITLE, 0, retitled ? "Rows (renamed)" : "Rows", "", 0, 0);
     push(BURIN_ROW, 0, "", "", 0, 0);
-    for (uint32_t id = ADD; id <= MOVE; id++)
+    for (uint32_t id = ADD; id <= REPLACE; id++)
         push(BURIN_SUBMIT, id, id == FILTER && filtered ? "Show all" : tools[id - 1][0], tools[id - 1][1], 4, 0);
     end();
     push(BURIN_FORM, 0, "", "/save", restyled ? 12 : 8, 1);
     for (int i = 0; i < count; i++) {
         int key = order[i];
-        if (!shown(key)) continue;
+        if (!shown(key) || (key == 1 && compact(width))) continue;
         push(BURIN_ROW, 0, "", "", 0, 0);
         if (swapped && key == 4) push(BURIN_SUBMIT, EDITOR + key, names[key][0], "four", 4, 0);
         else push(BURIN_TEXTAREA, EDITOR + key, names[key][0], drafts[key], restyled ? 6 : 4, 0);
@@ -97,15 +106,17 @@ const char *burin_ui_font_family(const BurinElement *element) { (void)element; r
 uint16_t burin_ui_max_width(void) { return 0; }
 float burin_ui_viewport_width(void) { return width; }
 int burin_ui_disclosure_state(uint32_t id) { (void)id; return -1; }
-// Only the correctness run saves. Narrow projections supply a fixed synthetic value.
+// Compact widths hide the plain editor. Only the visible narrow layout tests masking.
+static int masked(float w) { return calls[SAVE] && !compact(w) && !wide(w); }
+
 int burin_ui_password(uint32_t id) {
-    return id == EDITOR + 1 && calls[SAVE] && !wide(width);
+    return id == EDITOR + 1 && masked(width);
 }
 
 int burin_ui_set_viewport_width(float w) {
     if (!(w > 0) || w > 100000) return 0;
-    int changed = wide(width) != wide(w);
-    if (changed && calls[SAVE] && !wide(w)) strcpy(drafts[1], "sample");
+    int changed = wide(width) != wide(w) || compact(width) != compact(w);
+    if (changed && masked(w)) strcpy(drafts[1], "sample");
     width = w;
     return changed;
 }
@@ -173,6 +184,10 @@ int burin_ui_activate(uint32_t id) {
     case RETITLE: retitled = !retitled; return 1;
     case RESTYLE: restyled = !restyled; return 1;
     case SWAP: swapped = !swapped; return 1;
+    case REPLACE:
+        // Keep the projected value and low 32 bits identical.
+        owner += UINT64_C(1) << 32;
+        return 1;
     case CLEAR:
         for (int i = 0; i < count; i++) if (shown(order[i])) {
             drafts[order[i]][0] = 0;
@@ -246,7 +261,8 @@ JNIEXPORT jintArray TEST(visible)(JNIEnv *env, jclass cls) {
     (void)cls;
     jint keys[ROWS];
     jsize n = 0;
-    for (int i = 0; i < count; i++) if (shown(order[i])) keys[n++] = order[i];
+    for (int i = 0; i < count; i++)
+        if (shown(order[i]) && (order[i] != 1 || !compact(width))) keys[n++] = order[i];
     jintArray result = (*env)->NewIntArray(env, n);
     if (result && n) (*env)->SetIntArrayRegion(env, result, 0, n, keys);
     return result;

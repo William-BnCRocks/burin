@@ -63,10 +63,22 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 @end
 
 // Positions in the semantic record paired with each layout below.
-enum { BurinRoleIndex = 1, BurinIDIndex, BurinTextIndex, BurinValueIndex,
+enum { BurinRoleIndex = 1, BurinIDIndex, BurinOwnerIndex, BurinTextIndex, BurinValueIndex,
        BurinForegroundIndex, BurinBackgroundIndex };
 
+@interface BurinDraft : NSObject
+@property(nonatomic, strong) NSArray *record;
+@property(nonatomic, copy) NSString *text;
+@end
+@implementation BurinDraft
+@end
+
 @interface BurinSnapshot : NSObject
+- (NSArray *)control:(uint32_t)identity;
+- (BOOL)isCurrent:(uint32_t)identity;
+- (BOOL)keepsEditor:(NSArray *)record;
+- (BurinDraft *)draft:(NSString *)text forField:(uint32_t)field;
+- (void)pruneDrafts:(NSMutableDictionary<NSNumber *, BurinDraft *> *)drafts;
 @property(nonatomic, readonly) NSRange pageRange;
 @property(nonatomic, readonly) NSArray *page;
 @property(nonatomic, readonly) NSDictionary<NSNumber *, NSString *> *pageValues;
@@ -81,6 +93,7 @@ enum { BurinRoleIndex = 1, BurinIDIndex, BurinTextIndex, BurinValueIndex,
 
 @implementation BurinSnapshot {
     NSArray *_shell;
+    NSMutableDictionary<NSNumber *, NSArray *> *_controls;
     uint16_t _limit;
     NSMutableDictionary<NSNumber *, BurinChoiceSnapshot *> *_choices;
     NSMutableDictionary<NSNumber *, NSNumber *> *_disclosures;
@@ -124,10 +137,17 @@ enum { BurinRoleIndex = 1, BurinIDIndex, BurinTextIndex, BurinValueIndex,
             if (!_disclosures) _disclosures = [NSMutableDictionary dictionary];
             _disclosures[@(e.id)] = @(state);
         }
-        [target addObject:@[@(state), @(e.role), @(e.id), choice ?: (id)String(e.text), value,
+        BOOL control = e.id && (e.role == BURIN_TEXTAREA || e.role == BURIN_LINK || e.role == BURIN_SUBMIT);
+        uint64_t owner = control ? burin_ui_owner(e.id) : 0;
+        NSArray *record = @[@(state), @(e.role), @(e.id), @(owner), choice ?: (id)String(e.text), value,
             @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight), String(burin_ui_font_family(&items[i])),
             @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align),
-            @(e.role == BURIN_TEXTAREA && burin_ui_password(e.id))]];
+            @(e.role == BURIN_TEXTAREA && burin_ui_password(e.id))];
+        [target addObject:record];
+        if (control) {
+            if (!_controls) _controls = [NSMutableDictionary dictionary];
+            _controls[@(e.id)] = record;
+        }
         [target addObject:[NSData dataWithBytes:&layouts[i] length:sizeof(BurinLayout)]];
         switch (e.role) {
             case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
@@ -151,6 +171,39 @@ enum { BurinRoleIndex = 1, BurinIDIndex, BurinTextIndex, BurinValueIndex,
     _shell = shell;
     _page = page;
     return self;
+}
+
+- (NSArray *)control:(uint32_t)identity {
+    return _controls[@(identity)];
+}
+
+- (BOOL)isCurrent:(uint32_t)identity {
+    NSArray *record = [self control:identity];
+    return record && [record[BurinOwnerIndex] unsignedLongLongValue] == burin_ui_owner(identity);
+}
+
+// A hidden editor has no new record, but its model owner is still available.
+- (BOOL)keepsEditor:(NSArray *)record {
+    if (!record) return NO;
+    NSNumber *key = record[BurinIDIndex];
+    NSArray *next = _controls[key];
+    if (!next) return key.unsignedIntValue &&
+        [record[BurinOwnerIndex] unsignedLongLongValue] == burin_ui_owner(key.unsignedIntValue);
+    return [record[BurinOwnerIndex] isEqual:next[BurinOwnerIndex]] &&
+        [record[BurinRoleIndex] isEqual:next[BurinRoleIndex]] && [record.lastObject isEqual:next.lastObject];
+}
+
+- (BurinDraft *)draft:(NSString *)text forField:(uint32_t)field {
+    BurinDraft *draft = [BurinDraft new];
+    draft.record = [self control:field];
+    draft.text = text;
+    return draft;
+}
+
+- (void)pruneDrafts:(NSMutableDictionary<NSNumber *, BurinDraft *> *)drafts {
+    if (!drafts.count) return;
+    for (NSNumber *key in drafts.allKeys)
+        if (![self keepsEditor:drafts[key].record]) [drafts removeObjectForKey:key];
 }
 
 - (NSDictionary<NSNumber *, NSString *> *)pageValues { return _pageValues; }

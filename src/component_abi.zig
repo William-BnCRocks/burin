@@ -2,10 +2,17 @@
 const std = @import("std");
 const ui = @import("burin").ui;
 const app = @import("application").app;
+const Session = ui.Session(@import("application"));
+var session: Session = .{};
+
+fn currentApp() ui.App {
+    return session.current();
+}
+
 const Text = []const u8;
 const Element = extern struct { role: ui.Role, id: u32, text: [*:0]const u8, value: [*:0]const u8, style: ui.Resolved };
 var state: ui.State = .{};
-const command_host = @import("component_command_exports.zig").ProjectedHost(&state, true);
+const command_host = @import("component_command_exports.zig").BoundHost(&state, true, currentApp);
 comptime {
     command_host.expose(false);
 }
@@ -115,6 +122,10 @@ fn copy(parts: []const Text) ![*:0]const u8 {
     strings[cursor] = 0;
     return strings[start..cursor :0].ptr;
 }
+// Only the projection walk borrows a candidate view and its reconciled drafts.
+var projecting: *const ui.App = &app;
+var reading: *const ui.State = &state;
+
 fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void {
     try emitStyled(role, role, id, &.{text}, value, style);
 }
@@ -124,9 +135,9 @@ fn emitStyled(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, 
     errdefer pos = start;
     const text = try copy(parts);
     const val = try copy(&.{value});
-    const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(app, style_role, style).family) |name| try copy(&.{name}) else null;
+    const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(projecting.*, style_role, style).family) |name| try copy(&.{name}) else null;
     if (!measuring) {
-        items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(app, style_role, style) };
+        items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(projecting.*, style_role, style) };
         layouts[used] = .{};
         font_families[used] = family;
     }
@@ -136,14 +147,14 @@ fn end() !void {
     try emit(.end, 0, "", "", .{});
 }
 fn link(l: ui.Link, style: ui.Style) !void {
-    try emit(.link, l.id, l.label, l.path, ui.linkOverrides(app, l, style));
+    try emit(.link, l.id, l.label, l.path, ui.linkOverrides(projecting.*, l, style));
 }
 fn walk(nodes: []const ui.Node) error{Capacity}!void {
     try walkTracks(nodes, &.{});
 }
 fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
     for (nodes, 0..) |initial, index| {
-        if (!initial.inViewport(state.viewport_width)) continue;
+        if (!initial.inViewport(reading.viewport_width)) continue;
         const first = used;
         var n = initial;
         var style: ui.Style = .{};
@@ -173,9 +184,9 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
             .link => |l| try link(l, style),
-            .textarea => |f| try emit(.textarea, f.id, f.label, state.fieldValue(n), style),
+            .textarea => |f| try emit(.textarea, f.id, f.label, reading.fieldValue(n), style),
             // Existing platform adapters can project these controls without new ABI tags.
-            .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, if (routing and f.kind == .password) "" else state.fieldValue(n), style),
+            .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, if (routing and f.kind == .password) "" else reading.fieldValue(n), style),
             // Anonymous disclosures stay expanded. An identified summary
             // projects as a button whose value is "open" or empty, and its
             // children follow only while it is open.
@@ -183,13 +194,13 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                 try emitStyled(.title, .disclosure, 0, &.{d.summary}, "", style);
                 try walk(d.children);
             } else {
-                const open = state.isOpen(d);
+                const open = reading.isOpen(d);
                 try emitStyled(.submit, .disclosure, d.id, &.{d.summary}, if (open) "open" else "", style);
                 if (open) try walk(d.children);
             },
             inline .alert, .status => |s, tag| try emitStyled(.text, @field(ui.Role, @tagName(tag)), 0, &.{s}, "", style),
             inline .checkbox, .select => |f, tag| {
-                const v = state.fieldValue(n);
+                const v = reading.fieldValue(n);
                 if (!measuring) {
                     if (choice_count == choices.len) return error.Capacity;
                     choices[choice_count] = n;
@@ -235,6 +246,17 @@ fn build(application: ui.App) !void {
     projection_fit = .{ .page = state.page, .bytes = pos };
 }
 fn project(application: ui.App) error{Capacity}!void {
+    return projectState(application, &state);
+}
+
+fn projectState(application: ui.App, source: *const ui.State) error{Capacity}!void {
+    if (source.page >= application.pages.len) return error.Capacity;
+    projecting = if (Session.dynamic) &application else &app;
+    reading = source;
+    defer {
+        projecting = &app;
+        reading = &state;
+    }
     used = 0;
     pos = 0;
     if (!measuring) choice_count = 0;
@@ -245,7 +267,7 @@ fn project(application: ui.App) error{Capacity}!void {
         for (application.navigation) |l| try link(l, .{});
         try end();
     }
-    const p = application.pages[state.page];
+    const p = application.pages[source.page];
     try emit(.page, 0, p.title, p.path, .{});
     try walk(p.children);
     try end();
@@ -274,13 +296,13 @@ fn changed(nodes: []const ui.Node, old: ?f32, width: f32) bool {
 }
 
 export fn burin_ui_set_viewport_width(width: f32) c_int {
-    return setViewportWidth(app, width);
+    return setViewportWidth(currentApp(), width);
 }
 export fn burin_ui_viewport_width() f32 {
     return state.viewport_width orelse 0;
 }
 export fn burin_ui_max_width() u16 {
-    return maxWidth(app);
+    return maxWidth(currentApp());
 }
 /// Zero means unlimited, whether the app omits the cap or sets it to zero.
 fn maxWidth(application: ui.App) u16 {
@@ -303,16 +325,29 @@ fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     return @intFromBool(dirty);
 }
 fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
-    const saved = .{ state.viewport_width, used, pos };
+    const old = state.viewport_width;
+    defer state.viewport_width = old;
+    state.viewport_width = width;
+    // Do not write even the page index until the entire candidate fits.
+    const bytes = try measure(application, &state);
+    projection_fit = .{ .page = state.page, .bytes = bytes };
+}
+
+fn measure(application: ui.App, source: *const ui.State) error{Capacity}!usize {
+    const saved = .{ used, pos };
     defer {
-        state.viewport_width, used, pos = saved;
+        used, pos = saved;
         measuring = false;
     }
-    state.viewport_width = width;
     measuring = true;
-    try project(application);
-    projection_fit = .{ .page = state.page, .bytes = pos };
+    try projectState(application, source);
+    return pos;
 }
+
+fn preflight(application: ui.App, source: *const ui.State) error{Capacity}!void {
+    _ = try measure(application, source);
+}
+
 /// Even same-page navigation clears the passwords it can reach, and IDs are
 /// unique, so every password measures empty: one on another page was cleared
 /// when the host left it. Only the fit record changes, once the page fits.
@@ -328,7 +363,7 @@ fn routes(application: ui.App, page: usize, width: ?f32) error{Capacity}!void {
 }
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
-    build(app) catch {
+    build(currentApp()) catch {
         choice_count = 0;
         used = 0;
         pos = 0;
@@ -359,7 +394,7 @@ const Choice = extern struct {
 };
 
 export fn burin_ui_disclosure_state(id: u32) c_int {
-    return disclosureState(app, id);
+    return disclosureState(currentApp(), id);
 }
 
 fn disclosureState(application: ui.App, id: u32) c_int {
@@ -411,7 +446,7 @@ export fn burin_ui_option_label(id: u32, index: u32, length: ?*usize) ?[*]const 
 }
 
 export fn burin_ui_select(id: u32, index: u32) c_int {
-    return selectOption(app, id, index);
+    return selectOption(currentApp(), id, index);
 }
 
 fn selectOption(application: ui.App, id: u32, index: u32) c_int {
@@ -420,11 +455,14 @@ fn selectOption(application: ui.App, id: u32, index: u32) c_int {
     return 1;
 }
 
+export fn burin_ui_owner(id: u32) u64 {
+    return session.owner(id);
+}
 export fn burin_ui_password(id: u32) c_int {
-    return @intFromBool(state.isPassword(app, id));
+    return @intFromBool(state.isPassword(currentApp(), id));
 }
 export fn burin_ui_edit(id: u32, data: ?[*]const u8, len: u32) c_int {
-    return edit(app, id, data, len);
+    return edit(currentApp(), id, data, len);
 }
 fn edit(application: ui.App, id: u32, data: ?[*]const u8, len: u32) c_int {
     if (len > ui.max_value_bytes or (data == null and len != 0)) return 0;
@@ -506,11 +544,11 @@ fn target(s: Text) !void {
     path[s.len] = 0;
 }
 fn activate(application: ui.App, id: u32) !c_int {
-    return activateAt(application, id, null);
+    return activateAt(&session, application, id, null);
 }
 /// A finite positive `width` measures a link's page there and opens it with
 /// that width, so a page that fits only at the host's width stays reachable.
-fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
+fn activateAt(active_session: anytype, application: ui.App, id: u32, width: ?f32) !c_int {
     // Opening the palette is never a submit or navigation. The button is
     // the opener, so dismissal returns focus to it.
     if (state.isPaletteButton(application, id)) {
@@ -527,15 +565,25 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
         command_host.current.sync(application, &state);
         return 1;
     }
+    if (try active_session.dispatchChecked(&state, id, preflight)) {
+        choice_count = 0;
+        projection_fit = null;
+        // Command results and visibility reports belong to the old view.
+        command_host.reset();
+        command_host.current.resize(active_session.current(), &state, state.viewport_width);
+        return 1;
+    }
     // A page that cannot project at the current width is refused like a
     // width, so that width keeps fitting the page it reports for.
     const resized = if (width) |w| std.math.isFinite(w) and w > 0 else false;
     if (state.route(application, id)) |page| try routes(application, page, if (resized) width else state.viewport_width);
+    const old_page = state.page;
     switch (try state.activate(application, id)) {
         .none => return 0,
         .navigate => {
             choice_count = 0;
             if (resized) command_host.current.resize(application, &state, width);
+            if (state.page != old_page) command_host.reset();
             return 1;
         },
         .external => |s| {
@@ -561,25 +609,24 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
     }
 }
 export fn burin_ui_submits_editor(submit_id: u32, editor_id: u32) c_int {
-    return @intFromBool(state.submitsEditor(app, submit_id, editor_id));
+    return @intFromBool(state.submitsEditor(currentApp(), submit_id, editor_id));
 }
 export fn burin_ui_activate(id: u32) c_int {
-    return activationResult(app, id);
+    return activationResult(currentApp(), id);
 }
 export fn burin_ui_activate_at_width(id: u32, width: f32) c_int {
-    return activationAt(app, id, width);
+    return activationAt(currentApp(), id, width);
 }
 fn activationResult(application: ui.App, id: u32) c_int {
     return activationAt(application, id, null);
 }
 fn activationAt(application: ui.App, id: u32, width: ?f32) c_int {
+    return activationFor(&session, application, id, width);
+}
+fn activationFor(active_session: anytype, application: ui.App, id: u32, width: ?f32) c_int {
     path[0] = 0;
     body[0] = 0;
-    const old_page = state.page;
-    defer if (state.page != old_page) {
-        command_host.reset();
-    };
-    return activateAt(application, id, width) catch |err| {
+    return activateAt(active_session, application, id, width) catch |err| {
         body[0] = 0;
         return switch (err) {
             error.Required => -2,
@@ -597,6 +644,7 @@ export fn burin_ui_body() [*:0]const u8 {
 export fn burin_ui_reset() void {
     choice_count = 0;
     command_host.reset();
+    session.reset();
     state = .{};
     projection_fit = null;
     used = 0;
@@ -1708,6 +1756,50 @@ test "palette query names projected palette buttons by ID without side effects" 
     try t.expectEqual(1, q(example, 0, 0));
     try t.expectEqual(1, q(example, 13, 0));
     try t.expectEqual(0, q(example, 17, 4));
+}
+
+test "removing the current page publishes command disclosure and width before another event" {
+    const t = std.testing;
+    const Example = struct {
+        const Self = @This();
+        pub const app: ui.App = .{ .name = "Review", .pages = &.{
+            .{ .path = "/", .title = "Home", .children = &.{.{ .disclosure = .{
+                .id = 1,
+                .summary = "More",
+                .children = &.{.{ .link = .{ .id = 2, .label = "Home", .path = "/" } }},
+            } }} },
+            .{ .path = "/review", .title = "Review", .children = &.{.{ .form = .{
+                .action = "/finish",
+                .children = &.{.{ .submit = .{ .id = 3, .label = "Finish", .name = "do", .value = "finish" } }},
+            } }} },
+        } };
+        pub const Interaction = struct {
+            pub const Model = struct {};
+            pub const View = struct {};
+            pub fn update(_: *Model, _: u32, _: *const ui.State, _: ui.App) !?u32 {
+                return 0;
+            }
+            pub fn view(_: *const Model, _: *View) !ui.App {
+                var next = Self.app;
+                next.pages = next.pages[0..1];
+                next.commands = &.{.{ .id = 10, .title = "Home", .action = .{ .activate = 2 } }};
+                return next;
+            }
+        };
+    };
+    burin_ui_reset();
+    defer burin_ui_reset();
+    var review: ui.Session(Example) = .{};
+    state.page = 1;
+    const commands = &command_host.current;
+    commands.resize(review.current(), &state, 960);
+    commands.activation = 3;
+    try t.expectEqual(1, activationFor(&review, review.current(), 3, 720));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(0, commands.page);
+    try t.expectEqual(0, commands.activation);
+    try t.expectEqual(960, commands.viewport_width.?);
+    try t.expectEqualSlices(u32, &.{2}, commands.closed[0..commands.closed_count]);
 }
 
 test "identified disclosures project a toggle and gate children, commands and edits" {

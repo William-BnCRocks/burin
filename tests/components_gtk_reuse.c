@@ -4,6 +4,14 @@ enum { rows = 24 };
 static BurinElement items[rows * 4 + 4];
 static guint count, actions, edits, projections;
 static float viewport;
+static uint64_t owner = UINT64_C(0x100000007);
+static gboolean replace_record;
+
+uint64_t burin_ui_owner(uint32_t id) {
+    g_assert_true(id != 0);
+    return id == 1 || id == rows + 1 ? owner : 0;
+}
+
 static char draft[64] = "initial";
 static gboolean secure = TRUE, reject;
 static guint choice_kind;
@@ -44,7 +52,11 @@ int burin_ui_edit(guint id, const char *s, guint n) {
     g_strlcpy(draft, s, sizeof draft);
     return 1;
 }
-int burin_ui_activate(guint id) { (void)id; actions++; return 1; }
+int burin_ui_activate(guint id) {
+    if (replace_record && id == rows + 2) owner += UINT64_C(1) << 32;
+    actions++;
+    return 1;
+}
 int burin_ui_activate_at_width(guint id, float w) { (void)w; return burin_ui_activate(id); }
 int burin_ui_disclosure_state(guint id) { (void)id; return -1; }
 int burin_ui_choice(guint id, BurinChoice *out) {
@@ -59,7 +71,9 @@ int burin_ui_choice(guint id, BurinChoice *out) {
 const char *burin_ui_path(void) { return "/"; }
 const char *burin_ui_body(void) { return ""; }
 int burin_ui_select(guint id, guint i) { (void)id; (void)i; return 0; }
-int burin_ui_submits_editor(guint id, guint i) { (void)id; (void)i; return 0; }
+int burin_ui_submits_editor(guint id, guint i) {
+    return i == 1 && (id == rows + 1 || id == rows + 3);
+}
 const char *burin_ui_option_label(guint id, guint i, size_t *n) {
     g_assert_cmpuint(id, ==, rows + 1);
     g_assert_cmpuint(i, ==, 0);
@@ -160,6 +174,7 @@ int main(int argc, char **argv) {
     g_assert_true(view->invalid);
     g_assert_false(gtk_widget_is_sensitive(entry));
     g_assert_false(gtk_widget_is_sensitive(button));
+    gtk_window_set_focus(GTK_WINDOW(window), NULL);
     guint failed = projections;
     for (guint i = 1; i <= 4; ++i) {
         burin_gtk_update(view, 480, FALSE);
@@ -252,5 +267,90 @@ int main(int argc, char **argv) {
     g_object_unref(removed);
     g_object_unref(entry);
     g_object_unref(button);
+
+    // A compatible refresh preserves composition, but a new record with the
+    // same ID, value and low owner bits must receive fresh native controls.
+    entry = g_object_ref(control(root, 1));
+    button = g_object_ref(control(root, rows + 1));
+    gtk_widget_grab_focus(entry);
+    gtk_editable_select_region(GTK_EDITABLE(entry), 1, 4);
+    g_signal_emit_by_name(entry, "preedit-changed", "あ");
+    replace_record = TRUE;
+    gtk_button_clicked(GTK_BUTTON(control(root, rows + 2)));
+    g_assert_true(control(root, 1) != entry);
+    g_assert_true(control(root, rows + 1) != button);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) != control(root, 1));
+    g_assert_false(burin_gtk_composing(view));
+    g_assert_false(gtk_editable_get_selection_bounds(GTK_EDITABLE(control(root, 1)), &start_pos, &end_pos));
+    guint submitted = actions;
+    gtk_entry_set_text(GTK_ENTRY(entry), "late");
+    gtk_button_clicked(GTK_BUTTON(button));
+    g_assert_cmpuint(actions, ==, submitted);
+    g_assert_cmpuint(edits, ==, before);
+    g_object_unref(entry);
+    g_object_unref(button);
+
+    char oversized[sizeof draft + 1];
+    memset(oversized, 'x', sizeof draft);
+    oversized[sizeof draft] = 0;
+    gtk_entry_set_text(GTK_ENTRY(control(root, 1)), oversized);
+    g_assert_cmpuint(view->rejected, ==, 1);
+    project(0, 2, "Save");
+    burin_gtk_update(view, 320, FALSE);
+    g_assert_cmpuint(view->rejected, ==, 0);
+    gtk_button_clicked(GTK_BUTTON(control(root, rows + 3)));
+    g_assert_cmpuint(actions, ==, submitted);
+    project(1, 2, "Save");
+    burin_gtk_update(view, 480, FALSE);
+    g_assert_cmpstr(gtk_entry_get_text(GTK_ENTRY(control(root, 1))), ==, oversized);
+    g_assert_cmpuint(view->rejected, ==, 1);
+
+    project(0, 2, "Save");
+    burin_gtk_update(view, 320, FALSE);
+    before = edits;
+    gtk_button_clicked(GTK_BUTTON(control(root, rows + 2)));
+    gtk_button_clicked(GTK_BUTTON(control(root, rows + 3)));
+    g_assert_cmpuint(actions, ==, submitted + 2);
+    project(1, 2, "Save");
+    burin_gtk_update(view, 480, TRUE);
+    g_assert_cmpstr(gtk_entry_get_text(GTK_ENTRY(control(root, 1))), ==, "edited");
+    g_assert_cmpuint(edits, ==, before);
+    g_assert_cmpuint(view->rejected, ==, 0);
+    g_assert_null(burin_gtk_refusal(view));
+
+    // Retirement runs after the new owner is already in the model.
+    gtk_entry_set_text(GTK_ENTRY(control(root, 1)), oversized);
+    g_assert_cmpuint(view->rejected, ==, 1);
+    before = edits;
+    owner += UINT64_C(1) << 32;
+    gtk_entry_set_text(GTK_ENTRY(control(root, 1)), "late edit");
+    gtk_button_clicked(GTK_BUTTON(control(root, rows + 1)));
+    burin_gtk_update(view, 480, TRUE);
+    g_assert_cmpuint(edits, ==, before);
+    g_assert_cmpuint(actions, ==, submitted + 2);
+    g_assert_cmpstr(gtk_entry_get_text(GTK_ENTRY(control(root, 1))), ==, "edited");
+    g_assert_null(burin_gtk_refusal(view));
+
+    // Recovery at the same width must not transfer focus or a refused draft.
+    entry = g_object_ref(control(root, 1));
+    gtk_widget_grab_focus(entry);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
+    gtk_entry_set_text(GTK_ENTRY(entry), oversized);
+    g_assert_cmpuint(view->rejected, ==, 1);
+    before = edits;
+    count--;
+    burin_gtk_update(view, 480, TRUE);
+    g_assert_true(view->invalid);
+    gtk_window_set_focus(GTK_WINDOW(window), NULL);
+    owner += UINT64_C(1) << 32;
+    project(1, 2, "Save");
+    burin_gtk_update(view, 480, FALSE);
+    g_assert_false(view->invalid);
+    g_assert_true(control(root, 1) != entry);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) != control(root, 1));
+    g_assert_cmpstr(gtk_entry_get_text(GTK_ENTRY(control(root, 1))), ==, "edited");
+    g_assert_cmpuint(view->rejected, ==, 0);
+    g_assert_cmpuint(edits, ==, before);
+    g_object_unref(entry);
     gtk_widget_destroy(window);
 }
