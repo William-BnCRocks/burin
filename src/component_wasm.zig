@@ -37,6 +37,7 @@ comptime {
         @export(&buffer, .{ .name = "burin_ui_session_buffer" });
         @export(&begin, .{ .name = "burin_ui_session_begin" });
         @export(&edit, .{ .name = "burin_ui_session_edit" });
+        @export(&delegate, .{ .name = "burin_ui_session_delegate" });
         @export(&submit, .{ .name = "burin_ui_session_submit" });
     }
 }
@@ -49,7 +50,7 @@ var source_path: []const u8 = undefined;
 
 fn owner(id: u32, previous: u32) callconv(.c) u64 {
     const I = application.Interaction;
-    if (!@hasDecl(I, "identity")) return 0;
+    if (!@hasDecl(I, "identity") or id == 0) return 0;
     const frame = &session.frames[session.active ^ @as(u1, @intFromBool(previous != 0))];
     return I.identity(&frame.model, id);
 }
@@ -108,16 +109,73 @@ fn project(current: ui.App, candidate: *const ui.State) !void {
 }
 
 fn submit(id: u32, focus: u32) callconv(.c) i32 {
+    return finish(id, focus, false);
+}
+
+fn delegate(id: u32, focus: u32) callconv(.c) i32 {
+    return finish(id, focus, true);
+}
+
+fn rejectPartial(_: ui.App, _: *const ui.State) error{IncompleteDrafts}!void {
+    return error.IncompleteDrafts;
+}
+
+fn dispatch(target: anytype, drafts: *ui.State, id: u32, comptime partial: bool) !bool {
+    if (try target.dispatchChecked(drafts, id, if (partial) rejectPartial else project)) return true;
+    // A miss also returns false. Only a visible submit can delegate.
+    if (try drafts.activate(target.current(), id) != .submit) return error.UnknownControl;
+    return false;
+}
+
+fn finish(id: u32, focus: u32, comptime partial: bool) i32 {
     if (!syncing) return -1;
     syncing = false;
     staged.focus = focus;
     staged.setViewportWidth(session.current(), width);
     if (id == 0) {
+        if (partial) return -1;
         state = staged;
         return 0;
     }
-    if (!(session.dispatchChecked(&staged, id, project) catch return -1)) return 0;
+    if (!(dispatch(&session, &staged, id, partial) catch return -1)) return 0;
     state = staged;
     Commands.reset();
     return @bitCast(@intFromPtr(&packet));
+}
+
+test "partial drafts permit only an explicit delegation from a valid submit" {
+    const forms: ui.App = .{ .name = "Notes", .pages = &.{
+        .{ .path = "/", .title = "Notes", .children = &.{
+            .{ .form = .{ .action = "/", .children = &.{
+                .{ .input = .{ .id = 1, .name = "title", .label = "Title", .required = true } },
+                .{ .submit = .{ .id = 2, .name = "action", .value = "save", .label = "Save" } },
+                .{ .submit = .{ .id = 3, .name = "action", .value = "send", .label = "Send" } },
+            } } },
+        } },
+    } };
+    const Fixture = struct {
+        pub const app = forms;
+        pub const Interaction = struct {
+            pub const Model = struct {};
+            pub const View = struct {};
+            pub fn update(_: *Model, id: u32, _: *const ui.State, _: ui.App) !?u32 {
+                if (id == 3) return null;
+                return 0;
+            }
+            pub fn view(_: *const Model, _: *View) !ui.App {
+                return forms;
+            }
+        };
+    };
+    var target: ui.Session(Fixture) = .{};
+    var drafts: ui.State = .{};
+    const t = std.testing;
+    try t.expectError(error.Required, dispatch(&target, &drafts, 3, true));
+    try drafts.edit(forms, 1, "Draft");
+    try t.expectError(error.UnknownControl, dispatch(&target, &drafts, 99, true));
+    try t.expectError(error.UnknownControl, dispatch(&target, &drafts, 1, true));
+    try t.expectError(error.IncompleteDrafts, dispatch(&target, &drafts, 2, true));
+    try t.expect(!try dispatch(&target, &drafts, 3, true));
+    try t.expectEqual(0, target.active);
+    try t.expectEqualStrings("Draft", drafts.value(1));
 }

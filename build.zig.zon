@@ -34,6 +34,7 @@
         "tests/empty_select.zig",
         "tests/task_session.zig",
         "tests/session_disclosures.zig",
+        "tests/session_post.mjs",
         "tests/component_session_web.py",
         "tests/components_session_draw.zig",
         "tests/components_session_etch.zig",

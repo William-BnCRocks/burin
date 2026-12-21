@@ -203,6 +203,7 @@ jobs:
           CHROME="$(command -v google-chrome)" python tests/component_slides.py
           zig build navigation verify-wasm -Dcomponent-app=examples/tasks.zig -Dout-dir=tasks -Doptimize=ReleaseSmall -Dsluice=false -j2
           zig build navigation verify-wasm -Dcomponent-app=tests/session_disclosures.zig -Dout-dir=disclosures -Doptimize=ReleaseSmall -Dsluice=false -j2
+          node tests/session_post.mjs zig-out/disclosures/_burin/views.wasm
           CHROME="$(command -v google-chrome)" python tests/component_session_web.py zig-out/tasks zig-out/disclosures
           zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j2
           node tests/etch_preview_wasm.mjs

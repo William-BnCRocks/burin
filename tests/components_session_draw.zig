@@ -145,6 +145,10 @@ test "a larger task frame can retry the same submit after mixed or full draw ove
         next.surface.initInPlace(1);
         next.atlas.initInPlace();
         c.input = .initSessionChecked(session, &c.state, &c.surface, next);
+        var commands: ui.CommandState = .{ .native_projection = true, .activation = 2 };
+        commands.visibility[0] = .{ .target = 2, .visible = false };
+        commands.visibility_count = 1;
+        c.input.command_state = &commands;
         try c.draw(next.width, mixed);
         _ = try c.click(1);
         _ = try c.input.desktop(.{ .text_input = "Buy paper" });
@@ -156,6 +160,9 @@ test "a larger task frame can retry the same submit after mixed or full draw ove
         const center = try c.center(2);
         next.limit = c.used;
         try t.expectError(error.BufferFull, c.click(2));
+        try t.expectEqual(2, commands.activation);
+        try t.expectEqual(1, commands.visibility_count);
+        try t.expect(!commands.visibility[0].visible);
         try t.expectEqual(generation, c.surface.generation);
         try t.expectEqual(count, c.surface.count);
         try t.expectEqual(center, try c.center(2));
@@ -169,6 +176,10 @@ test "a larger task frame can retry the same submit after mixed or full draw ove
         next.atlas.initInPlace();
         next.limit = next.buf.len;
         try t.expect(try c.input.activateFocused() == .none);
+        try t.expect(commands.native_projection);
+        try t.expectEqual(0, commands.activation);
+        try t.expectEqual(0, commands.visibility_count);
+        try t.expectEqual(next.width, commands.viewport_width.?);
         try t.expectEqual(0, c.surface.count);
         try t.expectEqualStrings("", c.state.currentValue(c.input.app, 1));
         try t.expectEqualStrings("Buy paper", c.state.currentValue(session.current(), 30));
@@ -217,17 +228,21 @@ test "rejected submits retain actions and successful submits retire even identic
     const c = try t.allocator.create(Canvas);
     defer t.allocator.destroy(c);
     c.init(&session);
+    var commands: ui.CommandState = .{ .native_projection = true, .activation = 3 };
+    c.input.command_state = &commands;
     try c.draw(640, false);
     const generation = c.surface.generation;
     try t.expectError(error.Required, c.click(3));
     try t.expectEqual(1, c.state.focus);
     _ = try c.input.desktop(.{ .text_input = "o" });
     try t.expectError(error.InvalidTitle, c.click(3));
+    try t.expectEqual(3, commands.activation);
     try t.expectEqual(generation, c.surface.generation);
     try t.expectEqual(1, c.surface.focused_action_id);
     try t.expectEqualStrings("Review", session.current().name);
     _ = try c.input.desktop(.{ .text_input = "k" });
     try t.expect(try c.click(2) == .submit);
+    try t.expectEqual(3, commands.activation);
 
     _ = try c.input.desktop(.{ .tab_key = .{ .shift = false } });
     try t.expectEqual(3, c.state.focus);
@@ -235,6 +250,8 @@ test "rejected submits retain actions and successful submits retire even identic
     var pending = c.input;
     try t.expect(try c.input.activateFocused() == .none);
     try t.expectEqualStrings("Saved", c.input.app.name);
+    try t.expectEqual(0, commands.activation);
+    try t.expectEqual(640, commands.viewport_width.?);
     try t.expectEqual(0, c.surface.count);
     try c.draw(640, false);
     try t.expect(c.surface.generation != generation);

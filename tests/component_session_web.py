@@ -76,6 +76,7 @@ def exercise(browser, root, disclosures=False):
         return page.locator(f'[data-burin-id="{key}"]')
 
     if disclosures:
+        expect(page.locator("[data-burin-command-ui], [data-burin-commands], [data-burin-palette]")).to_have_count(0)
         preview = page.get_by_text("Preview text", exact=True)
         expect(preview).to_be_visible()
         expect(control(3)).to_be_hidden()
@@ -168,6 +169,41 @@ def exercise(browser, root, disclosures=False):
         expect(page).to_have_title("Notes")
         expect(page.locator("main[data-burin-view]")).to_be_focused()
         expect(field).to_have_value("First")
+
+        # The fixture traps if the host passes the no-control sentinel to identity.
+        wasm = base64.b64encode((root / "_burin/views.wasm").read_bytes()).decode()
+        assert page.evaluate("""async encoded => {
+            const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+            const { instance } = await WebAssembly.instantiate(bytes);
+            const owner = instance.exports.burin_ui_session_owner;
+            return owner(8, 0) !== 0n && owner(0, 0) === 0n && owner(0, 1) === 0n;
+        }""", wasm)
+
+        def expect_no_commands():
+            expect(page.locator("[data-burin-command-ui], [data-burin-commands], [data-burin-palette]")).to_have_count(0)
+            assert page.evaluate("""() => document.dispatchEvent(new KeyboardEvent("keydown",
+                {key: "k", ctrlKey: true, cancelable: true}))""")
+
+        expect_no_commands()
+        for _ in range(2):
+            control(10).click()
+            expect(field).to_have_value("Second")
+            launcher = page.get_by_role("button", name="Record commands")
+            expect(launcher).to_be_visible()
+            control(9).click()
+            expect(launcher).to_have_attribute("aria-expanded", "false")
+            launcher.click()
+            expect(page.get_by_role("combobox")).to_be_focused()
+            expect(control(12)).to_have_attribute("aria-expanded", "true")
+            page.keyboard.press("Escape")
+            expect(launcher).to_be_focused()
+            page.keyboard.press("Control+k")
+            expect(page.locator("dialog")).to_have_count(1)
+            expect(page.get_by_role("option", name="Return to first")).to_be_visible()
+            page.keyboard.press("Enter")
+            expect(field).to_have_value("First")
+            expect(page.locator("main[data-burin-view]")).to_be_focused()
+            expect_no_commands()
         assert not documents, documents
         assert not writes, writes
         assert not errors, errors
@@ -196,6 +232,22 @@ def exercise(browser, root, disclosures=False):
     control(2).click()
     expect(control(1)).to_have_value("x" * 4097)
     assert rows() == before
+    # A draft the session cannot take keeps the reader on this entry.
+    page.evaluate("window.sameDocument = true")
+    refusal = page.get_by_text("Could not keep unsaved changes, so this page stayed open.", exact=True)
+    tasks_url = page.url
+    length = page.evaluate("history.length")
+
+    def expect_stayed():
+        expect(refusal).to_be_visible()
+        expect(refusal).to_have_attribute("role", "alert")
+        expect(page).to_have_url(tasks_url)
+        expect(page).to_have_title("Tasks")
+        assert page.evaluate("history.length") == length
+
+    control(7).click()
+    expect_stayed()
+    expect(control(1)).to_have_value("x" * 4097)
     # Observe delegation without allowing a real offline navigation.
     declined = """(link, suffix) => {
         const href = link.href;
@@ -210,8 +262,17 @@ def exercise(browser, root, disclosures=False):
         link.href = href;
         return delegated && before === JSON.stringify([history.length, history.state, location.href]);
     }"""
-    assert control(7).evaluate(declined, "")
+    # Routes this module does not render still leave natively.
+    assert control(7).evaluate(declined, ".missing")
+    assert control(7).evaluate(declined, "?" + "x" * 2048)
     control(1).fill("within capacity")
+    control(7).click()
+    expect(page).to_have_title("Task help")
+    expect(refusal).to_have_count(0)
+    page.go_back()
+    expect(page).to_have_title("Tasks")
+    expect(control(1)).to_have_value("within capacity")
+    length = page.evaluate("history.length")
     assert control(7).evaluate(declined, ".missing")
     assert control(7).evaluate(declined, "?" + "x" * 2048)
     first = add('Review <b> & "notes"')
@@ -262,6 +323,32 @@ def exercise(browser, root, disclosures=False):
     expect(page).to_have_title("Tasks")
     expect(control(lower)).to_have_value("edited before forward")
     expect(control(upper)).to_have_value("unsaved draft")
+    # Forward and Back return to the entry left, without new entries.
+    control(lower).fill("y" * 4097)
+    page.go_forward()
+    expect_stayed()
+    expect(control(lower)).to_have_value("y" * 4097)
+    expect(control(upper)).to_have_value("unsaved draft")
+    control(lower).fill("edited before forward")
+    page.go_forward()
+    expect(page).to_have_title("Task help")
+    expect(refusal).to_have_count(0)
+    control(8).click()
+    expect(page).to_have_title("Tasks")
+    length = page.evaluate("history.length")
+    control(upper).fill("z" * 4097)
+    page.go_back()
+    expect_stayed()
+    expect(control(upper)).to_have_value("z" * 4097)
+    expect(control(lower)).to_have_value("edited before forward")
+    control(upper).fill("unsaved draft")
+    page.go_back()
+    expect(page).to_have_title("Task help")
+    page.go_forward()
+    expect(page).to_have_title("Tasks")
+    expect(control(upper)).to_have_value("unsaved draft")
+    expect(control(lower)).to_have_value("edited before forward")
+    assert page.evaluate("history.length") == length
     control(lower).evaluate("node => node.setCustomValidity('blocked')")
     control(lower + 4).click()
     expect(control(lower)).to_be_focused()
@@ -271,6 +358,17 @@ def exercise(browser, root, disclosures=False):
     control(6).click()
     expect(control(lower)).to_have_value("Second" if lower == second else 'Review <b> & "notes"')
     assert control(lower).evaluate("node => node.validity.valid")
+    # The kept field takes the saved title, so its old selection is dropped.
+    control(lower).fill("  spaced title  ")
+    control(lower).evaluate("""node => {
+        node.focus();
+        node.setSelectionRange(0, 4);
+        window.editor = node;
+    }""")
+    control(lower + 1).evaluate("node => node.click()")
+    expect(control(lower)).to_have_value("spaced title")
+    assert page.evaluate("document.activeElement === editor && editor.selectionStart === 12 && editor.selectionEnd === 12")
+    assert page.evaluate("window.sameDocument === true")
     assert not documents, documents
     assert not writes, writes
     assert not errors, errors

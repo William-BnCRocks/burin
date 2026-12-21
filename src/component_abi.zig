@@ -544,11 +544,11 @@ fn target(s: Text) !void {
     path[s.len] = 0;
 }
 fn activate(application: ui.App, id: u32) !c_int {
-    return activateAt(application, id, null);
+    return activateAt(&session, application, id, null);
 }
 /// A finite positive `width` measures a link's page there and opens it with
 /// that width, so a page that fits only at the host's width stays reachable.
-fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
+fn activateAt(active_session: anytype, application: ui.App, id: u32, width: ?f32) !c_int {
     // Opening the palette is never a submit or navigation. The button is
     // the opener, so dismissal returns focus to it.
     if (state.isPaletteButton(application, id)) {
@@ -565,23 +565,25 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
         command_host.current.sync(application, &state);
         return 1;
     }
-    if (Session.dynamic and try session.dispatchChecked(&state, id, preflight)) {
+    if (try active_session.dispatchChecked(&state, id, preflight)) {
         choice_count = 0;
         projection_fit = null;
         // Command results and visibility reports belong to the old view.
         command_host.reset();
-        command_host.current.resize(currentApp(), &state, state.viewport_width);
+        command_host.current.resize(active_session.current(), &state, state.viewport_width);
         return 1;
     }
     // A page that cannot project at the current width is refused like a
     // width, so that width keeps fitting the page it reports for.
     const resized = if (width) |w| std.math.isFinite(w) and w > 0 else false;
     if (state.route(application, id)) |page| try routes(application, page, if (resized) width else state.viewport_width);
+    const old_page = state.page;
     switch (try state.activate(application, id)) {
         .none => return 0,
         .navigate => {
             choice_count = 0;
             if (resized) command_host.current.resize(application, &state, width);
+            if (state.page != old_page) command_host.reset();
             return 1;
         },
         .external => |s| {
@@ -619,13 +621,12 @@ fn activationResult(application: ui.App, id: u32) c_int {
     return activationAt(application, id, null);
 }
 fn activationAt(application: ui.App, id: u32, width: ?f32) c_int {
+    return activationFor(&session, application, id, width);
+}
+fn activationFor(active_session: anytype, application: ui.App, id: u32, width: ?f32) c_int {
     path[0] = 0;
     body[0] = 0;
-    const old_page = state.page;
-    defer if (state.page != old_page) {
-        command_host.reset();
-    };
-    return activateAt(application, id, width) catch |err| {
+    return activateAt(active_session, application, id, width) catch |err| {
         body[0] = 0;
         return switch (err) {
             error.Required => -2,
@@ -1755,6 +1756,50 @@ test "palette query names projected palette buttons by ID without side effects" 
     try t.expectEqual(1, q(example, 0, 0));
     try t.expectEqual(1, q(example, 13, 0));
     try t.expectEqual(0, q(example, 17, 4));
+}
+
+test "removing the current page publishes command disclosure and width before another event" {
+    const t = std.testing;
+    const Example = struct {
+        const Self = @This();
+        pub const app: ui.App = .{ .name = "Review", .pages = &.{
+            .{ .path = "/", .title = "Home", .children = &.{.{ .disclosure = .{
+                .id = 1,
+                .summary = "More",
+                .children = &.{.{ .link = .{ .id = 2, .label = "Home", .path = "/" } }},
+            } }} },
+            .{ .path = "/review", .title = "Review", .children = &.{.{ .form = .{
+                .action = "/finish",
+                .children = &.{.{ .submit = .{ .id = 3, .label = "Finish", .name = "do", .value = "finish" } }},
+            } }} },
+        } };
+        pub const Interaction = struct {
+            pub const Model = struct {};
+            pub const View = struct {};
+            pub fn update(_: *Model, _: u32, _: *const ui.State, _: ui.App) !?u32 {
+                return 0;
+            }
+            pub fn view(_: *const Model, _: *View) !ui.App {
+                var next = Self.app;
+                next.pages = next.pages[0..1];
+                next.commands = &.{.{ .id = 10, .title = "Home", .action = .{ .activate = 2 } }};
+                return next;
+            }
+        };
+    };
+    burin_ui_reset();
+    defer burin_ui_reset();
+    var review: ui.Session(Example) = .{};
+    state.page = 1;
+    const commands = &command_host.current;
+    commands.resize(review.current(), &state, 960);
+    commands.activation = 3;
+    try t.expectEqual(1, activationFor(&review, review.current(), 3, 720));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(0, commands.page);
+    try t.expectEqual(0, commands.activation);
+    try t.expectEqual(960, commands.viewport_width.?);
+    try t.expectEqualSlices(u32, &.{2}, commands.closed[0..commands.closed_count]);
 }
 
 test "identified disclosures project a toggle and gate children, commands and edits" {

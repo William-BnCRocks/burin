@@ -14,6 +14,7 @@ const controls = @import("component_control.zig");
 /// disappearing, provide Interaction.identity(*const Model, u32) u64
 /// returning a stable generation. Optional retainsDraft(*const Model, u32)
 /// bool keeps a filtered editor alive only while its record still exists.
+/// Removing a password input always discards its draft on acceptance.
 /// Filtered drafts share 16 KiB for exact field names and checkbox values.
 /// If the signatures do not fit, dispatch returns error.Capacity and
 /// leaves the displayed view and all drafts intact.
@@ -124,6 +125,7 @@ pub fn Session(comptime Application: type) type {
                         } else continue;
                     }
                 } else {
+                    if (before.kind == .password) continue;
                     if (!filtering or (visible != null and !next.retains(key))) continue;
                     if (!next.hidden.save(key, before)) return error.Capacity;
                 }

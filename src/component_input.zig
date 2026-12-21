@@ -177,6 +177,10 @@ pub const Input = struct {
                 }
                 if (try binding.dispatch(binding, self.state, id)) |app| {
                     self.app = app;
+                    if (self.command_state) |commands| {
+                        commands.* = .{ .native_projection = commands.native_projection };
+                        commands.resize(app, self.state, self.state.viewport_width);
+                    }
                     self.drag_contact = null;
                     // A new view can reuse every action ID and rectangle.
                     self.surface.publish(&.{});

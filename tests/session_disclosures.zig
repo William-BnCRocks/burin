@@ -3,8 +3,11 @@ const ui = @import("burin").ui;
 pub const app = declaration(false, false);
 
 fn declaration(comptime expanded: bool, comptime second: bool) ui.App {
-    return .{ .name = "Notes", .pages = &.{
-        .{ .path = "/", .title = "Notes", .children = &.{
+    const launcher = if (second) [_]ui.Node{.{ .palette_button = .{ .id = 12, .label = "Record commands" } }} else [_]ui.Node{};
+    return .{ .name = "Notes", .commands = if (second) &.{
+        .{ .id = 13, .title = "Return to first", .action = .{ .activate = 10 } },
+    } else &.{}, .pages = &.{
+        .{ .path = "/", .title = "Notes", .children = &([_]ui.Node{
             .{ .link = .{ .id = 1, .path = "/help.html", .label = "Help" } },
             .{ .form = .{ .action = "/", .children = &.{
                 .{ .disclosure = .{ .id = 2, .summary = "Options", .open = expanded, .children = &.{
@@ -22,8 +25,9 @@ fn declaration(comptime expanded: bool, comptime second: bool) ui.App {
                 .{ .input = .{ .id = 8, .name = "record", .label = "Record", .value = if (second) "Second" else "First" } },
                 .{ .submit = .{ .id = 9, .label = "Refresh", .name = "action", .value = "refresh" } },
                 .{ .submit = .{ .id = 10, .label = "Switch record", .name = "action", .value = "switch" } },
+                .{ .submit = .{ .id = 14, .label = "Send", .name = "action", .value = "send" } },
             } } },
-        } },
+        } ++ launcher) },
         .{ .path = "/help.html", .title = "Help", .children = &.{
             .{ .text = "Help" },
             .{ .form = .{ .action = "/help.html", .children = &.{
@@ -38,6 +42,7 @@ pub const Interaction = struct {
     pub const View = struct {};
 
     pub fn identity(model: *const Model, id: u32) u64 {
+        if (id == 0) @trap();
         if (id != 8) return 0;
         return if (model.second) 0x80000001_fedcba99 else 0x80000000_fedcba99;
     }

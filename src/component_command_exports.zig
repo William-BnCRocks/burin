@@ -1,6 +1,7 @@
 const std = @import("std");
 const ui = @import("burin").ui;
-const app = @import("application").app;
+const app_module = @import("application");
+const app = app_module.app;
 
 pub fn Host(comptime state: *ui.State) type {
     return ProjectedHost(state, false);
@@ -56,7 +57,7 @@ pub fn BoundHost(comptime state: *ui.State, comptime native: bool, comptime view
             if (std.math.isFinite(value) and value > 0) current.resize(view(), state, value);
         }
         pub fn expose(comptime web: bool) void {
-            if (web and app.commands.len == 0) return;
+            if (web and app.commands.len == 0 and !ui.Session(app_module).dynamic) return;
             @export(&event, .{ .name = "burin_ui_command_event" });
             @export(&get, .{ .name = "burin_ui_command_get" });
             @export(&text, .{ .name = "burin_ui_command_text" });

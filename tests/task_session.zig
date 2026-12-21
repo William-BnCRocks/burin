@@ -273,6 +273,7 @@ const Editors = struct {
         .{ .checkbox = .{ .id = 2, .name = "enabled", .label = "Enabled" } },
         .{ .select = .{ .id = 8, .name = "color", .label = "Color", .options = &.{.{ .value = "red", .label = "Red" }} } },
         .{ .input = .{ .id = 9, .name = "title", .label = "Title" } },
+        .{ .input = .{ .id = 10, .name = "password", .label = "Password", .kind = .password } },
     });
     const changed = page(&.{
         .{ .input = .{ .id = 1, .name = "note", .label = "Note" } },
@@ -304,6 +305,35 @@ const Editors = struct {
         }
     };
 };
+
+test "only accepted removal discards a password while retaining ordinary edits" {
+    const Host = struct {
+        fn reject(candidate: ui.App, state: *const ui.State) !void {
+            try t.expect(!state.hasControl(candidate, 10));
+            try t.expect(state.edited(10) == null);
+            try t.expectEqualStrings("draft", state.value(9));
+            return error.Capacity;
+        }
+    };
+    var session: ui.Session(Editors) = .{};
+    var state: ui.State = .{};
+    try state.edit(session.current(), 9, "draft");
+    try state.edit(session.current(), 10, "placeholder");
+    try t.expect(try session.dispatch(&state, 4));
+    try t.expectEqualStrings("placeholder", state.value(10));
+
+    try t.expectError(error.Capacity, session.dispatchChecked(&state, 3, Host.reject));
+    try t.expect(state.hasControl(session.current(), 10));
+    try t.expectEqual(10, state.focus);
+    try t.expectEqualStrings("placeholder", state.value(10));
+
+    try t.expect(try session.dispatch(&state, 3));
+    try t.expect(state.edited(10) == null);
+    try t.expect(try session.dispatch(&state, 4));
+    try t.expect(state.hasControl(session.current(), 10));
+    try t.expect(state.edited(10) == null);
+    try t.expectEqualStrings("draft", state.value(9));
+}
 
 test "filtered drafts require compatible controls even after rejected projection" {
     const Host = struct {

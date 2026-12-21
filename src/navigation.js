@@ -55,11 +55,14 @@
         if (!url.pathname.startsWith(root.pathname)) return false;
         const path = encoder.encode("/" + url.pathname.slice(root.pathname.length) + url.search);
         if (path.length > app.route_cap()) return false;
-        if (session && synchronize(0) < 0) return false;
+        const synced = !session || synchronize(0) >= 0;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
         // Older modules use zero exclusively for native fallback.
         if (!size && app.view_ok?.() !== 1) return false;
+        // Leaving for a view rendered here would drop drafts the session
+        // could not take, so stay. Null tells this apart from fallback.
+        if (!synced) return null;
         // The Zig app owns this markup and must escape untrusted text.
         const html = decoder.decode(bytes(app.body_ptr(), size));
         const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
@@ -75,6 +78,7 @@
             }
         }
         main.replaceChildren(template.content);
+        if (session) refreshPosting();
         document.title = title;
         return true;
     }
@@ -97,10 +101,11 @@
     }
     pin(document, location.href);
     let displayed = location.href;
-    let generation = 0;
+    let navigation = 0, revision = 0;
     const fields = "input[data-burin-id],textarea[data-burin-id],select[data-burin-id]";
     const owner = (id, previous = 0) => String(app.burin_ui_session_owner(Number(id), previous));
-    function synchronize(id) {
+    function synchronize(id, form, partial = false) {
+        if (form && (!id || id !== (id >>> 0))) return -1;
         const path = encoder.encode("/" + new URL(displayed).pathname.slice(root.pathname.length));
         if (path.length > app.route_cap()) return -1;
         const ptr = app.burin_ui_session_buffer();
@@ -111,14 +116,20 @@
         for (const node of scope.querySelectorAll("details > summary[data-burin-id]"))
             if (!app.burin_ui_session_edit(Number(node.dataset.burinId), +node.parentElement.open, 1)) return -1;
         for (const node of scope.querySelectorAll(fields)) {
+            if (partial && node.form !== form) continue;
             if (!id && node.type === "password") continue;
             const value = node.type === "checkbox" && !node.checked ? "" : node.value;
-            if (value.length > capacity) return -1;
             const result = encoder.encodeInto(value, bytes(ptr, capacity));
-            if (result.read !== value.length ||
-                !app.burin_ui_session_edit(Number(node.dataset.burinId), result.written, 0)) return -1;
+            if (result.read !== value.length) {
+                // Restart staging before dispatch. Only Zig can authorize delegation.
+                if (!partial && form && node.form !== form && app.burin_ui_session_delegate)
+                    return synchronize(id, form, true);
+                return -1;
+            }
+            if (!app.burin_ui_session_edit(Number(node.dataset.burinId), result.written, 0)) return -1;
         }
-        return id && app.burin_ui_session_submit(id, Number(document.activeElement?.dataset.burinId) || 0);
+        const submit = partial ? app.burin_ui_session_delegate : app.burin_ui_session_submit;
+        return id && submit(id, Number(document.activeElement?.dataset.burinId) || 0);
     }
 
     let sheet;
@@ -150,7 +161,8 @@
         // destination and the record owning the control instead.
         function compatible(old, fresh) {
             const id = fresh.dataset.burinId;
-            return old && old.localName === fresh.localName && old.type === fresh.type &&
+            return old && +id > 0 && old.dataset.burinId === id &&
+                old.localName === fresh.localName && old.type === fresh.type &&
                 old.name === fresh.name && owner(id, 1) === owner(id) &&
                 old.form?.method === fresh.form?.method &&
                 old.form?.getAttribute("action") === fresh.form?.getAttribute("action") &&
@@ -186,6 +198,7 @@
         main.replaceChildren(...next.childNodes);
         next.replaceWith(main);
         scope.replaceChildren(fragment);
+        refreshPosting();
         document.title = title;
         if (!sheet) {
             sheet = document.createElement("style");
@@ -195,13 +208,13 @@
             else document.head.append(sheet);
         }
         sheet.textContent = portable ? css.replaceAll('src:url("/', 'src:url("' + root.pathname) : css;
-        generation++;
+        revision++;
         commandPage?.(location, true);
         const target = keepFocus ? scope.querySelector(`[data-burin-id="${focus}"]`) :
             pane ? scope.querySelector(`[data-burin-scroll="${pane}"]`) : active === main ? main : null;
         if (target?.getClientRects().length) {
             target.focus({ preventScroll: true });
-            if (keepSelection && selection && target.selectionStart != null) target.setSelectionRange(...selection);
+            if (keepSelection && selection && target === active) target.setSelectionRange(...selection);
         }
         for (const node of scope.querySelectorAll("[data-burin-scroll]")) {
             const pos = offsets.get(node.dataset.burinScroll);
@@ -213,11 +226,11 @@
         follow();
     }
 
-    function mountCommands() {
+    function mountCommands(signal) {
         const { burin_ui_command_get: rawGet, burin_ui_command_event: send,
             burin_ui_command_len: length, burin_ui_command_text: pointer,
             burin_ui_command_page: page } = app;
-        if (!rawGet?.(0, 0) || !send || !length || !pointer || !page ||
+        if (!send || !length || !pointer || !page ||
             !window.HTMLDialogElement?.prototype.showModal) return;
         // Wasm i32 results carry u32 identifiers as signed JavaScript numbers.
         const get = (kind, index) => rawGet(kind, index) >>> 0;
@@ -430,7 +443,7 @@
                 syncTargets();
                 refresh();
             }
-        }, true);
+        }, { capture: true, signal });
 
         function dispatch(kind, arg = 0, ptr = 0, size = 0) {
             if (sequence && (kind === 3 || kind === 5 || kind === 7)) {
@@ -451,7 +464,14 @@
                 if (action instanceof HTMLSelectElement && action.options.length) {
                     action.selectedIndex = (action.selectedIndex + 1) % action.options.length;
                     action.dispatchEvent(new Event("change", { bubbles: true }));
-                } else action.click();
+                } else {
+                    const active = document.activeElement;
+                    action.click();
+                    if (session && !active.isConnected && document.activeElement === document.body) {
+                        main.tabIndex = -1;
+                        main.focus({ preventScroll: true });
+                    }
+                }
             }
             return true;
         }
@@ -475,8 +495,8 @@
                 syncTargets();
                 refresh();
             }
-        });
-        document.addEventListener("scroll", position, true);
+        }, { signal });
+        document.addEventListener("scroll", position, { capture: true, signal });
         function query() {
             const value = encoder.encode(input.value);
             if (value.length > app.route_cap()) {
@@ -511,20 +531,24 @@
             const editable = target.isContentEditable || target.matches?.("input:not([type=checkbox]), textarea, select");
             if (dispatch(5, code | shiftKey << 8 | ctrlKey << 9 | altKey << 10 |
                 metaKey << 11 | editable << 12)) event.preventDefault();
-        });
-        return (url, updating = false) => {
+        }, { signal });
+        signal.onabort = () => {
+            launchers = [];
+            if (mode) refresh();
+            clearTimeout(timer);
+            for (const node of [dialog, toast, status, alert]) node.remove();
+        };
+        return (url, updating) => {
             const path = encoder.encode("/" + url.pathname.slice(root.pathname.length));
             if (path.length > app.route_cap()) return;
             const ptr = app.route_ptr();
             bytes(ptr, path.length).set(path);
             if (!updating) page(ptr, path.length);
-            const enabled = !!get(0, 0);
-            if (session) scope.toggleAttribute("data-burin-command-ui", enabled);
             app.burin_ui_command_width?.(innerWidth);
             launchers = scope.querySelectorAll('button[data-burin-palette][data-burin-id]');
             for (const button of launchers) {
                 button.dataset.burinCommands = "launcher";
-                button.hidden = !enabled;
+                button.hidden = false;
                 button.onclick = () => {
                     if (scope.contains(button) && reachable(button)) dispatch(1, Number(button.dataset.burinId));
                 };
@@ -533,16 +557,55 @@
             refresh();
         };
     }
-    const commandPage = mountCommands();
+    let commands, commandListeners;
+    function commandPage(url, updating = false) {
+        const enabled = !!app.burin_ui_command_get?.(0, 0);
+        if (session) scope.toggleAttribute("data-burin-command-ui", enabled);
+        if (!enabled) {
+            commandListeners?.abort();
+            commandListeners = commands = undefined;
+            return;
+        }
+        if (!commandListeners) {
+            commandListeners = new AbortController();
+            commands = mountCommands(commandListeners.signal);
+        }
+        commands?.(url, updating);
+    }
     commandPage?.(location);
-    // Page content is replaced on navigation. Generated keys are scoped by
-    // page and form ordinal, including the persistent panel's own scope.
-    const posting = new Set();
+    const posting = new Map();
     function formKey(form) {
+        if (session && form.dataset.burinForm && scope.contains(form)) {
+            const submits = [];
+            for (const button of form.querySelectorAll('button[type="submit"][data-burin-id]')) {
+                const id = button.dataset.burinId;
+                submits.push([id, owner(id)]);
+            }
+            if (submits.length) return JSON.stringify([form.method, form.action, submits.sort()]);
+        }
         if (form.dataset.burinForm) return "component:" + form.dataset.burinForm;
         if (!main.contains(form)) return form;
         const position = Array.prototype.indexOf.call(main.querySelectorAll("form"), form);
         return JSON.stringify([location.pathname, form.action, form.id, position]);
+    }
+    function markPosting(key, form) {
+        posting.get(key)?.removeAttribute("aria-busy");
+        if (form === undefined) return posting.delete(key);
+        posting.set(key, form);
+        form?.setAttribute("aria-busy", "true");
+    }
+    function refreshPosting() {
+        if (!posting.size) return;
+        // Keep the guard even while the record is absent from the workspace.
+        for (const key of posting.keys()) markPosting(key, null);
+        for (const form of scope.querySelectorAll("form[data-burin-form]")) {
+            const key = formKey(form);
+            if (posting.has(key)) markPosting(key, form);
+        }
+    }
+    function postOutcome(source, start) {
+        if (source !== navigation) return "ignore";
+        return start === revision ? "visit" : "confirm";
     }
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
@@ -563,6 +626,19 @@
         return id;
     }
     let entry = current();
+    // Same-document entries count from the one this document loaded in, so
+    // the difference between two is the traversal from one to the other.
+    // Null marks an entry whose count could not be stored.
+    function locate(at = null) {
+        const known = history.state?.burinDepth;
+        if (Number.isInteger(known)) return known;
+        if (at == null) return null;
+        try {
+            history.replaceState({ ...history.state, burinDepth: at }, "");
+        } catch { return null; }
+        return at;
+    }
+    let depth = locate(0);
     // Each snapshot is stamped with a version: the time in milliseconds, raised
     // past every version this document has seen, so it grows across loads too.
     // Of two kept for an entry the higher is newer. History from an older
@@ -820,22 +896,31 @@
 
             // Only a replaced view drops the targets. One still shown after a
             // failure keeps them for the pagehide of the full navigation.
-            if (!render(url, () => {
+            const result = render(url, () => {
                 if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
-            })) return false;
+            });
+            if (result === null) {
+                notice.textContent = "Could not keep unsaved changes, so this page stayed open.";
+                main.after(notice);
+                return null;
+            }
+            if (!result) return false;
             forget();
+            notice.remove();
             shown = true;
             // Once Wasm replaces the view, Burin restores both the page and its panes.
             // Browser restoration after popstate would overwrite a canceled offset.
             history.scrollRestoration = "manual";
             if (back) {
                 entry = current();
+                depth = locate();
             } else {
                 remember(entry, outgoing, true);
                 entry = fresh();
-                history.pushState({ burinEntry: entry }, "", url);
+                depth = depth == null ? null : depth + 1;
+                history.pushState({ burinEntry: entry, burinDepth: depth }, "", url);
             }
-            generation++;
+            navigation++;
             displayed = location.href;
             commandPage?.(url);
             restore(back ? kept(entry) : null);
@@ -853,22 +938,55 @@
             !url.hash && !url.username && !url.password;
     }
 
+    // The entry a refused traversal is returning to. Arriving there again
+    // changes nothing, since its view never left.
+    let returning = null;
     addEventListener("popstate", () => {
         const url = new URL(location.href);
+        if (returning != null) {
+            const left = returning;
+            returning = null;
+            if (history.state?.burinEntry === left && url.href === displayed) return;
+        }
         if (displayed.split("#")[0] === url.href.split("#")[0]) {
             // Fragment hops, #top included, stay native. Their popstate comes
             // before the browser scrolls, so keep where the entry left was.
             // Manual mode stops traversal restoring, so restore the one reached.
             if (entry != null) remember(entry, snapshot());
-            generation++;
+            // A new entry here came from a fragment link, which replaces
+            // only when it repeats the current URL.
+            const created = history.state?.burinEntry == null;
+            const at = created && depth != null ? depth + (url.href === displayed ? 0 : 1) : null;
+            navigation++;
             displayed = url.href;
             entry = current();
+            depth = locate(at);
             const saved = kept(entry);
             if (history.scrollRestoration === "manual" && saved) restore(saved);
             else forget();
             return;
         }
-        if (visit(url, true)) return;
+        const shown = visit(url, true);
+        if (shown) return;
+        // Go back to the entry still shown, keeping the entries after it.
+        const target = locate();
+        if (shown === null) {
+            if (depth != null && target != null && target !== depth) {
+                returning = entry;
+                try {
+                    history.go(depth - target);
+                    return;
+                } catch { returning = null; }
+            }
+            // An unnumbered entry has no reliable traversal distance. Keep
+            // the live document even if the browser also refuses URL repair.
+            entry = fresh();
+            depth = target;
+            try {
+                history.replaceState({ ...history.state, burinEntry: entry }, "", displayed);
+            } catch { /* The draft is still available for correction. */ }
+            return;
+        }
         // The view shown, partly replaced or not, is not the destination's,
         // so hiding it must not save over the destination entry's state.
         entry = null;
@@ -882,7 +1000,7 @@
         if (!(link instanceof HTMLAnchorElement) ||
             link.matches("[download],[target],[ping],[data-burin-reload]")) return;
         const url = new URL(link.href);
-        if (local(url) && visit(url)) event.preventDefault();
+        if (local(url) && visit(url) !== false) event.preventDefault();
     });
 
     // Unsupported forms keep the browser's native validation and submission.
@@ -896,11 +1014,13 @@
             !["get", "post"].includes(form.method)) return;
         const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
         if (!local(url)) return;
+        const key = formKey(form);
+        if (posting.has(key)) return event.preventDefault();
         if (session && scope.contains(form) && button instanceof HTMLButtonElement &&
             button.type === "submit" && button.dataset.burinId && form.dataset.burinForm) {
             let result;
             try {
-                result = synchronize(Number(button.dataset.burinId));
+                result = synchronize(Number(button.dataset.burinId), form);
             } catch {
                 result = -1;
             }
@@ -914,8 +1034,6 @@
                 return;
             }
         }
-        const key = formKey(form);
-        if (posting.has(key)) return event.preventDefault();
         const data = new FormData(form, button ?? undefined);
         if (button?.name && !data.has(button.name)) return;
         const params = new URLSearchParams();
@@ -926,31 +1044,48 @@
         }
         if (form.method === "get") {
             url.search = params.toString();
-            if (visit(url)) event.preventDefault();
+            if (visit(url) !== false) event.preventDefault();
             return;
         }
         event.preventDefault();
         notice.remove();
-        posting.add(key);
-        form.setAttribute("aria-busy", "true");
-        const start = generation;
+        markPosting(key, form);
+        const source = navigation;
+        const start = revision;
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 15000);
         try {
             const response = await fetch(url, { method: "POST", body: params, mode: "same-origin", signal: controller.signal });
             if (!response.redirected || !response.ok) throw Error();
-            if (generation !== start) return;
+            const outcome = postOutcome(source, start);
+            if (outcome === "ignore") return;
             const next = new URL(response.url);
-            if (!local(next) || !visit(next)) location.assign(next);
+            if (outcome === "visit") {
+                const result = local(next) && visit(next);
+                if (result === false) location.assign(next);
+                if (result !== null) return;
+            }
+            // The write succeeded. Keep a newer or unsynchronized draft and
+            // let the user decide when to open the confirmation.
+            notice.textContent = "Submission received. ";
+            if (local(next)) {
+                const link = document.createElement("a");
+                link.href = next.href;
+                link.dataset.burinNav = "";
+                link.textContent = "View confirmation";
+                notice.append(link);
+            }
+            main.after(notice);
         } catch {
+            if (postOutcome(source, start) === "ignore") return;
             // A network error cannot tell us whether the server applied a write.
             notice.textContent = "Could not confirm submission. Check before retrying.";
-            if (form.isConnected) form.after(notice);
+            const currentForm = posting.get(key);
+            if (currentForm?.isConnected) currentForm.after(notice);
             else main.after(notice);
         } finally {
             clearTimeout(timeout);
-            posting.delete(key);
-            form.removeAttribute("aria-busy");
+            markPosting(key);
         }
     });
     early.abort();

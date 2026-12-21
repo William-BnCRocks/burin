@@ -607,6 +607,7 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{
         b.createModule(.{ .root_source_file = b.path("src/components.zig"), .target = b.graph.host, .optimize = optimize }),
         componentModule(b, b.path("examples/navigation.zig"), "src/component_abi.zig", b.graph.host, optimize),
+        componentModule(b, b.path("examples/navigation.zig"), "src/component_wasm.zig", b.graph.host, optimize),
         componentModule(b, b.path("examples/tasks.zig"), "tests/task_session.zig", b.graph.host, optimize),
         componentModule(b, b.path("examples/tasks.zig"), "tests/components_session_draw.zig", b.graph.host, optimize),
         componentModule(b, b.path("examples/tasks.zig"), "tests/components_session_etch.zig", b.graph.host, optimize),

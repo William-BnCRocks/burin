@@ -45,7 +45,12 @@ local behavior, export an `Interaction` namespace next to it. The initial
   34 however the rows are sorted. The formula belongs to the example.
 
 `retainsDraft(model, id)` lets a filtered editor keep its edits while its
-record exists. The session keeps exact field names and checkbox values
+record exists. Password inputs are the exception. An accepted update that
+removes a password input from the app tree discards its draft even when
+`retainsDraft` returns true. Restoring the input leaves it empty. A rejected
+update preserves the original draft.
+
+The session keeps exact field names and checkbox values
 for hidden drafts in 16 KiB per frame. A filter that exceeds that space
 returns `error.Capacity` and preserves the current view and edits.
 If you reuse an ID across records, supply `identity(model, id) u64` to
