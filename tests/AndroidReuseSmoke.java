@@ -250,7 +250,7 @@ public final class AndroidReuseSmoke extends Activity {
 
         click("Save");
         if (submitted == null || !submitted.contains("item2=abc")) fail("Save", String.valueOf(submitted));
-        Log.i("BurinSmoke", "Android reuse passed");
+        Log.i("BurinSmoke", "Android reuse passed " + getIntent().getStringExtra("run"));
         finish();
     }
 
@@ -292,7 +292,7 @@ public final class AndroidReuseSmoke extends Activity {
         } catch (java.io.IOException e) {
             throw new AssertionError(e);
         }
-        Log.i("BurinSmoke", "Android reuse measured\n" + out);
+        Log.i("BurinSmoke", "Android reuse measured " + getIntent().getStringExtra("run"));
         finish();
     }
 
