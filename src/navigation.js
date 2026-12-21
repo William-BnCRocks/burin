@@ -676,6 +676,17 @@
         return at;
     }
     let depth = locate(0);
+    // A fragment visited before Wasm loaded may be behind us. Measure the
+    // move when possible. Without an index, only a growing stack shows a push.
+    const entryIndex = () => window.navigation?.currentEntry?.index;
+    let lastIndex = entryIndex(), lastLength = history.length;
+    function historyStep() {
+        const now = entryIndex(), was = lastIndex, grew = history.length > lastLength;
+        lastIndex = now;
+        lastLength = history.length;
+        if (now >= 0 && was >= 0 && now !== was) return now - was;
+        return grew ? 1 : null;
+    }
     // Each snapshot is stamped with a version: the time in milliseconds, raised
     // past every version this document has seen, so it grows across loads too.
     // Of two kept for an entry the higher is newer. History from an older
@@ -957,6 +968,7 @@
                 entry = fresh();
                 depth = depth == null ? null : depth + 1;
                 history.pushState({ burinEntry: entry, burinDepth: depth }, "", url);
+                historyStep();
             }
             navigation++;
             displayed = location.href;
@@ -981,6 +993,7 @@
     let returning = null;
     addEventListener("popstate", () => {
         const url = new URL(location.href);
+        const step = historyStep();
         if (returning != null) {
             const left = returning;
             returning = null;
@@ -991,10 +1004,8 @@
             // before the browser scrolls, so keep where the entry left was.
             // Manual mode stops traversal restoring, so restore the one reached.
             if (entry != null) remember(entry, snapshot());
-            // A new entry here came from a fragment link, which replaces
-            // only when it repeats the current URL.
             const created = history.state?.burinEntry == null;
-            const at = created && depth != null ? depth + (url.href === displayed ? 0 : 1) : null;
+            const at = created && depth != null && step != null ? depth + step : null;
             navigation++;
             displayed = url.href;
             entry = current();
