@@ -1,9 +1,36 @@
 const std = @import("std");
 const Io = std.Io;
+const allow = @import("repo_allow.zig");
 
 const MAX_SCAN_DEPTH: usize = 4;
-const MAX_SCAN_ENTRIES: usize = 512;
+const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+const Root = struct {
+    path: []const u8,
+    /// Shipped code must name its test target in `mapPathToTarget`.
+    mapped: bool = false,
+};
+
+const audited_roots = [_]Root{
+    .{ .path = "src", .mapped = true },
+    .{ .path = "hosts", .mapped = true },
+    .{ .path = "shaders", .mapped = true },
+    .{ .path = "blueprints", .mapped = true },
+    .{ .path = "include" },
+    .{ .path = "scripts" },
+    .{ .path = "tests" },
+    .{ .path = "examples" },
+    .{ .path = "demo" },
+    .{ .path = ".githooks" },
+    .{ .path = ".github" },
+};
+
+/// Build output. The Git hooks reject these names if they are ever tracked.
+const generated_dirs = [_][]const u8{ ".zig-cache", "zig-out", "zig-pkg", "__pycache__" };
+const unaudited_top_level = [_][]const u8{ ".git", "out" };
+
+const runner_paths = [_][]const u8{ "build.zig", ".github/workflows/ci.yml" };
 
 pub const LineCounts = struct {
     non_test: usize = 0,
@@ -169,7 +196,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test";
         }
-        if (std.mem.eql(u8, name, "repo_audit.zig")) {
+        if (std.mem.eql(u8, name, "repo_audit.zig") or std.mem.eql(u8, name, "repo_allow.zig")) {
             return "zig build audit-boundaries";
         }
         return null;
@@ -316,7 +343,9 @@ pub fn countLines(rel_path: []const u8, source: []const u8) LineCounts {
 }
 
 fn isSluiceBoundaryFile(rel_path: []const u8) bool {
-    return std.mem.eql(u8, rel_path, "src/etch_server.zig") or
+    // This separate package shows how an application wires the transport itself.
+    return std.mem.startsWith(u8, rel_path, "examples/burin_sluice_smoke/") or
+        std.mem.eql(u8, rel_path, "src/etch_server.zig") or
         std.mem.eql(u8, rel_path, "src/repo_audit.zig");
 }
 
@@ -523,10 +552,107 @@ const ScanDir = struct {
     depth: usize,
 };
 
+fn isAnyOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
+    return false;
+}
+
+fn isAuditedRoot(roots: []const Root, name: []const u8) bool {
+    for (roots) |root| if (std.mem.eql(u8, root.path, name)) return true;
+    return false;
+}
+
+/// Names the build or CI file that runs `path` directly. Files reached through
+/// an import or another script have no direct runner.
+fn directRunner(alloc: std.mem.Allocator, repo: Io.Dir, io: Io, path: []const u8) !?[]const u8 {
+    for (runner_paths) |runner| {
+        const text = repo.readFileAlloc(io, runner, alloc, .limited(MAX_FILE_BYTES)) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer alloc.free(text);
+        if (std.mem.find(u8, text, path) != null) return runner;
+    }
+    return null;
+}
+
+fn collectTopLevel(
+    alloc: std.mem.Allocator,
+    io: Io,
+    repo: Io.Dir,
+    roots: []const Root,
+    top_files: *std.ArrayList([]const u8),
+    violations: *std.ArrayList(BoundaryViolation),
+) !void {
+    var iter = repo.iterate();
+    while (try iter.next(io)) |entry| {
+        if (isAnyOf(entry.name, &unaudited_top_level) or isAnyOf(entry.name, &generated_dirs)) continue;
+        const name = try alloc.dupe(u8, entry.name);
+        switch (entry.kind) {
+            .file => try top_files.append(alloc, name),
+            .directory => if (!isAuditedRoot(roots, name)) try violations.append(alloc, .{
+                .path = name,
+                .line = 1,
+                .rule = "unknown top-level folder: add it to audited_roots in src/repo_audit.zig",
+            }),
+            else => try violations.append(alloc, .{
+                .path = name,
+                .line = 1,
+                .rule = "unsupported entry kind (symlink or special file) in audited tree",
+            }),
+        }
+    }
+}
+
+fn checkAllowList(
+    alloc: std.mem.Allocator,
+    io: Io,
+    repo: Io.Dir,
+    entries: []const FileEntry,
+    top_files: []const []const u8,
+    violations: *std.ArrayList(BoundaryViolation),
+) !void {
+    const source = repo.readFileAllocOptions(io, allow.list_path, alloc, .limited(MAX_FILE_BYTES), .of(u8), 0) catch |err| switch (err) {
+        error.FileNotFound => return violations.append(alloc, .{
+            .path = allow.list_path,
+            .line = 1,
+            .rule = "required non-Zig allowance list is missing",
+        }),
+        else => return err,
+    };
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const list = std.zon.parse.fromSlice(allow.List, .{
+        .gpa = alloc,
+        .arena = alloc,
+        .source = source,
+        .diagnostics = &diagnostics,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseZon => {
+            diagnostics.log(allow.list_path);
+            return violations.append(alloc, .{ .path = allow.list_path, .line = 1, .rule = "allowance list is not valid ZON" });
+        },
+    };
+
+    const files = try alloc.alloc([]const u8, entries.len + top_files.len);
+    for (entries, files[0..entries.len]) |entry, *path| path.* = entry.path;
+    @memcpy(files[entries.len..], top_files);
+    std.mem.sort([]const u8, files, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var findings: std.ArrayList(allow.Finding) = .empty;
+    try allow.check(alloc, list.entries, files, &findings);
+    for (findings.items) |finding| try violations.append(alloc, .{ .path = finding.path, .line = 1, .rule = finding.rule });
+}
+
 fn collectFiles(
     alloc: std.mem.Allocator,
     io: Io,
-    roots: []const []const u8,
+    repo: Io.Dir,
+    roots: []const Root,
     out_entries: *std.ArrayList(FileEntry),
     violations: *std.ArrayList(BoundaryViolation),
 ) !void {
@@ -538,7 +664,7 @@ fn collectFiles(
     @memset(root_counts, 0);
 
     for (roots, 0..) |root, idx| {
-        try queue.append(alloc, .{ .rel_path = root, .root_idx = idx, .depth = 0 });
+        try queue.append(alloc, .{ .rel_path = root.path, .root_idx = idx, .depth = 0 });
     }
 
     var cursor: usize = 0;
@@ -549,7 +675,7 @@ fn collectFiles(
             break;
         }
         const cur = queue.items[cursor];
-        var dir = Io.Dir.cwd().openDir(io, cur.rel_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        var dir = repo.openDir(io, cur.rel_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 try violations.append(alloc, .{
                     .path = cur.rel_path,
@@ -568,6 +694,7 @@ fn collectFiles(
                 scan_truncated = true;
                 break;
             }
+            if (entry.kind == .directory and isAnyOf(entry.name, &generated_dirs)) continue;
             const child_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cur.rel_path, entry.name });
             switch (entry.kind) {
                 .directory => {
@@ -588,7 +715,8 @@ fn collectFiles(
                 .file => {
                     const bytes = try dir.readFileAlloc(io, entry.name, alloc, .limited(MAX_FILE_BYTES));
                     defer alloc.free(bytes);
-                    const target = mapPathToTarget(child_path);
+                    const mapped = roots[cur.root_idx].mapped;
+                    const target = if (mapped) mapPathToTarget(child_path) else try directRunner(alloc, repo, io, child_path);
                     const counts = countLines(child_path, bytes);
                     try out_entries.append(alloc, .{
                         .path = child_path,
@@ -596,7 +724,7 @@ fn collectFiles(
                         .counts = counts,
                     });
                     root_counts[cur.root_idx] += 1;
-                    if (target == null) {
+                    if (mapped and target == null) {
                         try violations.append(alloc, .{
                             .path = child_path,
                             .line = 1,
@@ -619,7 +747,7 @@ fn collectFiles(
     for (roots, 0..) |root, idx| {
         if (root_counts[idx] == 0) {
             try violations.append(alloc, .{
-                .path = root,
+                .path = root.path,
                 .line = 1,
                 .rule = "required audit root directory yielded zero files",
             });
@@ -662,8 +790,12 @@ pub fn main(init: std.process.Init) !void {
 
     var entries: std.ArrayList(FileEntry) = .empty;
     var violations: std.ArrayList(BoundaryViolation) = .empty;
-    const roots = [_][]const u8{ "src", "hosts", "shaders", "blueprints" };
-    try collectFiles(alloc, io, &roots, &entries, &violations);
+    var top_files: std.ArrayList([]const u8) = .empty;
+    var repo = try Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer repo.close(io);
+    try collectTopLevel(alloc, io, repo, &audited_roots, &top_files, &violations);
+    try collectFiles(alloc, io, repo, &audited_roots, &entries, &violations);
+    try checkAllowList(alloc, io, repo, entries.items, top_files.items, &violations);
 
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
@@ -681,7 +813,7 @@ pub fn main(init: std.process.Init) !void {
                 e.path,
                 e.counts.non_test,
                 e.counts.test_lines,
-                e.target orelse "UNMAPPED",
+                e.target orelse "no direct runner",
             });
         }
         try out.print("---------------------------------------------+----------+------+-------------------------------------------\n", .{});
@@ -704,8 +836,50 @@ pub fn main(init: std.process.Init) !void {
             try err_out.flush();
             std.process.exit(1);
         }
-        try out.print("audit-boundaries: PASS ({d} files checked, 0 violations)\n", .{entries.items.len});
+        try out.print("audit-boundaries: PASS ({d} files checked, 0 violations)\n", .{entries.items.len + top_files.items.len});
         try out.flush();
+    }
+}
+
+test "a planted repository reports every scan boundary" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const roots = [_]Root{ .{ .path = "src", .mapped = true }, .{ .path = "tests" } };
+    for ([_][]const u8{ "src", "tests/.zig-cache", "surprise" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][2][]const u8{
+        .{ "build.zig", "tests/probe.c" },
+        .{ "src/kernel.zig", "const a = 1;" },
+        .{ "tests/probe.c", "int probe;" },
+        .{ "tests/stray.py", "print()" },
+        .{ "tests/.zig-cache/skipped.py", "print()" },
+        .{ "root.js", "1" },
+        .{ allow.list_path, ".{ .entries = .{ .{ .path = \"tests/probe.c\", .reason = \"C ABI probe\" } } }" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+
+    var entries: std.ArrayList(FileEntry) = .empty;
+    var top_files: std.ArrayList([]const u8) = .empty;
+    var violations: std.ArrayList(BoundaryViolation) = .empty;
+    try collectTopLevel(alloc, io, tmp.dir, &roots, &top_files, &violations);
+    try collectFiles(alloc, io, tmp.dir, &roots, &entries, &violations);
+    try checkAllowList(alloc, io, tmp.dir, entries.items, top_files.items, &violations);
+
+    try std.testing.expectEqual(3, entries.items.len);
+    try std.testing.expectEqualStrings("build.zig", entries.items[1].target.?);
+    try std.testing.expect(entries.items[2].target == null);
+    const expected = [_][2][]const u8{
+        .{ "surprise", "unknown top-level folder: add it to audited_roots in src/repo_audit.zig" },
+        .{ "root.js", allow.rule_unlisted },
+        .{ "tests/stray.py", allow.rule_unlisted },
+    };
+    try std.testing.expectEqual(expected.len, violations.items.len);
+    for (expected, violations.items) |want, got| {
+        try std.testing.expectEqualStrings(want[0], got.path);
+        try std.testing.expectEqualStrings(want[1], got.rule);
     }
 }
 
@@ -776,6 +950,12 @@ test "checkSourceBoundaries flags forbidden OS, transport, and extern linkage ou
     defer ok_violations.deinit(alloc);
     try checkSourceBoundaries(alloc, "src/etch_server.zig", bad, &ok_violations);
     try std.testing.expectEqual(@as(usize, 0), ok_violations.items.len);
+
+    const consumer = "const core_io = @import(\"core_io\");";
+    try checkSourceBoundaries(alloc, "examples/burin_sluice_smoke/src/main.zig", consumer, &ok_violations);
+    try std.testing.expectEqual(@as(usize, 0), ok_violations.items.len);
+    try checkSourceBoundaries(alloc, "examples/other.zig", consumer, &ok_violations);
+    try std.testing.expectEqual(@as(usize, 1), ok_violations.items.len);
 }
 
 test "checkSourceBoundaries ignores multiline strings and catches spaced member access" {
