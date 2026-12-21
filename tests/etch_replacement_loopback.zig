@@ -137,5 +137,28 @@ pub fn main(init: std.process.Init) !void {
     try t.expectEqual(100, try session.call(3, "$core", "add", &.{0}));
     try t.expectEqual(5, sender.seq);
     try t.expectEqual(3, sender.live.generation);
-    std.debug.print("Etch TCP replacement passed. Three rejections, hot commit, dropped ack, reconnect, cold commit.\n", .{});
+    // After the applied cold set, lose a refusal and retry on a new stream.
+    // The replay carries the committed descriptor, never the initial one.
+    const original = dropped: {
+        const third = try Connection.open(io, &listener);
+        defer third.close(io);
+        const unknown = try third.send(io, try sender.offer(.{ .core = 2, .schema = 2, .revision = 4 }, 99), true);
+        const lost = (try receiver.receive(&registry, &unknown)).reply;
+        try t.expect(lost.status == .rejected);
+        break :dropped lost.packet;
+    };
+    const fourth = try Connection.open(io, &listener);
+    defer fourth.close(io);
+    const again = try fourth.send(io, try sender.retry(), true);
+    const refusal = (try receiver.receive(&registry, &again)).reply;
+    try t.expect(refusal.status == .replay);
+    try t.expectEqualDeep(original, refusal.packet);
+    try t.expectEqualDeep(refusal.packet, (try receiver.reconnect()).?);
+    const settled = try fourth.send(io, refusal.packet, false);
+    try t.expectEqual(wire.Sender.Outcome.rejected, try sender.accept(&settled));
+    try t.expectEqual(6, sender.seq);
+    try t.expectEqual(3, sender.live.generation);
+    try t.expectEqual(3, session.generation());
+    try t.expectEqual(117, try session.call(3, "panel", "add", &.{0}));
+    std.debug.print("Etch TCP replacement passed. Three rejections, hot commit, dropped ack, reconnect, cold commit, replayed refusal.\n", .{});
 }

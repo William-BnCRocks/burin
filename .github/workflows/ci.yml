@@ -74,6 +74,8 @@ jobs:
         run: python3 tests/demo_index.py
       - name: Verify private simulator timeouts and cleanup with simulated failures
         run: bash tests/ios_runtime_cleanup.sh
+      - name: Check browser cadence reporting against synthetic trials
+        run: python3 -I -B tests/live_refresh/compare_offline.py
       - name: Check Android image runtime device selection and cleanup
         run: python3 -I -B tests/android_image_runtime/test_offline.py
       - name: Check indexed Zig/ZON blobs and regular untracked sources, including hidden directories

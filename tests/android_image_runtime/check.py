@@ -54,6 +54,10 @@ TARGET_PROPS = ("ro.build.version.sdk", "ro.product.cpu.abi", "ro.product.cpu.ab
 # Substrings in hardware, model, device or characteristics that mark an emulator or virtual device.
 EMULATOR_HINTS = ("emulator", "sdk_gphone", "generic", "goldfish", "ranchu", "cutf", "cuttlefish", "vbox",
                   "qemu")
+# Substrings in the fixture's GL_VENDOR, GL_RENDERER or GL_VERSION that mark a software rasterizer or
+# an emulator's forwarding driver, so GPU mode would not be evidence about the unit's own GPU.
+SOFTWARE_GLES_HINTS = ("swiftshader", "llvmpipe", "softpipe", "lavapipe", "android emulator", "translator",
+                       "goldfish", "gfxstream", "virgl", "virtio")
 # ELF e_machine per packaged ABI, and the page size every PT_LOAD must be aligned to.
 ELF_MACHINE = {"x86_64": 62, "arm64-v8a": 183}
 PAGE_16K = 16384
@@ -162,6 +166,18 @@ def target_problem(serial, props, lab, devpath=""):
                                                 "ro.build.characteristics")).lower()
     if any(h in text for h in EMULATOR_HINTS):
         return "reports emulator or virtual hardware"
+    return None
+
+
+def gles_problem(gles, lab):
+    """None when the GPU initial ACK names the GLES driver its process loaded (and, for a lab unit,
+    that driver is not software or emulated), else the reason. Pure, so tested offline."""
+    if not isinstance(gles, dict) or gles.get("error") or not all(
+            isinstance(gles.get(k), str) and gles[k].strip() for k in ("vendor", "renderer", "version")):
+        return f"GLES identity unreadable: {gles}"
+    text = " ".join(gles[k] for k in ("vendor", "renderer", "version")).lower()
+    if lab and any(h in text for h in SOFTWARE_GLES_HINTS):
+        return f"GLES renderer {gles['renderer']!r} is software or emulated, not the unit's GPU"
     return None
 
 
@@ -616,6 +632,12 @@ def run_mode(dev, args, mode, nonce, out):
                 check_control_ack(ack, stage)
             else:
                 check_ack(ack, stage, mode, previous, earlier)
+            if stage == "initial" and mode == "gpu":
+                # Recorded before judging, so a refused driver still names itself in the evidence.
+                record["gles"] = ack.get("gles")
+                problem = gles_problem(record["gles"], args.lab_arm64)
+                if problem:
+                    raise Failure(f"{stage}: {problem}")
             if stage == "rebind":
                 entry["generation_matches_replaced_atlas"] = \
                     ack["native"]["generations"] == previous["native"]["generations"]
