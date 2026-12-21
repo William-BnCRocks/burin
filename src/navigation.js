@@ -676,16 +676,19 @@
         return at;
     }
     let depth = locate(0);
-    // A fragment visited before Wasm loaded may be behind us. Measure the
-    // move when possible. Without an index, only a growing stack shows a push.
+    // A fragment visited before Wasm loaded may be behind us. Without an
+    // index, look for a stack change or the native link that caused the move.
     const entryIndex = () => window.navigation?.currentEntry?.index;
-    let lastIndex = entryIndex(), lastLength = history.length;
-    function historyStep() {
-        const now = entryIndex(), was = lastIndex, grew = history.length > lastLength;
+    let lastIndex = entryIndex(), lastLength = history.length, fragmentClick;
+    function historyStep(url) {
+        const now = entryIndex(), was = lastIndex, changed = history.length !== lastLength;
+        const click = fragmentClick;
+        fragmentClick = null;
         lastIndex = now;
         lastLength = history.length;
         if (now >= 0 && was >= 0 && now !== was) return now - was;
-        return grew ? 1 : null;
+        const pushed = click && !click.event.defaultPrevented && click.href === url?.href;
+        return changed || pushed ? 1 : null;
     }
     // Each snapshot is stamped with a version: the time in milliseconds, raised
     // past every version this document has seen, so it grows across loads too.
@@ -993,7 +996,7 @@
     let returning = null;
     addEventListener("popstate", () => {
         const url = new URL(location.href);
-        const step = historyStep();
+        const step = historyStep(url);
         if (returning != null) {
             const left = returning;
             returning = null;
@@ -1045,10 +1048,20 @@
     document.addEventListener("click", event => {
         if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
             event.ctrlKey || event.shiftKey || event.altKey) return;
-        const link = event.target.closest?.("a[data-burin-nav][href]");
-        if (!(link instanceof HTMLAnchorElement) ||
-            link.matches("[download],[target],[ping],[data-burin-reload]")) return;
-        const url = new URL(link.href);
+        const link = event.target.closest?.("a[href]");
+        if (!(link instanceof HTMLAnchorElement) || link.hasAttribute("download")) return;
+        const href = link.href;
+        if (href.includes("#") && href.split("#")[0] === location.href.split("#")[0]) {
+            // A native jump can replace Forward without growing history.
+            // Keep the click only for this jump, including a later cancellation.
+            if (href !== location.href && (!link.target || link.target.toLowerCase() === "_self")) {
+                const click = fragmentClick = { event, href };
+                setTimeout(() => { if (fragmentClick === click) fragmentClick = null; }, 0);
+            }
+            return;
+        }
+        if (!link.hasAttribute("data-burin-nav") || link.matches("[target],[ping],[data-burin-reload]")) return;
+        const url = new URL(href);
         if (local(url) && visit(url) !== false) event.preventDefault();
     });
 

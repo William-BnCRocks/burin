@@ -13,7 +13,7 @@ const adapter = [
     section("function render(url,", "// pushState changes"),
     section("function synchronize(", "let sheet;"),
     section("let ids = 0;", "// Each snapshot"),
-    section("function visit(url,", 'document.addEventListener("click"'),
+    section("function visit(url,", 'document.addEventListener("submit"'),
     "({ visit, get displayed() { return displayed }, get returning() { return returning } })",
 ].join("\n");
 const wasm = await WebAssembly.compile(readFileSync(process.argv[2]));
@@ -22,13 +22,13 @@ const help = new URL("help.html", root);
 const draft = "x".repeat(4097);
 const noop = () => {};
 
-function exercise(indexed, early) {
+function exercise(indexed, early, forward = 0, marked = true) {
     const app = new WebAssembly.Instance(wasm).exports;
     const entries = (early ? ["", "#one", "#two"] : [""]).map(path =>
         ({ href: new URL(path, root).href, state: null }));
     let index = entries.length - 1;
-    let popstate, warning;
-    const moves = [];
+    let popstate, click, warning;
+    const moves = [], timers = [];
     const location = new URL(entries[index].href);
     location.reload = () => assert.fail("unexpected reload");
     const history = {
@@ -60,9 +60,34 @@ function exercise(indexed, early) {
 
     const editor = () => ({ type: "text", dataset: { burinId: "1" }, value: "" });
     let input = editor();
-    const document = { title: "Tasks", createElement: () => ({ get content() { return this.innerHTML; } }) };
+    class HTMLAnchorElement {
+        constructor(hash) {
+            this.href = new URL(hash, location).href;
+        }
+        hasAttribute(name) {
+            return name === "href" || (name === "data-burin-nav" && marked);
+        }
+        matches(selector) {
+            return selector.split(",").some(part =>
+                [...part.matchAll(/\[([\w-]+)\]/g)].every(([, name]) => this.hasAttribute(name)));
+        }
+        closest(selector) { return this.matches(selector) ? this : null; }
+    }
+    function clickFragment(hash, options = {}) {
+        const target = new HTMLAnchorElement(hash);
+        const event = { target, button: 0, defaultPrevented: false, ...options,
+            preventDefault() { assert.fail("fragment click must stay native"); } };
+        click(event);
+        return event;
+    }
+    const document = {
+        title: "Tasks",
+        createElement: () => ({ get content() { return this.innerHTML; } }),
+        addEventListener(type, listener) { if (type === "click") click = listener; },
+    };
     const runtime = runInNewContext(adapter, {
-        app, URL, root, history, location, document, session: true, innerWidth: 720,
+        app, URL, root, history, location, document, HTMLAnchorElement, session: true, innerWidth: 720,
+        setTimeout(callback) { timers.push(callback); },
         window: indexed ? { navigation: { currentEntry: { get index() { return index; } } } } : {},
         performance: { timeOrigin: 1 }, displayed: location.href, navigation: 0,
         addEventListener(type, listener) { if (type === "popstate") popstate = listener; },
@@ -109,10 +134,42 @@ function exercise(indexed, early) {
     assert.equal(document.title, "Task help");
     if (early) {
         for (const hash of ["#two", "#one", ""]) {
+            // No click below actually navigates. Back reaches an older fragment.
+            if (hash === "#one") {
+                if (early === "modified") clickFragment(hash, { ctrlKey: true });
+                if (early === "canceled") clickFragment(hash).defaultPrevented = true;
+                if (early === "expired") {
+                    clickFragment(hash);
+                    for (const callback of timers.splice(0)) callback();
+                }
+            }
             traverse(-1);
             assert.equal(location.href, root.href + hash);
+            if (!indexed && hash !== "#two") assert.equal(history.state.burinDepth, undefined);
         }
         refuse(3, indexed);
+    } else if (forward) {
+        const originalHelp = history.state.burinEntry;
+        assert.equal(runtime.visit(root), true);
+        assert.equal(runtime.visit(help), true);
+        if (forward === 2) {
+            history.pushState(null, "", "#old");
+            popstate();
+        }
+        traverse(-forward);
+        assert.equal(location.href, root.href);
+        const length = history.length;
+        const href = clickFragment("#new").target.href;
+        assert.equal(location.href, root.href);
+        // Native fragment navigation discards Forward before delivering popstate.
+        history.pushState(null, "", href);
+        popstate();
+        assert.equal(history.length, length - forward + 1);
+        assert.equal(index, 3);
+        assert.equal(location.href, root.href + "#new");
+        refuse(-2, true);
+        assert.equal(index, 1);
+        assert.equal(history.state.burinEntry, originalHelp);
     } else {
         assert.equal(runtime.visit(root), true);
         for (const hash of ["#one", "#two"]) {
@@ -129,6 +186,10 @@ function exercise(indexed, early) {
 }
 
 for (const indexed of [true, false]) {
-    exercise(indexed, true);
+    for (const early of ["modified", "canceled", "expired"]) exercise(indexed, early);
     exercise(indexed, false);
+    for (const forward of [1, 2]) {
+        exercise(indexed, false, forward);
+        exercise(indexed, false, forward, false);
+    }
 }
