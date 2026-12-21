@@ -659,7 +659,8 @@ typedef NSButton BurinAction;
 @property(nonatomic, strong) NSMutableArray<BurinStackChild *> *children;
 @property(nonatomic, strong) NSArray<BurinView *> *views;
 @property(nonatomic, strong) BurinText *editor;
-@property(nonatomic) BOOL changed;
+@property(nonatomic, weak) BurinStackChild *peer;
+@property(nonatomic) BOOL ambiguous, changed;
 #if !TARGET_OS_IOS
 @property(nonatomic, strong) NSLayoutConstraint *titleHeight, *titleWidth;
 #endif
@@ -780,8 +781,33 @@ static BOOL BurinTitleChange(BurinStackChild *old, BurinStackChild *fresh) {
 
 static void BurinRefreshTitle(BurinStackChild *child, const BurinElement *element);
 
-// Container keys only locate candidate branches. Each interactive descendant
-// must independently match its own ID, role, content, layout and resolved style.
+static void BurinVisitControls(BurinStackChild *node, void (^visit)(NSNumber *)) {
+    if (!node.key) return;
+    if (!node.children) visit(node.record[BurinIDIndex]);
+    else for (BurinStackChild *child in node.children) BurinVisitControls(child, visit);
+}
+
+// Index each control under its immediate branch. A split or merge invalidates
+// every affected pair, even if the first control stayed in the same branch.
+static void BurinPairBranches(BurinStackChild *old, BurinStackChild *fresh) {
+    NSMutableDictionary<NSNumber *, BurinStackChild *> *owners = [NSMutableDictionary dictionary];
+    for (BurinStackChild *child in old.children) {
+        BurinVisitControls(child, ^(NSNumber *identity) {
+            owners[identity] = child;
+        });
+    }
+    for (BurinStackChild *child in fresh.children) {
+        BurinVisitControls(child, ^(NSNumber *identity) {
+            BurinStackChild *owner = owners[identity];
+            if (!owner) return;
+            if (owner.peer && owner.peer != child) owner.ambiguous = YES;
+            if (child.peer && child.peer != owner) child.ambiguous = YES;
+            owner.peer = child;
+            child.peer = owner;
+        });
+    }
+}
+
 static BOOL BurinMatchStack(BurinStackChild *old, BurinStackChild *fresh, NSMutableSet *outgoing) {
     if (![old.layout isEqual:fresh.layout] ||
         (old.value && ![old.value isEqual:fresh.value])) return NO;
@@ -792,11 +818,10 @@ static BOOL BurinMatchStack(BurinStackChild *old, BurinStackChild *fresh, NSMuta
     fresh.views = old.views;
     if (old.editor) [outgoing removeObject:old.editor];
     if (!old.children) return YES;
-    NSMutableDictionary<NSNumber *, BurinStackChild *> *keyed = [NSMutableDictionary dictionary];
+    BurinPairBranches(old, fresh);
     NSCountedSet *roles = [NSCountedSet set];
     NSMutableDictionary *groups = [NSMutableDictionary dictionary];
     for (BurinStackChild *child in old.children) {
-        if (child.key) keyed[@(child.key)] = child;
         if (child.children) {
             [roles addObject:@(child.role)];
             groups[@(child.role)] = child;
@@ -807,10 +832,12 @@ static BOOL BurinMatchStack(BurinStackChild *old, BurinStackChild *fresh, NSMuta
     fresh.changed = old.children.count != fresh.children.count;
     NSUInteger i = 0;
     for (BurinStackChild *child in fresh.children) {
-        BurinStackChild *candidate = keyed[@(child.key)];
-        if (child.children && [roles countForObject:@(child.role)] == 2 && groups[@(child.role)]) {
-            // A sole form or column can gain a new first control.
-            candidate = groups[@(child.role)];
+        BurinStackChild *candidate = child.peer;
+        if (candidate) {
+            if (child.ambiguous || candidate.ambiguous || candidate.peer != child) candidate = nil;
+        } else if (child.children && [roles countForObject:@(child.role)] == 2) {
+            BurinStackChild *group = groups[@(child.role)];
+            if (!group.peer) candidate = group;
         } else if (!child.key && i < old.children.count && !old.children[i].key) {
             candidate = old.children[i];
         }

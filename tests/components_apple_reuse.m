@@ -37,10 +37,20 @@ static void Push(uint32_t role, uint32_t identity, const char *text, const char 
 
 const BurinElement *burin_ui_elements(uint32_t *count) {
     used = 0;
-    Push(BURIN_APP, 0, phase == 8 ? "Other" : "Notes", "");
+    Push(BURIN_APP, 0, phase >= 8 ? "Other" : "Notes", "");
     Push(BURIN_PAGE, 0, "List", phase >= 7 ? "/other" : "/");
     Push(BURIN_FORM, 0, "", "/save");
-    for (unsigned i = 1; i <= Rows; ++i) {
+    if (phase >= 8) {
+        Push(BURIN_COLUMN, 0, "", "");
+        if (phase == 8 && width >= 600) Push(BURIN_TEXTAREA, Field + 1, "Note", drafts[1]);
+        Push(BURIN_TEXTAREA, Field + 2, "Note", drafts[2]);
+        Push(BURIN_SUBMIT, Action + 2, "Save", "save");
+        Push(BURIN_END, 0, "", "");
+        Push(BURIN_COLUMN, 0, "", "");
+        if (phase == 9) Push(BURIN_TEXTAREA, Field + 1, "Note", drafts[1]);
+        Push(BURIN_TEXTAREA, Field + 3, "Note", drafts[3]);
+        Push(BURIN_END, 0, "", "");
+    } else for (unsigned i = 1; i <= Rows; ++i) {
         unsigned row = phase >= 3 && i <= 3 ? 4 - i : i;
         if ((row == 1 && phase == 1) || (row == 3 && width < 600)) continue;
         Push(BURIN_COLUMN, 0, "", "");
@@ -264,6 +274,52 @@ int main(void) {
         assert(other && other != rebuilt);
         Press(other);
         assert(calls == 8 && other != Find(host, [Button class], Action + 2));
+
+        Resize(host, 800);
+        Editor *leading = Find(host, [Editor class], Field + 1);
+        Editor *kept = Find(host, [Editor class], Field + 2);
+        Editor *sibling = Find(host, [Editor class], Field + 3);
+        Button *save = Find(host, [Button class], Action + 2);
+        Stack *column = (Stack *)save.superview;
+        Stack *form = (Stack *)column.superview;
+        View *second = form.arrangedSubviews[1];
+        assert(leading && kept && sibling && form.arrangedSubviews[0] == column);
+#if TARGET_OS_IOS
+        assert([kept becomeFirstResponder]);
+        kept.text = @"Across widths";
+        [kept.delegate textViewDidChange:kept];
+#else
+        assert([window makeFirstResponder:kept]);
+        kept.string = @"Across widths";
+        [kept didChangeText];
+#endif
+        kept.selectedRange = selection;
+        for (unsigned wide = 0; wide < 2; ++wide) {
+            Resize(host, wide ? 800 : 500);
+            Editor *first = Find(host, [Editor class], Field + 1);
+            assert(!leading.delegate && (wide ? first && first != leading : !first));
+            assert(form.arrangedSubviews[0] == column && form.arrangedSubviews[1] == second);
+            assert(kept == Find(host, [Editor class], Field + 2) && kept.delegate);
+            assert(sibling == Find(host, [Editor class], Field + 3) && sibling.delegate);
+            assert(save == Find(host, [Button class], Action + 2));
+            assert(NSEqualRanges(kept.selectedRange, selection));
+            assert(!strcmp(drafts[2], "Across widths"));
+#if TARGET_OS_IOS
+            assert(kept.isFirstResponder && [kept.text isEqual:@"Across widths"]);
+#else
+            assert(window.firstResponder == kept && [kept.string isEqual:@"Across widths"]);
+#endif
+        }
+        // Moving the leading editor splits one branch and merges into the other.
+        Editor *moving = Find(host, [Editor class], Field + 1);
+        Press(save);
+        assert(calls == 9 && !moving.delegate && !kept.delegate && !sibling.delegate);
+        assert(form.arrangedSubviews.count == 2);
+        assert(![form.arrangedSubviews containsObject:column]);
+        assert(![form.arrangedSubviews containsObject:second]);
+        assert(Find(form.arrangedSubviews[0], [Editor class], Field + 2));
+        assert(Find(form.arrangedSubviews[1], [Editor class], Field + 1));
+        assert(Find(form.arrangedSubviews[1], [Editor class], Field + 3));
         puts("Apple mounted control reuse passed");
     }
     return 0;
