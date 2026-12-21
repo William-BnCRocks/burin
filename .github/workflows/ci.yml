@@ -72,14 +72,23 @@ jobs:
           version: 0.17.1
       - name: Check the demo index and local example links
         run: python3 tests/demo_index.py
-      - name: Reject platform-specific UI forks and closed component palettes
-        run: python3 tests/component_contract.py
       - name: Verify private simulator timeouts and cleanup with simulated failures
         run: bash tests/ios_runtime_cleanup.sh
       - name: Check Android image runtime device selection and cleanup
         run: python3 -I -B tests/android_image_runtime/test_offline.py
-      - name: Run full audit suite
+      - name: Check indexed Zig/ZON blobs and regular untracked sources, including hidden directories
+        shell: bash
+        run: |
+          git config core.hooksPath .githooks
+          git hook run pre-commit -- --tracked
+          git ls-files -z --others --exclude-standard -- '*.zig' '*.zon' |
+            while IFS= read -r -d '' path; do
+              if [[ -f "$path" && ! -L "$path" ]]; then zig fmt --check "./$path"; fi
+            done
+      - name: Run full audit suite (hook fixtures, component contract, consumer smoke)
         run: zig build audit -j2 --summary all
+      - name: Verify app selection and reject wrong screens, routes and action digests
+        run: zig build test-screens-control -Dsluice=false -j2 --summary all
       - name: Exercise native Wasm replacement with a pinned Wasmtime C API
         run: |
           wheel="$RUNNER_TEMP/wasmtime.whl"
@@ -104,6 +113,7 @@ jobs:
           zig-out/bin/burin-author layers
           python3 examples/authoring/trial.py
       - name: Exercise GTK controls against the Zig application
+        id: gtk-components
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libgtk-3-dev xvfb xauth fonts-dejavu-core at-spi2-core dbus-daemon
@@ -176,12 +186,6 @@ jobs:
           CHROME="$(command -v google-chrome)" python tests/component_commands.py
           zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
           CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
-      - name: Run hostile consumer smoke tests (1MB stack)
-        working-directory: examples/consumer_smoke
-        run: zig build test --summary all
-      - name: Run hostile consumer smoke binary (1MB stack)
-        working-directory: examples/consumer_smoke
-        run: zig build run --summary all
       - name: Run clean downstream Burin + Sluice build from empty package cache
         working-directory: examples/burin_sluice_smoke
         run: |
@@ -289,6 +293,7 @@ jobs:
       - name: Exercise native Etch v2 WebSocket delivery
         run: zig build test-etch-v2-host -j2
       - name: Exercise Win32 controls against the Zig application
+        id: win32-components
         shell: pwsh
         run: |
           zig build components -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2

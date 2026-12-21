@@ -28,7 +28,7 @@ const tablet: burin.ViewportMetrics = .{
     .scale_factor = 2,
     .safe_area = .{ .top = 24, .bottom = 20 },
 };
-const profiles = blk: {
+pub const profiles = blk: {
     var keyboard = phone;
     keyboard.keyboard_inset = 336;
     break :blk [_]Profile{

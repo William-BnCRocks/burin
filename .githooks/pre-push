@@ -1,60 +1,229 @@
 #!/bin/sh
 set -eu
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+# Local replacement refs do not change the objects sent by a push.
+export GIT_NO_REPLACE_OBJECTS=1
 
-# 1. Reject tracked build cache or vendored package directories.
-bad_tracked="$(git ls-files -- .zig-cache zig-out zig-pkg | head -n 1 || true)"
-if [ -n "$bad_tracked" ]; then
-  echo "pre-push: tracked cache/package artifact found: $bad_tracked" >&2
-  exit 1
-fi
-
-# 2. Verify Zig formatting on committed snapshots being pushed, full audit suite, and freestanding WASM build.
 zig_bin="${ZIG_BIN:-zig}"
 if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
   exit 1
 fi
+zig_bin="$(command -v "$zig_bin")"
+case "$zig_bin" in
+  /*) ;;
+  *) zig_bin="$PWD/$zig_bin" ;;
+esac
 
-zero_oid="0000000000000000000000000000000000000000"
-targets=""
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+case "${TMPDIR:-}" in
+  ""|/*) ;;
+  *) export TMPDIR="$PWD/$TMPDIR" ;;
+esac
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/burin-pre-push.XXXXXXXX")"
+tmp="$(cd "$tmp" && pwd -P)"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM
+
+# 1. Collect the commits being pushed; ref deletions push nothing.
+: >"$tmp/tips"
 if [ ! -t 0 ]; then
   while read -r local_ref local_sha remote_ref remote_sha; do
     [ -z "${local_sha:-}" ] && continue
-    [ "$local_sha" = "$zero_oid" ] && continue
-    targets="$targets $local_sha:$remote_sha"
+    case "$local_sha" in
+      *[!0]*) ;;
+      *) continue ;;
+    esac
+    git rev-parse --verify --quiet "$local_sha^{commit}" >>"$tmp/tips" || {
+      echo "pre-push: $local_ref does not name a commit" >&2
+      exit 1
+    }
   done
+else
+  git rev-parse --verify HEAD >"$tmp/tips"
 fi
-if [ -z "$targets" ]; then
-  targets="HEAD:$zero_oid"
-fi
+[ -s "$tmp/tips" ] || exit 0
+sort -u "$tmp/tips" >"$tmp/commits"
 
-for pair in $targets; do
-  local_sha="${pair%%:*}"
-  remote_sha="${pair#*:}"
-  if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_oid" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
-    base_ref="$remote_sha"
-  else
-    base_ref="$(git merge-base "$local_sha" origin/main 2>/dev/null || echo "$local_sha")"
+# 2. Check every pushed snapshot: no tracked caches at any depth, and every Zig/ZON blob is zig fmt clean.
+# Names are read NUL-separated; a newline or \001 inside a name would split it, so reject those.
+tab="$(printf '\t')"
+failed=0
+while IFS= read -r commit; do
+  git -c core.quotePath=false ls-tree -rt -z --full-tree "$commit" >"$tmp/tree"
+  tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/names"
+  if grep -q "$(printf '\001')" "$tmp/names"; then
+    echo "pre-push: $commit tracks a path containing a newline or control byte" >&2
+    failed=1
+    continue
   fi
-  git -c core.quotePath=false diff --name-only -z --diff-filter=ACMR "$base_ref" "$local_sha" -- '*.zig' \
-    | while IFS= read -r -d '' zf; do
-        [ -z "$zf" ] && continue
-        git cat-file blob "$local_sha:$zf" | "$zig_bin" fmt --stdin --check >/dev/null
-      done
-done
+  while IFS= read -r entry; do
+    [ "${entry%% *}" != 040000 ] || continue
+    path="${entry#*"$tab"}"
+    case "/$path/" in
+      *//* | */./* | */../*)
+        echo "pre-push: unsafe tree path $path" >&2
+        failed=1
+        continue
+        ;;
+    esac
+    case "$path" in
+      .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
+        echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
+        failed=1
+        continue
+        ;;
+      *.zig) zon_flag= ;;
+      *.zon) zon_flag=--zon ;;
+      *) continue ;;
+    esac
+    case "${entry%% *}" in
+      100644|100755) ;;
+      *) continue ;;
+    esac
+    meta="${entry%%"$tab"*}"
+    if ! git cat-file blob "${meta##* }" >"$tmp/blob"; then
+      echo "pre-push: cannot read $commit:$path" >&2
+      failed=1
+      continue
+    fi
+    if ! "$zig_bin" fmt --stdin --check $zon_flag <"$tmp/blob" >/dev/null; then
+      echo "pre-push: not zig fmt clean in $commit: $path" >&2
+      failed=1
+    fi
+  done <"$tmp/names"
+done <"$tmp/commits"
+[ "$failed" -eq 0 ] || exit 1
 
-if [ -f "build.zig" ]; then
-  "$zig_bin" build audit -j2 --summary all
-  "$zig_bin" build wasm
-fi
+# 3. Approve the entire batch before executing any snapshot code.
+# Keep scope/value pairs intact even if a config value contains a newline.
+git config -z --show-scope --get-all hooks.trustedCommit >"$tmp/config" || [ "$?" -eq 1 ]
+tr '\n\000' '?\n' <"$tmp/config" |
+  awk 'NR % 2 { scope = $0; next } scope == "command" { print }' >"$tmp/trusted"
+head_tree=$(git rev-parse --verify --quiet 'HEAD^{tree}' || true)
+while IFS= read -r commit; do
+  tree=$(git rev-parse --verify "$commit^{tree}")
+  if [ "$tree" != "$head_tree" ] && ! grep -Fxq "$commit" "$tmp/trusted"; then
+    echo "pre-push: untrusted commit $commit differs from HEAD. Review and check it out or use" >&2
+    echo "  git -c hooks.trustedCommit=$commit push ... (repeat -c for each reviewed commit)" >&2
+    failed=1
+  fi
+done <"$tmp/commits"
+[ "$failed" -eq 0 ] || exit 1
 
-# 3. Run cross-layer Zig <-> WASM <-> JS contract & parity test when present.
-if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
-  node tests/web_parity.mjs
-fi
-if [ -f "tests/web_adversary.mjs" ] && command -v node >/dev/null 2>&1; then
-  node tests/web_adversary.mjs
-fi
+# 4. Build checks for each pushed commit, always on a private snapshot of exactly that commit:
+# untracked, ignored, sparse or assume-unchanged files in the checkout can never leak in.
+# Blobs are written raw from the object store, so no attributes, filters, ident, eol
+# conversion or export rules apply, and the user's worktree, index and refs stay untouched.
+# A persistent cache in the git directory keeps repeat pushes incremental.
+cache="$(git rev-parse --path-format=absolute --git-common-dir)/burin-pre-push-cache"
+node_script() {
+  if [ -L tests ] || [ -L "$1" ] || [ ! -f "$1" ]; then
+    echo "pre-push: skipping $1 (missing or not a regular file)" >&2
+  elif ! command -v node >/dev/null 2>&1; then
+    echo "pre-push: skipping $1 (node not found)" >&2
+  else
+    return 0
+  fi
+  return 1
+}
+
+verify() (
+  cd "$1"
+  GIT_CEILING_DIRECTORIES="$(dirname "$1")"
+  export GIT_CEILING_DIRECTORIES
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_QUARANTINE_PATH
+  if [ -L build.zig ] || [ ! -f build.zig ]; then
+    echo "pre-push: audit requires a regular build.zig" >&2
+    exit 1
+  fi
+  # Audit already runs parity against its Wasm artifact. Check the script
+  # before handing it to the build graph and never run it a second time.
+  set --
+  if ! node_script tests/web_parity.mjs; then
+    if [ -L tests ] || ! command -v node >/dev/null 2>&1; then
+      set -- -Dweb-tests=false
+    else
+      # Keep the other Node checks when just the parity script is absent.
+      set -- -Dweb-parity=false
+    fi
+  fi
+  "$zig_bin" build audit -j2 --summary all --cache-dir "$cache" "$@"
+  "$zig_bin" build wasm -j2 --cache-dir "$cache"
+  if node_script tests/web_adversary.mjs; then node tests/web_adversary.mjs; fi
+)
+
+require_empty_leaf() {
+  if [ -L "$1" ] || [ -e "$1" ]; then
+    echo "pre-push: conflicting snapshot path $2" >&2
+    exit 1
+  fi
+}
+
+snapshot() ( # commit dir
+  umask 022
+  git -c core.quotePath=false ls-tree -rt -z --full-tree "$1" >"$tmp/tree"
+  tr '\n\001\000' '\001\001\n' <"$tmp/tree" >"$tmp/entries"
+  # Reserve every leaf before installing links. Git lists parents first.
+  : >"$tmp/links"
+  while IFS= read -r entry; do
+    meta="${entry%%"$tab"*}"
+    path="${entry#*"$tab"}"
+    mode="${meta%% *}"
+    oid="${meta##* }"
+    dest="$2/$path"
+    case "/$path/" in
+      *//* | */./* | */../*)
+        echo "pre-push: unsafe tree path $path" >&2
+        exit 1
+        ;;
+    esac
+    require_empty_leaf "$dest" "$path"
+    case "$mode" in
+      040000 | 160000) mkdir "$dest" ;;
+      100644 | 100755)
+        if ! git cat-file blob "$oid" >"$dest"; then
+          echo "pre-push: cannot write snapshot file $path" >&2
+          exit 1
+        fi
+        [ "$mode" = 100644 ] || chmod 755 "$dest"
+        ;;
+      120000)
+        : >"$dest"
+        printf '%s\n' "$entry" >>"$tmp/links"
+        ;;
+      *)
+        echo "pre-push: unsupported tree entry $mode $path" >&2
+        exit 1
+        ;;
+    esac
+  done <"$tmp/entries"
+
+  # Replace only the reserved placeholders with links.
+  while IFS= read -r entry; do
+    meta="${entry%%"$tab"*}"
+    path="${entry#*"$tab"}"
+    dest="$2/$path"
+    rm "$dest"
+    # Preserve trailing newlines in the target through command substitution.
+    if ! target="$(git cat-file blob "${meta##* }" && printf .)"; then
+      echo "pre-push: cannot read symlink target for $path" >&2
+      exit 1
+    fi
+    if ! ln -s -- "${target%.}" "$dest"; then
+      echo "pre-push: cannot create symlink $path in the snapshot" >&2
+      exit 1
+    fi
+  done <"$tmp/links"
+)
+
+while IFS= read -r commit; do
+  rm -rf "$tmp/checkout"
+  mkdir "$tmp/checkout"
+  snapshot "$commit" "$tmp/checkout"
+  verify "$tmp/checkout" </dev/null
+  rm -rf "$tmp/checkout"
+done <"$tmp/commits"
