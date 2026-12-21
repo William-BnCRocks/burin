@@ -61,9 +61,11 @@ static void check(GtkWidget *root, int width, unsigned expected) {
     g_assert_cmpint(!!control(root, 3), ==, width >= 900);
     GtkWidget *option = control(root, 5);
     g_assert_cmpint(!!option, ==, width >= 600 && width < 900);
-    if (option)
-        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(option)), ==,
-                        compact ? "Compact: [x]" : "Compact: [ ]");
+    if (option) {
+        g_assert_true(GTK_IS_CHECK_BUTTON(option));
+        g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(option)), ==, "Compact");
+        g_assert_cmpint(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(option)), ==, compact);
+    }
     // Commands, Draft and Save stay mounted in every band.
     g_assert_cmpuint(controls(root), ==, 3u + 2u * (width >= 600));
     g_assert_true(GTK_IS_BUTTON(control(root, 4)));
@@ -243,19 +245,22 @@ int main(int argc, char **argv) {
     expect_message(view, hidden);
     check(root, 700, 8);
     g_assert_null(control(root, 3));
-    gtk_button_clicked(GTK_BUTTON(control(root, 5)));
+    // Native toggles commit in place without projecting the tree again.
+    GtkWidget *toggle = control(root, 5);
+    gtk_button_clicked(GTK_BUTTON(toggle));
     compact = TRUE;
-    check(root, 700, 9);
+    check(root, 700, 8);
+    g_assert_true(toggle == control(root, 5));
     gtk_widget_grab_focus(control(root, 5));
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
     compact = FALSE;
-    check(root, 700, 10);
+    check(root, 700, 8);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == control(root, 5));
     expect_message(view, hidden);
     gtk_button_clicked(GTK_BUTTON(control(root, 4)));
     g_assert_cmpint(submitted, ==, before);
     // Returning restores the draft and its refusal until it is corrected.
-    check(root, 900, 11);
+    check(root, 900, 9);
     expect_text(control(root, 3), "note\nlocal");
     g_assert_cmpuint(view->rejected, ==, 1);
     g_assert_cmpuint(g_hash_table_size(view->refused), ==, 0);
@@ -266,14 +271,14 @@ int main(int argc, char **argv) {
     g_assert_cmpuint(view->rejected, ==, 0);
     g_assert_false(gtk_widget_get_visible(view->message));
     submit(root, "workspace=main&draft=draft&note=note&action=save");
-    check(root, 599, 12);
+    check(root, 599, 10);
     g_assert_false(gtk_widget_get_visible(view->message));
     // A rejected multiline edit must remain editable without entering the model.
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "a\nb", -1);
     gtk_widget_grab_focus(editor);
     uint32_t seed = 17;
     int previous = 599;
-    unsigned expected = 12;
+    unsigned expected = 10;
     for (int i = 0; i < 24; ++i) {
         seed = seed * 1664525u + 1013904223u;
         int width = 500 + (int)(seed % 500);
@@ -296,18 +301,18 @@ int main(int argc, char **argv) {
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
     check(root, 700, expected);
     g_assert_true(editor == gtk_window_get_focus(GTK_WINDOW(window)));
-    // A remounted checkbox must accept the next shortcut without refocusing.
+    // The checkbox must accept the next shortcut without refocusing.
     gtk_widget_grab_focus(control(root, 5));
     for (int i = 0; i < 2; ++i) {
         key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
         compact = !compact;
-        check(root, 700, ++expected);
+        check(root, 700, expected);
         g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == control(root, 5));
     }
     submit(root, "workspace=main&draft=draft&note=note&action=save");
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
     compact = TRUE;
-    check(root, 700, ++expected);
+    check(root, 700, expected);
     submit(root, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(root, 900, ++expected);
     gtk_widget_grab_focus(launcher);
@@ -344,7 +349,7 @@ int main(int argc, char **argv) {
     }
     key(GTK_WINDOW(window), GDK_KEY_Return, 0);
     compact = FALSE;
-    check(root, 600, ++expected);
+    check(root, 600, expected);
     g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 0);
     g_assert_true(launcher == gtk_window_get_focus(GTK_WINDOW(window)));
     expect_text(editor, "draft");

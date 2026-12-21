@@ -176,13 +176,25 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .textarea => |f| try emit(.textarea, f.id, f.label, state.fieldValue(n), style),
             // Existing platform adapters can project these controls without new ABI tags.
             .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, if (routing and f.kind == .password) "" else state.fieldValue(n), style),
-            .disclosure => |d| {
+            // Anonymous disclosures stay expanded. An identified summary
+            // projects as a button whose value is "open" or empty, and its
+            // children follow only while it is open.
+            .disclosure => |d| if (d.id == 0) {
                 try emitStyled(.title, .disclosure, 0, &.{d.summary}, "", style);
                 try walk(d.children);
+            } else {
+                const open = state.isOpen(d);
+                try emitStyled(.submit, .disclosure, d.id, &.{d.summary}, if (open) "open" else "", style);
+                if (open) try walk(d.children);
             },
             inline .alert, .status => |s, tag| try emitStyled(.text, @field(ui.Role, @tagName(tag)), 0, &.{s}, "", style),
             inline .checkbox, .select => |f, tag| {
                 const v = state.fieldValue(n);
+                if (!measuring) {
+                    if (choice_count == choices.len) return error.Capacity;
+                    choices[choice_count] = n;
+                    choice_count += 1;
+                }
                 const choice = if (tag == .checkbox) (if (v.len == 0) "[ ]" else "[x]") else blk: {
                     for (f.options) |o| if (std.mem.eql(u8, o.value, v)) break :blk o.label;
                     break :blk "";
@@ -225,6 +237,7 @@ fn build(application: ui.App) !void {
 fn project(application: ui.App) error{Capacity}!void {
     used = 0;
     pos = 0;
+    if (!measuring) choice_count = 0;
     try emit(.app, 0, application.name, "", .{});
     if (application.show_name) try emit(.text, 0, application.name, "", .{});
     if (application.navigation.len > 0) {
@@ -251,7 +264,8 @@ fn changed(nodes: []const ui.Node, old: ?f32, width: f32) bool {
         const n = content orelse continue;
         const children = switch (n) {
             .column, .row, .card, .list, .list_row => |nodes_in_group| nodes_in_group,
-            inline .fragment, .disclosure, .form => |v| v.children,
+            .disclosure => |d| if (d.id == 0 or state.isOpen(d)) d.children else continue,
+            inline .fragment, .form => |v| v.children,
             else => continue,
         };
         if (changed(children, old, width)) return true;
@@ -285,6 +299,7 @@ fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     const dirty = changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width);
     if (dirty or old == null or fittedBytes() == null) try fits(application, width);
     command_host.current.resize(application, &state, width);
+    if (dirty) choice_count = 0;
     return @intFromBool(dirty);
 }
 fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
@@ -314,6 +329,7 @@ fn routes(application: ui.App, page: usize, width: ?f32) error{Capacity}!void {
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
     build(app) catch {
+        choice_count = 0;
         used = 0;
         pos = 0;
         return null;
@@ -321,6 +337,89 @@ export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = @intCast(used);
     return &items;
 }
+// Cache only immutable declarations from the mounted projection. Validation
+// bounds all fields together, and measurement must never replace this index.
+var choices: [ui.max_fields]ui.Node = undefined;
+var choice_count: usize = 0;
+fn choiceNode(id: u32) ?ui.Node {
+    for (choices[0..choice_count]) |node| switch (node) {
+        inline .select, .checkbox => |f| if (f.id == id) return node,
+        else => unreachable,
+    };
+    return null;
+}
+
+const Choice = extern struct {
+    kind: u32,
+    checked: u32,
+    selected: u32,
+    count: u32,
+    label: ?[*]const u8,
+    label_len: usize,
+};
+
+export fn burin_ui_disclosure_state(id: u32) c_int {
+    return disclosureState(app, id);
+}
+
+fn disclosureState(application: ui.App, id: u32) c_int {
+    return @intFromBool(state.disclosureOpen(application, id) orelse return -1);
+}
+
+export fn burin_ui_choice(id: u32, output: ?*Choice) c_int {
+    const out = output orelse return 0;
+    out.* = std.mem.zeroes(Choice);
+    const node = choiceNode(id) orelse return 0;
+    const value = state.fieldValue(node);
+    out.selected = std.math.maxInt(u32);
+    const label = switch (node) {
+        .checkbox => |f| blk: {
+            out.kind = 1;
+            out.checked = @intFromBool(value.len != 0);
+            break :blk f.label;
+        },
+        .select => |f| blk: {
+            out.kind = 2;
+            out.count = @intCast(f.options.len);
+            for (f.options, 0..) |option, i| {
+                if (std.mem.eql(u8, option.value, value)) {
+                    out.selected = @intCast(i);
+                    break;
+                }
+            }
+            break :blk f.label;
+        },
+        else => unreachable,
+    };
+    out.label = label.ptr;
+    out.label_len = label.len;
+    return 1;
+}
+
+fn choiceOption(id: u32, index: u32) ?ui.Option {
+    const node = choiceNode(id) orelse return null;
+    if (node != .select or index >= node.select.options.len) return null;
+    return node.select.options[index];
+}
+
+export fn burin_ui_option_label(id: u32, index: u32, length: ?*usize) ?[*]const u8 {
+    const len = length orelse return null;
+    len.* = 0;
+    const option = choiceOption(id, index) orelse return null;
+    len.* = option.label.len;
+    return option.label.ptr;
+}
+
+export fn burin_ui_select(id: u32, index: u32) c_int {
+    return selectOption(app, id, index);
+}
+
+fn selectOption(application: ui.App, id: u32, index: u32) c_int {
+    const option = choiceOption(id, index) orelse return 0;
+    changeField(application, id, option.value) catch return 0;
+    return 1;
+}
+
 export fn burin_ui_password(id: u32) c_int {
     return @intFromBool(state.isPassword(app, id));
 }
@@ -421,6 +520,13 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
         try changeField(application, id, null);
         return 1;
     }
+    if (state.disclosureOpen(application, id) != null) {
+        try changeField(application, id, null);
+        choice_count = 0;
+        // Commands read identified disclosure state, never host reports.
+        command_host.current.sync(application, &state);
+        return 1;
+    }
     // A page that cannot project at the current width is refused like a
     // width, so that width keeps fitting the page it reports for.
     const resized = if (width) |w| std.math.isFinite(w) and w > 0 else false;
@@ -428,6 +534,7 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
     switch (try state.activate(application, id)) {
         .none => return 0,
         .navigate => {
+            choice_count = 0;
             if (resized) command_host.current.resize(application, &state, width);
             return 1;
         },
@@ -488,6 +595,7 @@ export fn burin_ui_body() [*:0]const u8 {
     return @ptrCast(&body);
 }
 export fn burin_ui_reset() void {
+    choice_count = 0;
     command_host.reset();
     state = .{};
     projection_fit = null;
@@ -1025,6 +1133,10 @@ test "choice activation rolls back a label that exceeds the remaining pool" {
     try t.expectEqual(strings.len, pos);
     try t.expectEqual(0, try activate(example, 2));
     try t.expectEqual(-3, activationResult(example, 1));
+    try t.expectEqual(0, selectOption(example, 1, 2));
+    var choice: Choice = undefined;
+    try t.expectEqual(1, burin_ui_choice(1, &choice));
+    try t.expectEqual(0, choice.selected);
     try t.expectEqual(2, state.focus);
     try t.expectEqual(null, state.edited(1));
     try t.expectEqualStrings("Pick: A", std.mem.span((try Oversized.projected(1)).text));
@@ -1596,4 +1708,249 @@ test "palette query names projected palette buttons by ID without side effects" 
     try t.expectEqual(1, q(example, 0, 0));
     try t.expectEqual(1, q(example, 13, 0));
     try t.expectEqual(0, q(example, 17, 4));
+}
+
+test "identified disclosures project a toggle and gate children, commands and edits" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Disclose", .commands = &.{.{ .id = 1, .title = "Note", .action = .{ .activate = 5 } }}, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 3, .summary = "More", .children = &.{
+                .{ .input = .{ .id = 4, .name = "note", .label = "Note", .value = "kept" } },
+                .{ .checkbox = .{ .id = 5, .name = "flag", .label = "Flag" } },
+            } } },
+            .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .text = "Shown" }} } },
+            .{ .submit = .{ .id = 6, .label = "Save", .name = "do", .value = "save" } },
+        } } },
+    } }} };
+    const Seen = struct {
+        fn find(id: u32) ?Element {
+            for (items[0..used]) |item| if (item.id == id) return item;
+            return null;
+        }
+    };
+    _ = setViewportWidth(example, 600);
+    try build(example);
+    const summary = Seen.find(3).?;
+    try t.expectEqual(ui.Role.submit, summary.role);
+    try t.expectEqualStrings("More", std.mem.span(summary.text));
+    try t.expectEqualStrings("", std.mem.span(summary.value));
+    try t.expect(Seen.find(4) == null and Seen.find(5) == null);
+    // Anonymous summaries stay titles with their children expanded.
+    var legacy = false;
+    for (items[0..used], 0..) |item, i| if (item.role == .title and std.mem.eql(u8, std.mem.span(item.text), "Legacy")) {
+        legacy = std.mem.eql(u8, std.mem.span(items[i + 1].text), "Shown");
+    };
+    try t.expect(legacy);
+    const c = &command_host.current;
+    const Palette = struct {
+        fn enabled(application: ui.App) !u32 {
+            if (command_host.current.event(application, &state, 1, 0, "") != 1) return error.PaletteClosed;
+            defer _ = command_host.current.event(application, &state, 4, 0, "");
+            return command_host.current.get(application, 4, 0);
+        }
+    };
+    try t.expectEqual(0, try Palette.enabled(example));
+    try t.expectEqual(0, edit(example, 4, "x", 1));
+    try t.expectError(error.UnknownControl, activate(example, 5));
+
+    try t.expectEqual(1, try activate(example, 3));
+    try build(example);
+    try t.expectEqualStrings("open", std.mem.span(Seen.find(3).?.value));
+    var choice: Choice = undefined;
+    try t.expectEqual(1, burin_ui_choice(5, &choice));
+    try t.expectEqual(0, choice.checked);
+    try t.expectEqualStrings("kept", std.mem.span(Seen.find(4).?.value));
+    try t.expectEqual(3, state.focus);
+    try t.expectEqual(1, try Palette.enabled(example));
+    try t.expectEqual(1, edit(example, 4, "draft", 5));
+    try t.expectEqual(1, try activate(example, 5));
+    // Closing keeps edits, which the form still submits.
+    try t.expectEqual(1, try activate(example, 3));
+    try t.expectEqual(0, burin_ui_choice(5, &choice));
+    try t.expectEqual(0, try Palette.enabled(example));
+    try build(example);
+    try t.expect(Seen.find(4) == null);
+    const count = used;
+    try build(example);
+    try t.expectEqual(count, used);
+    try t.expectEqual(3, try activate(example, 6));
+    try t.expectEqualStrings("note=draft&flag=on&do=save", std.mem.span(burin_ui_body()));
+    // A resize keeps the hidden report for the closed target.
+    try t.expectEqual(0, setViewportWidth(example, 700));
+    try t.expectEqual(0, try Palette.enabled(example));
+    try t.expectEqual(0, c.activation);
+}
+
+test "one nested form drives script-free HTML, widget choices and canvas actions" {
+    const t = std.testing;
+    const burin = @import("burin");
+    const src = "/tests/fixtures/dot.png";
+    const example: ui.App = .{ .name = "Settings", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                .{ .disclosure = .{ .id = 2, .summary = "Display", .children = &.{
+                    .{ .checkbox = .{ .id = 3, .name = "grid", .label = "Show grid" } },
+                    .{ .select = .{ .id = 4, .name = "size", .label = "Grid size", .options = &.{
+                        .{ .value = "s", .label = "Small" },
+                        .{ .value = "l", .label = "Large" },
+                    } } },
+                    .{ .link = .{ .id = 5, .label = "Help", .path = "/" } },
+                    .{ .image = .{ .src = src, .alt = "Blue dot" } },
+                } } },
+            } } },
+        } } },
+    } }} };
+    try ui.validate(example);
+    burin_ui_reset();
+    defer burin_ui_reset();
+
+    var html: [8192]u8 = undefined;
+    var out = std.Io.Writer.fixed(&html);
+    try ui.web.documentWithOptions(example, &state, &out, .{ .navigation = false });
+    try t.expect(std.mem.find(u8, out.buffered(), "<script") == null);
+    for ([_]Text{
+        "<details><summary data-burin-id=\"1\">More</summary><details><summary data-burin-id=\"2\">Display</summary>",
+        "<input type=\"checkbox\" data-burin-id=\"3\" name=\"grid\" value=\"on\">Show grid</label>",
+        "Grid size<select data-burin-id=\"4\" name=\"size\">",
+        "<option value=\"l\">Large</option>",
+        "<a href=\"/\" data-burin-id=\"5\">Help</a>",
+        "<img data-burin-fit=\"contain\" src=\"" ++ src ++ "\" alt=\"Blue dot\"></details></details>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    // This exact 1x1 RGBA PNG has one stored DEFLATE block and filter None.
+    // Check the entire file before taking its literal pixel from the scanline.
+    var bytes: [74]u8 = undefined;
+    const png = try std.Io.Dir.cwd().readFile(t.io, src[1..], &bytes);
+    try t.expectEqual(73, png.len);
+    try t.expectEqual(0x962bc134, std.hash.Crc32.hash(png));
+    const images = try t.allocator.create(burin.image_atlas.ImageAtlas);
+    defer t.allocator.destroy(images);
+    images.* = .{};
+    const assets = [_]ui.draw.ImageAsset{.{ .src = src, .entry = (try images.uploadRgba(1, 1, png[49..53])).* }};
+    const glyphs = try t.allocator.create(burin.atlas.GlyphAtlas);
+    defer t.allocator.destroy(glyphs);
+    glyphs.initInPlace();
+    const vp = try burin.ViewportMetrics.desktop(600, 800, 1);
+    var buf: [512]burin.instance.Instance = undefined;
+    var actions = burin.a11y.ActionSurface.init(1);
+    var choice: Choice = undefined;
+    const Stage = enum { closed, outer_open, both_open, edited, reclosed };
+    for ([_]Stage{ .closed, .outer_open, .both_open, .edited, .reclosed }) |step| {
+        try build(example);
+        var b = burin.kit.DrawBuilder.init(&buf, &burin.theme.LIGHT, glyphs);
+        _ = try ui.draw.drawWithImages(example, &state, vp, &b, &actions, null, &assets);
+        const visible = step == .both_open or step == .edited;
+        const outer_open = step == .outer_open or visible;
+        try t.expectEqual(outer_open, actions.findById(1).?.checked);
+        if (outer_open) {
+            try t.expectEqual(visible, actions.findById(2).?.checked);
+        } else {
+            try t.expect(actions.findById(2) == null);
+            try t.expectError(error.UnknownControl, activate(example, 2));
+        }
+        var quads: usize = 0;
+        for (b.slice()) |inst| {
+            if (inst.kind == @backingInt(burin.instance.Kind.image)) quads += 1;
+        }
+        try t.expectEqual(@intFromBool(visible), quads);
+        // The C widget stream offers a text description only.
+        var description = false;
+        var help = false;
+        for (items[0..used]) |item| {
+            if (item.role == .link and item.id == 5) help = std.mem.eql(u8, std.mem.span(item.text), "Help");
+            if (item.role == .text and std.mem.eql(u8, std.mem.span(item.text), "Blue dot")) description = true;
+            if (!visible) try t.expect(item.id < 3);
+        }
+        try t.expectEqual(visible, description);
+        try t.expectEqual(visible, help);
+        if (!visible) {
+            for ([_]u32{ 3, 4, 5 }) |id| {
+                try t.expect(actions.findById(id) == null);
+                try t.expectError(error.UnknownControl, activate(example, id));
+            }
+            try t.expectEqual(0, burin_ui_choice(3, &choice));
+            try t.expectEqual(0, selectOption(example, 4, 1));
+        } else {
+            for ([_]Text{ "Show grid", "Grid size", "Help" }, 3..) |label, id| {
+                const canvas_label = if (id == 4)
+                    (if (step == .edited) "Grid size: Large" else "Grid size: Small")
+                else
+                    label;
+                try t.expectEqualStrings(canvas_label, actions.findById(@intCast(id)).?.labelSlice());
+                if (id == 5) continue;
+                try t.expectEqual(1, burin_ui_choice(@intCast(id), &choice));
+                try t.expectEqualStrings(label, choice.label.?[0..choice.label_len]);
+                try t.expectEqual(@intFromBool(step == .edited), if (id == 3) choice.checked else choice.selected);
+            }
+            var len: usize = undefined;
+            const label = burin_ui_option_label(4, 1, &len).?;
+            try t.expectEqualStrings("Large", label[0..len]);
+            try t.expect(actions.findById(4).?.capabilities_mask & burin.a11y.ActionItem.CAP_SELECT != 0);
+            try t.expectEqual(step == .edited, actions.findById(3).?.checked);
+        }
+        switch (step) {
+            .closed => try t.expectEqual(1, try activate(example, 1)),
+            .edited => {
+                out = std.Io.Writer.fixed(&html);
+                try ui.web.documentWithOptions(example, &state, &out, .{ .navigation = false });
+                for ([_]Text{
+                    "<details open><summary data-burin-id=\"2\">Display</summary>",
+                    " checked>Show grid</label>",
+                    "<option value=\"l\" selected>Large</option>",
+                }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+                try t.expectEqual(1, try activate(example, 1));
+            },
+            .outer_open => try t.expectEqual(1, try activate(example, 2)),
+            .both_open => {
+                try t.expectEqual(1, try activate(example, 3));
+                try t.expectEqual(1, selectOption(example, 4, 1));
+            },
+            .reclosed => {},
+        }
+    }
+}
+
+test "disclosure state distinguishes matching submits and follows current projection" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Details", .pages = &.{
+        .{ .path = "/", .title = "Home", .children = &.{
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                    ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                        .{ .disclosure = .{ .id = 2, .summary = "More", .open = true, .children = &.{} } },
+                    } }),
+                } } },
+                .{ .submit = .{ .id = 3, .label = "More", .name = "action", .value = "open" } },
+                .{ .submit = .{ .id = 4, .label = "More", .name = "action", .value = "" } },
+            } } },
+            .{ .link = .{ .id = 5, .label = "Next", .path = "/next" } },
+        } },
+        .{ .path = "/next", .title = "Next", .children = &.{} },
+    }, .panel = &.{.{ .disclosure = .{ .summary = "Legacy", .children = &.{
+        .{ .disclosure = .{ .id = 6, .summary = "Panel", .open = true, .children = &.{} } },
+    } } }} };
+    try ui.validate(example);
+    _ = try resize(example, 600);
+    try build(example);
+    try t.expectEqual(-1, burin_ui_disclosure_state(0));
+    for ([_]u32{ 0, 2, 3, 4, 5, 99 }) |id| try t.expectEqual(-1, disclosureState(example, id));
+    try t.expectEqual(0, disclosureState(example, 1));
+    try t.expectEqual(1, try activate(example, 1));
+    try t.expectEqual(1, disclosureState(example, 1));
+    try t.expectEqual(1, disclosureState(example, 2));
+    try t.expectEqual(-1, disclosureState(example, 3));
+    try t.expectEqual(1, try resize(example, 599));
+    try t.expectEqual(-1, disclosureState(example, 2));
+    try t.expectEqual(1, try resize(example, 600));
+    try t.expectEqual(1, try activate(example, 2));
+    try t.expectEqual(0, disclosureState(example, 2));
+    try t.expectEqual(1, try activate(example, 1));
+    try t.expectEqual(-1, disclosureState(example, 2));
+    try t.expectEqual(1, try activate(example, 5));
+    try t.expectEqual(-1, disclosureState(example, 1));
+    try t.expectEqual(1, disclosureState(example, 6));
 }

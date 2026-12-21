@@ -38,6 +38,8 @@ pub const Controller = struct {
     page_back: bool = false,
     last_ms: ?u64 = null,
     pressed: ?u32 = null,
+    // A resize can supply the first match between frames, even on a timer tick.
+    undrawn_match: u32 = 0,
     launcher_present: bool = false,
     launcher_focused: bool = false,
 
@@ -73,14 +75,20 @@ pub const Controller = struct {
         return self.event(in, 6, delta_ms, "");
     }
 
-    fn resize(self: *Controller, in: *Input, width: f32) void {
-        // Result action IDs are indices. A resize can rebind an index even
-        // when the new list has the same length and enabled flags.
-        if (self.commands.viewport_width != width) {
+    fn projectionChanged(self: *const Controller, in: *Input, width: ?f32) bool {
+        return self.commands.viewport_width != width or self.commands.page != in.state.page;
+    }
+
+    fn resize(self: *Controller, in: *Input, width: ?f32) void {
+        // Page and width changes can rebind result indices even when the
+        // new list has the same length and enabled flags.
+        if (self.projectionChanged(in, width)) {
             self.pressed = null;
             self.actions.publish(&.{});
         }
+        const previous = self.commands.selected_id;
         self.commands.resize(in.app, in.state, width);
+        if (self.commands.selected_id != previous) self.undrawn_match = self.commands.selected_id;
     }
 
     /// Raw command protocol. Send event 2 for a complete query replacement.
@@ -88,10 +96,17 @@ pub const Controller = struct {
         const app = in.app;
         if (self.commands.get(app, 0, 0) == 0) return null;
         const old = self.mode(app);
-        if (in.surface.component_width) |width| self.resize(in, width);
+        const width = in.surface.component_width orelse in.state.viewport_width;
+        const changed = self.projectionChanged(in, width);
+        if (in.surface.component_width != null or changed) self.resize(in, width);
+        if (changed and (kind == 3 or kind == 8)) return .none;
+        if (old == 1 and kind == 5 and arg & 255 == 13 and self.undrawn_match != 0) return null;
         const result = self.commands.event(app, in.state, kind, arg, bytes);
         if (result == 0) return null;
         const current = self.mode(app);
+        // Query edits and explicit selection are valid without an intervening frame.
+        if (old != current or kind == 2 or kind == 8 or
+            (kind == 5 and (arg & 255 == 38 or arg & 255 == 40))) self.undrawn_match = 0;
         if (kind != 6 and kind != 7) {
             self.browsing_results = false;
             self.pressed = null;
@@ -173,14 +188,16 @@ pub const Controller = struct {
         return try self.event(in, 2, 0, buf[0..n]) orelse ui.Effect.none;
     }
 
+    fn discardStaleActions(self: *Controller, in: *Input) bool {
+        const width = in.surface.component_width orelse in.state.viewport_width;
+        if (!self.projectionChanged(in, width)) return false;
+        self.resize(in, width);
+        return true;
+    }
+
     /// Invoke a current action after the host validates its generation.
     pub fn invoke(self: *Controller, in: *Input, id: u32) !?ui.Effect {
-        if (in.surface.component_width) |width| {
-            if (self.commands.viewport_width != width) {
-                self.resize(in, width);
-                return .none;
-            }
-        }
+        if (self.discardStaleActions(in)) return .none;
         const item = self.actions.findById(id) orelse return null;
         if (!item.enabled) return .none;
         // Notice actions follow the fixed IDs. Event 7 always removes the
@@ -263,6 +280,7 @@ pub const Controller = struct {
                 const down = self.pressed;
                 self.pressed = null;
                 if (down) |id| {
+                    if (self.discardStaleActions(in)) return .none;
                     if (id == (self.hit(p.x, p.y) orelse 0)) return self.tap(in, p.x, p.y);
                     return .none;
                 }
@@ -460,6 +478,8 @@ pub const Controller = struct {
         self.actions.publish(f.items[0..f.n]);
         self.actions.clearFocus();
         if (f.focus != 0) try self.actions.focusById(f.focus);
+        if (self.undrawn_match != 0 and c.get(app, 15, c.selected) == self.undrawn_match and
+            self.actions.findById(first_result + c.selected) != null) self.undrawn_match = 0;
     }
 };
 
@@ -1062,6 +1082,127 @@ test "Tab retains the only launcher or moves once to the nearest canvas control"
     }
 }
 
+test "canvas Enter waits for a resize-discovered match to be drawn or explicitly selected" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Narrow", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Narrow", .binding = .{ .key = 'j' }, .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Notice", .binding = .{ .key = 'n' }, .action = .{ .toast = .{ .title = "Notice" } } },
+    } };
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(400, 400, 1);
+    for (0..4) |variant| {
+        var surface = a11y.ActionSurface.init(1);
+        var state: ui.State = .{};
+        var c = Controller.init(2);
+        var in = c.input(app, &state, &surface);
+        surface.component_width = 800;
+        if (variant == 1) _ = try c.key(&in, 'n', 2, false);
+        _ = try c.event(&in, 1, 0, "");
+        _ = try c.edit(&in, "Narrow");
+        try t.expectEqual(0, c.commands.count);
+        try t.expect((try c.key(&in, 13, 0, false)).? == .none);
+        surface.component_width = 400;
+        if (variant == 1) try t.expect((try c.tick(&in, 1)).? == .none);
+        if (variant == 2) {
+            surface.component_width = null;
+            state.setViewportWidth(app, 400);
+            try t.expect(try c.event(&in, 99, 0, "") == null);
+        }
+        for (0..2) |_| {
+            try t.expect((try c.key(&in, 13, 0, false)).? == .none);
+            try t.expectEqual(1, c.mode(app));
+            try t.expectEqual(0, c.commands.activation);
+        }
+        switch (variant) {
+            0 => try c.drawOverlay(&in, vp, &b),
+            1 => _ = try c.key(&in, 40, 0, false),
+            2 => _ = try c.edit(&in, null),
+            else => {
+                _ = try c.key(&in, 27, 0, false);
+                try t.expect((try c.key(&in, 'j', 2, false)).? == .navigate);
+                continue;
+            },
+        }
+        try t.expect((try c.key(&in, 13, 0, false)).? == .navigate);
+        try t.expectEqual(1, c.commands.activation);
+    }
+}
+
+test "canvas page changes retire pressed and accessible rows at the same width" {
+    const t = std.testing;
+    const app: ui.App = .{
+        .name = "Test",
+        .navigation = &.{ .{ .id = 2, .label = "A", .path = "/" }, .{ .id = 3, .label = "B", .path = "/b" } },
+        .pages = &.{
+            .{ .title = "A", .path = "/", .children = &.{
+                ui.arrange(.{ .visible_from = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Wide", .path = "/" } }} }),
+            } },
+            .{ .title = "B", .path = "/b", .children = &.{} },
+        },
+        .commands = &.{
+            .{ .id = 10, .title = "Wide", .action = .{ .activate = 1 } },
+            .{ .id = 11, .title = "A", .action = .{ .activate = 2 } },
+            .{ .id = 12, .title = "B", .action = .{ .activate = 3 } },
+        },
+    };
+    try ui.validate(app);
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(400, 600, 1);
+    const Case = enum { redraw, release, accessible, indexed, same_row, unchanged };
+    for (std.enums.values(Case)) |case| {
+        var surface = a11y.ActionSurface.init(1);
+        surface.component_width = 400;
+        var state: ui.State = .{};
+        var c = Controller.init(2);
+        var in = c.input(app, &state, &surface);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        _ = try c.event(&in, 1, 0, "");
+        // Filtering to B leaves the same action IDs and flags on both pages.
+        if (case == .same_row) _ = try c.edit(&in, "B");
+        try c.drawOverlay(&in, vp, &b);
+        const index: u32 = if (case == .same_row) 0 else 1;
+        const row = first_result + index;
+        const generation = c.actions.generation;
+        const point = c.actions.findById(row).?.centerLogical();
+        try t.expectEqual(12, c.commands.get(app, 15, index));
+        _ = try c.desktop(&in, .{ .pointer_down = .{ .x = point[0], .y = point[1], .button = 0 } }, false);
+        try t.expectEqual(row, c.pressed.?);
+        if (case != .unchanged) state.page = 1;
+        if (case == .redraw or case == .same_row or case == .unchanged) {
+            b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            try c.drawOverlay(&in, vp, &b);
+            try t.expectEqual(row, c.hit(point[0], point[1]).?);
+        }
+        const effect = switch (case) {
+            .accessible => try c.invoke(&in, row),
+            .indexed => try c.event(&in, 3, index, ""),
+            else => try c.desktop(&in, .{ .pointer_up = .{ .x = point[0], .y = point[1], .button = 0 } }, false),
+        };
+        if (case == .unchanged) {
+            try t.expect(effect.? == .navigate);
+            try t.expectEqual(3, c.commands.activation);
+            continue;
+        }
+        try t.expect(effect.? == .none);
+        try t.expectEqual(1, state.page);
+        try t.expectEqual(1, c.mode(app));
+        try t.expectEqual(0, c.commands.activation);
+        try t.expectEqual(@as(u32, if (case == .same_row) 12 else 11), c.commands.get(app, 15, index));
+        try t.expect(c.pressed == null);
+        try t.expect(c.actions.generation != generation);
+        if (case != .redraw and case != .same_row) try t.expectEqual(0, c.actions.count);
+    }
+}
+
 test "a pressed result cannot activate the replacement at its index after resize" {
     const t = std.testing;
     const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
@@ -1242,4 +1383,57 @@ test "launcher focus survives failed and zero-area frames but not an intentional
     b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
     try c.draw(&in, vp, &b, slot);
     try t.expect(!c.launcher_focused);
+}
+
+test "canvas commands follow identified disclosure state for shortcuts, palette and resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Narrow", .path = "/" } }} }),
+        ui.arrange(.{ .visible_from = 500 }, .{ .column = &.{.{ .disclosure = .{ .id = 5, .summary = "More", .children = &.{
+            .{ .link = .{ .id = 2, .label = "Hidden", .path = "/" } },
+            .{ .disclosure = .{ .id = 6, .summary = "Nested", .children = &.{} } },
+        } } }} }),
+        .{ .link = .{ .id = 3, .label = "Always", .path = "/" } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Narrow", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Hidden", .binding = .{ .key = 'a' }, .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Always", .action = .{ .activate = 3 } },
+        .{ .id = 13, .title = "Nested", .binding = .{ .key = 'b' }, .action = .{ .activate = 6 } },
+    } };
+    try ui.validate(app);
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = app, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    // Open at narrow width with the first command selected, then widen.
+    surface.component_width = 400;
+    _ = try c.event(&in, 1, 0, "");
+    try t.expectEqual(0, c.commands.selected);
+    surface.component_width = 800;
+    _ = try c.event(&in, 99, 0, "");
+    try t.expectEqualStrings("Hidden", c.commands.text(app, 2, 0));
+    try t.expectEqual(0, c.commands.get(app, 4, 0));
+    try t.expect(try c.event(&in, 5, 13, "") == null);
+    try t.expectEqual(0, c.commands.activation);
+    _ = try c.event(&in, 5, 40, "");
+    try t.expectEqualStrings("Always", c.commands.text(app, 2, c.commands.selected));
+    try t.expect((try c.event(&in, 5, 13, "")).? == .navigate);
+    try t.expectEqual(3, c.commands.activation);
+    try t.expectEqual(0, c.mode(app));
+
+    // Shortcuts to hidden descendants and summaries are ignored, not errors.
+    for ([_]u32{ 'a', 'b' }) |key| try t.expect(try c.event(&in, 5, 512 | key, "") == null);
+    _ = try in.state.activate(app, 5);
+    try t.expect((try c.event(&in, 5, 512 | 'a', "")).? == .navigate);
+    // A focused summary still lets shortcuts through.
+    state.focus = 5;
+    try t.expect((try c.event(&in, 5, 512 | 'b', "")).? == .none);
+    try t.expect(state.isOpen(.{ .id = 6, .summary = "Nested", .children = &.{} }));
+    // Reclosing disables both again, including in the palette.
+    _ = try in.state.activate(app, 5);
+    for ([_]u32{ 'a', 'b' }) |key| try t.expect(try c.event(&in, 5, 512 | key, "") == null);
+    _ = try c.event(&in, 1, 0, "");
+    try t.expectEqual(0, c.commands.get(app, 4, 0));
+    try t.expectEqual(1, c.commands.selected);
+    _ = try c.event(&in, 4, 0, "");
 }

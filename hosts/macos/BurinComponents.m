@@ -81,9 +81,9 @@ static void Add(NSStackView *stack, NSView *view, CGFloat limit) {
     Insert(stack, view, stack.arrangedSubviews.count, limit);
 }
 
-static NSTextField *Label(const BurinElement *element) {
+static NSTextField *Label(const BurinElement *element, NSString *text) {
     BurinElement e = *element;
-    NSTextField *label = [NSTextField wrappingLabelWithString:String(e.text)];
+    NSTextField *label = [NSTextField wrappingLabelWithString:text];
     label.font = Font(element);
     label.textColor = Color(e.foreground);
     label.alignment = Alignment(e);
@@ -257,7 +257,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
         [super layout];
         return;
     }
-    [self reprojectViewport];
+    [self reprojectKeepingHiddenFocus:YES];
     [super layout];
     // AppKit can reset the clip origin when it lays out the replacement document.
     [_scroll layoutSubtreeIfNeeded];
@@ -274,11 +274,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
     return NO;
 }
 
-- (void)reprojectViewport {
+// Resizing can temporarily hide an editor. Closing a disclosure should
+// release it, while leaving a visible sibling's selection intact.
+- (void)reprojectKeepingHiddenFocus:(BOOL)keepHidden {
     NSResponder *first = self.window.firstResponder;
     NSTextView *editor = [first isKindOfClass:NSTextView.class] ? (NSTextView *)first : nil;
     id focused = editor.isFieldEditor ? (id)editor.delegate : first;
-    if ([_fields containsObject:focused] || [_secureFields containsObject:focused]) {
+    BOOL editing = [_fields containsObject:focused] || [_secureFields containsObject:focused];
+    if (editing) {
         _focusTarget = (uint32_t)[focused tag];
         _focusSelection = editor.selectedRange;
     } else if ([focused isKindOfClass:NSView.class] && focused != self && [focused isDescendantOf:self]) {
@@ -293,12 +296,13 @@ static NSString *SecureValue(NSSecureTextField *field) {
     for (NSSecureTextField *field in _rejectedSecure) _dormant[@(field.tag)] = [SecureValue(field) copy];
     [self render];
     [self restoreDrafts];
+    if (!keepHidden && !editing) return;
     NSView *target = nil;
     for (BurinEditor *field in _fields)
         if (_focusTarget && field.elementID == _focusTarget) target = field;
     for (NSSecureTextField *field in _secureFields)
         if (_focusTarget && field.tag == _focusTarget) target = field;
-    // A hidden target is remembered until another control takes focus.
+    if (!target && !keepHidden) _focusTarget = 0;
     if (!target || ![self.window makeFirstResponder:target]) return;
     NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
         (NSTextView *)((NSSecureTextField *)target).currentEditor;
@@ -417,13 +421,17 @@ static NSString *SecureValue(NSSecureTextField *field) {
     return saved;
 }
 
-// A shorter committed value frees projection space, so a width this
-// projection refused is offered again by the next layout.
-- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
-    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+// A commit can free projection space. Leave the controls mounted until layout.
+- (void)retryRefusedWidth {
+    if (_refusedWidth) {
         _refusedWidth = 0;
         self.needsLayout = YES;
     }
+}
+
+- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
+    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        [self retryRefusedWidth];
 }
 
 - (void)textDidChange:(NSNotification *)note {
@@ -454,8 +462,25 @@ static NSString *SecureValue(NSSecureTextField *field) {
     if (_viewportPending) self.needsLayout = YES;
 }
 
+- (void)pick:(NSPopUpButton *)sender {
+    if (!_root || ![sender isDescendantOf:_root]) return;
+    BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)sender.tag];
+    uint32_t previous = choice.selected;
+    if (![choice selectIndex:sender.indexOfSelectedItem]) {
+        [sender selectItemAtIndex:choice.selected == UINT32_MAX ? -1 : (NSInteger)choice.selected];
+        [self showRefusal:YES];
+    } else {
+        if (previous != choice.selected) [self retryRefusedWidth];
+        [self updateRefusal];
+    }
+}
+
 - (void)activate:(NSButton *)sender {
     if (!_root || ![sender isDescendantOf:_root]) return;
+    // AppKit toggles first. A refused activation leaves this control mounted.
+    BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)sender.tag];
+    if (choice.kind == BURIN_CHECKBOX)
+        sender.state = choice.checked ? NSControlStateValueOn : NSControlStateValueOff;
     [self activateControl:(uint32_t)sender.tag];
 }
 
@@ -501,8 +526,19 @@ static NSString *SecureValue(NSSecureTextField *field) {
             _viewportWidth = width;
             _refusedWidth = 0;
         }
-        [self render];
-        [self restoreDrafts];
+        if ([_snapshot choice:identity] || [_snapshot disclosureState:identity]) {
+            NSResponder *first = self.window.firstResponder;
+            BOOL keyboard = [first isKindOfClass:NSButton.class] && [(NSButton *)first tag] == identity &&
+                [(NSButton *)first isDescendantOf:_root];
+            [self reprojectKeepingHiddenFocus:NO];
+            if (keyboard) {
+                NSButton *button = (NSButton *)[_root viewWithTag:identity];
+                if ([button isKindOfClass:NSButton.class] && button.enabled) [self.window makeFirstResponder:button];
+            }
+        } else {
+            [self render];
+            [self restoreDrafts];
+        }
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
@@ -546,10 +582,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
     }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
-    if (_refusedWidth) {
-        _refusedWidth = 0;
-        self.needsLayout = YES;
-    }
+    [self retryRefusedWidth];
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (NSSecureTextField *field in [_secureFields copy]) {
@@ -606,7 +639,8 @@ static NSString *SecureValue(NSSecureTextField *field) {
         }
         // Only the app's own children are capped, never nested groups.
         CGFloat cap = parent == _root ? limit : 0;
-        NSString *text = String(e.text);
+        BurinChoiceSnapshot *choice = e.role == BURIN_SUBMIT ? [next choice:e.id] : nil;
+        NSString *text = choice.label ?: String(e.text);
         switch (e.role) {
             case BURIN_END:
                 [parents removeLastObject];
@@ -627,7 +661,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 break;
             }
             case BURIN_TEXTAREA: {
-                Add(parent, Label(&items[i]), cap);
+                Add(parent, Label(&items[i], text), cap);
                 if (burin_ui_password(e.id)) {
                     NSSecureTextField *secure = [NSSecureTextField new];
                     secure.tag = e.id;
@@ -672,6 +706,32 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 break;
             }
             case BURIN_LINK: case BURIN_SUBMIT: {
+                if (choice) {
+                    NSStackView *box = Stack(e);
+                    NSButton *control;
+                    if (choice.kind == BURIN_CHECKBOX) {
+                        control = [NSButton checkboxWithTitle:text target:self action:@selector(activate:)];
+                        control.state = choice.checked ? NSControlStateValueOn : NSControlStateValueOff;
+                    } else {
+                        Add(box, Label(&items[i], text), 0);
+                        NSPopUpButton *picker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+                        picker.autoenablesItems = NO;
+                        // Adding by title can remove an earlier item with the same label.
+                        for (NSString *title in choice.options)
+                            [picker.menu addItemWithTitle:title action:NULL keyEquivalent:@""];
+                        [picker selectItemAtIndex:choice.selected == UINT32_MAX ? -1 : (NSInteger)choice.selected];
+                        picker.enabled = choice.options.count > 0;
+                        picker.target = self;
+                        picker.action = @selector(pick:);
+                        control = picker;
+                    }
+                    control.tag = e.id;
+                    control.font = Font(&items[i]);
+                    [control setAccessibilityLabel:text];
+                    Add(box, control, 0);
+                    Add(parent, box, cap);
+                    break;
+                }
                 NSButton *button = [NSButton buttonWithTitle:text target:self action:@selector(activate:)];
                 button.bordered = NO;
                 button.font = Font(&items[i]);
@@ -684,7 +744,18 @@ static NSString *SecureValue(NSSecureTextField *field) {
                     NSParagraphStyleAttributeName: paragraph,
                 }];
                 button.tag = e.id;
+                [button setAccessibilityLabel:text];
                 if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
+                else {
+                    NSNumber *state = [next disclosureState:e.id];
+                    if (state) {
+                        [button setAccessibilityRole:NSAccessibilityDisclosureTriangleRole];
+                        [button setAccessibilityValue:state];
+                        [button setAccessibilityExpanded:state.boolValue];
+                    } else {
+                        [button setAccessibilityRole:NSAccessibilityButtonRole];
+                    }
+                }
                 BurinApplyStyle(button, e);
                 // A long title may wrap. It must not enlarge a capped window.
                 if (limit) [button setContentCompressionResistancePriority:NSLayoutPriorityDragThatCannotResizeWindow - 1
@@ -702,7 +773,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
             }
             default: {
                 NSStackView *box = Stack(e);
-                Add(box, Label(&items[i]), 0);
+                Add(box, Label(&items[i], text), 0);
                 Add(parent, box, cap);
                 break;
             }

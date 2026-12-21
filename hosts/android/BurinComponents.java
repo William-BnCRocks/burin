@@ -7,6 +7,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
@@ -19,6 +20,8 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -26,7 +29,11 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.Spinner;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -65,6 +72,10 @@ public final class BurinComponents extends ScrollView {
 
     private static final int SCROLL_ID = 11, ARRANGED = 12, SCROLL = 13, COLLAPSE = 14,
             VIEWPORT = 15, HEIGHT = 16, TRACKED = 17, LAYOUT_FIELDS = 11;
+    private static final int CHOICE = 22, STATE = 23, OPTIONS = 24;
+    private static final int CHECKBOX = 1, SELECT = 2;
+    private static native byte[] optionLabel(int id, int index);
+    private static native boolean selectOption(int id, int index);
     private static native boolean distribute(int[] layouts, float[] sizes, float available);
     private native boolean render();
     private static native boolean password(int id);
@@ -370,13 +381,13 @@ public final class BurinComponents extends ScrollView {
     // sibling keeps its native identity, selection and InputConnection.
     private static final class Slot {
         final int role, id;
-        final String value;
-        String label, fontFamily;
+        String label, value, fontFamily;
         Typeface registeredFont;
         final int[] style;
         ViewGroup box;
         View view;
         EditText editor;
+        Spinner spinner;
         boolean refused;
         int next;
 
@@ -409,6 +420,12 @@ public final class BurinComponents extends ScrollView {
                 if (view != editor)
                     applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
                             family, registered, style[WEIGHT]);
+            } else if (spinner != null) {
+                TextView caption = (TextView)((ViewGroup)view).getChildAt(0);
+                applyTypeface(caption, family, registered, style[WEIGHT]);
+                View selected = spinner.getSelectedView();
+                if (selected instanceof TextView)
+                    ((TextView)selected).setTypeface(caption.getTypeface());
             } else if (view instanceof TextView) {
                 applyTypeface((TextView)view, family, registered, style[WEIGHT]);
             }
@@ -497,8 +514,9 @@ public final class BurinComponents extends ScrollView {
         private View control(View view, int id) {
             Object tag = view.getTag();
             if (tag instanceof Slot && ((Slot)tag).id == id) {
-                EditText editor = ((Slot)tag).editor;
-                return editor != null ? editor : view;
+                Slot slot = (Slot)tag;
+                if (slot.spinner != null) return slot.spinner;
+                return slot.editor != null ? slot.editor : view;
             }
             if (view instanceof ViewGroup) {
                 ViewGroup group = (ViewGroup)view;
@@ -945,6 +963,10 @@ public final class BurinComponents extends ScrollView {
         // including another owner's or before any bound, cannot use the result
         // and rebuilds from the width the model keeps.
         boolean stale = !current || !same(renderedWidth, modelWidth);
+        // Layout can hide a spinner before Android delivers onItemSelected.
+        // Resolve its edit against the mounted projection. On refusal the old
+        // row has been restored, so let layout settle before trying again.
+        if (!stale && !commitSelections(this)) return true;
         boolean changed = setViewport(width) != 0;
         if (width != modelWidth) {
             // The model kept its previous width, focus and projection.
@@ -1016,11 +1038,32 @@ public final class BurinComponents extends ScrollView {
         if (commands != null) commands.refresh();
     }
 
+    private static final View.AccessibilityDelegate DISCLOSURE = new View.AccessibilityDelegate() {
+        @Override public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(host, info);
+            boolean open = ((Slot)host.getTag()).style[STATE] == 1;
+            info.setCheckable(true);
+            info.setChecked(open);
+            info.addAction(open ? AccessibilityNodeInfo.ACTION_COLLAPSE : AccessibilityNodeInfo.ACTION_EXPAND);
+        }
+
+        @Override public boolean performAccessibilityAction(View host, int action, Bundle args) {
+            if (action != AccessibilityNodeInfo.ACTION_EXPAND && action != AccessibilityNodeInfo.ACTION_COLLAPSE)
+                return super.performAccessibilityAction(host, action, args);
+            boolean open = ((Slot)host.getTag()).style[STATE] == 1;
+            return host.isEnabled() && open == (action == AccessibilityNodeInfo.ACTION_COLLAPSE)
+                    && host.performClick();
+        }
+    };
+
     private void perform(View target) {
-        if (!(target instanceof Button) || !live(target) || !mounted(target)
-                || !(target.getTag() instanceof Slot)) return;
-        Slot slot = (Slot)target.getTag();
-        if (slot.view != target || (slot.role != LINK && slot.role != SUBMIT)) return;
+        if (!live(target) || !mounted(target) || renderedGeneration != generation) return;
+        // A select's caption and spinner share the slot on their container.
+        View owner = target instanceof Spinner ? (View)target.getParent() : target;
+        if (!(owner.getTag() instanceof Slot)) return;
+        Slot slot = (Slot)owner.getTag();
+        if (slot.view != owner || (slot.role != LINK && slot.role != SUBMIT)) return;
+        if (target != slot.spinner && !(target instanceof Button)) return;
         // A refused draft blocks every ordinary operation. The app's palette
         // button may still open the palette, leaving the draft untouched.
         if (!rejected.isEmpty() && commandGet(16, slot.id) == 0) {
@@ -1036,6 +1079,9 @@ public final class BurinComponents extends ScrollView {
                     Toast.LENGTH_LONG).show();
             return;
         }
+        // Spinner can expose its next position before notifying its listener.
+        // Both clicks and command targets must see that edit before activation.
+        if (!commitSelections(this)) return;
         // The mounted page may have refused the width that fits the destination.
         // Keep the mounted width while the IME is composing, just as fitViewport does.
         float width = slot.role == LINK && !composing() ? logicalWidth() : 0;
@@ -1047,11 +1093,14 @@ public final class BurinComponents extends ScrollView {
                 String previousPath = pagePath;
                 if (width > 0) readViewport();
                 boolean resized = width > 0 && !same(renderedWidth, modelWidth);
-                if (resized) resize(null);
+                // A non-choice submit returning a tree change toggles a disclosure.
+                // Its children can shift surviving editors in either direction.
+                boolean reconcile = resized || (slot.role == SUBMIT && slot.style[CHOICE] == 0);
+                if (reconcile) resize(null);
                 else rebuild();
                 boolean navigation = slot.role == LINK && !Objects.equals(previousPath, pagePath);
                 advance(navigation);
-                if (!resized && commands != null) commands.refresh();
+                if (!reconcile && commands != null) commands.refresh();
                 return;
             case 4:
                 // A palette button opened the command UI without changing the tree.
@@ -1198,28 +1247,142 @@ public final class BurinComponents extends ScrollView {
         parent.box.addView(child, index, params);
     }
 
+    // A disclosure projects its open state as both STATE and value. Neither
+    // is identity, and an ordinary submit must never inherit its delegate.
+    private static boolean disclosure(int role, int id, int[] s) {
+        return role == SUBMIT && id != 0 && s[CHOICE] == 0 && s[STATE] >= 0;
+    }
+
     // A refused edit stays in its editor until the user changes it.
     private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
-        // Choice controls project their current selection into the button label.
-        return old.role == role && old.id == id && old.compatible(s)
-                && (old.label.equals(label) || (role == SUBMIT && id != 0))
+        if (old.role != role || old.id != id) return false;
+        if (disclosure(role, id, s)) return disclosure(old.role, old.id, old.style);
+        return old.compatible(s)
+                && old.style[CHOICE] == s[CHOICE] && old.style[OPTIONS] == s[OPTIONS]
+                && (role != SUBMIT || s[CHOICE] != 0 || old.style[STATE] == s[STATE])
+                && (old.label.equals(label) || (role == SUBMIT && id != 0 && s[CHOICE] == 0))
                 && (old.editor == null ? value.equals(old.value)
                         : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
     }
 
-    private void reuse(Slot old, String label, int[] s, String family, Typeface registered) {
+    private void reuse(Slot old, String label, String value, int[] s, String family, Typeface registered) {
         View view = old.view;
-        old.updateFont(family, registered);
+        boolean summary = disclosure(old.role, old.id, s);
+        boolean toggled = summary && old.style[STATE] != s[STATE];
+        if (summary) old.value = value;
+        if (summary && !old.compatible(s)) {
+            old.fontFamily = family;
+            old.registeredFont = registered;
+            style(view, s, family, registered);
+        } else {
+            old.updateFont(family, registered);
+        }
         if (!old.label.equals(label)) {
             old.label = label;
             ((Button)view).setText(label);
         }
+        // Spinner reports the next position before Android delivers onItemSelected.
+        // Reprojecting the same current choice must not cancel that pending edit.
+        int position = old.spinner == null ? -1 : old.spinner.getSelectedItemPosition();
+        boolean pendingSelection = position >= 0 && position < old.spinner.getCount()
+                && position != s[STATE] && old.style[STATE] == s[STATE]
+                && renderedGeneration == generation;
         if (!Arrays.equals(old.style, s)) {
             System.arraycopy(s, 0, old.style, 0, s.length);
             view.requestLayout();
             if (old.box != null) old.box.requestLayout();
         }
+        if (toggled) view.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+        if (old.spinner != null && !pendingSelection) restoreSelection(old);
+        if (view instanceof CheckBox) ((CheckBox)view).setChecked(s[STATE] != 0);
         if (old.box != null) enter(old);
+    }
+
+    private static void restoreSelection(Slot slot) {
+        int selected = slot.style[STATE];
+        if (slot.spinner.getSelectedItemPosition() != selected)
+            slot.spinner.setSelection(selected);
+    }
+
+    private boolean commitSelection(Slot slot) {
+        int index = slot.spinner.getSelectedItemPosition();
+        if (index == slot.style[STATE]) return true;
+        if (!selectOption(slot.id, index)) {
+            restoreSelection(slot);
+            return false;
+        }
+        slot.style[STATE] = index;
+        boolean retry = !Float.isNaN(refusedWidth);
+        advance(false);
+        // A shorter label can now fit the previously refused projection.
+        if (retry) invalidate();
+        return true;
+    }
+
+    private boolean commitSelections(ViewGroup parent) {
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            Object tag = parent.getChildAt(i).getTag();
+            if (!(tag instanceof Slot)) continue;
+            Slot child = (Slot)tag;
+            if (child.spinner != null && !commitSelection(child)) return false;
+            if (child.box != null && !commitSelections(child.box)) return false;
+        }
+        return true;
+    }
+
+    private void attachSelect(Slot slot) {
+        Context context = getContext();
+        int[] s = slot.style;
+        // Copy while the projection is current. The adapter can outlive it.
+        String[] labels = new String[s[OPTIONS]];
+        for (int i = 0; i < labels.length; i++) {
+            byte[] label = optionLabel(slot.id, i);
+            if (label == null) throw new IllegalStateException("Missing choice option");
+            labels[i] = new String(label, UTF_8);
+        }
+        LinearLayout group = new LinearLayout(context);
+        group.setOrientation(LinearLayout.VERTICAL);
+        style(group, s, null, null);
+        TextView caption = new TextView(context);
+        caption.setText(slot.label);
+        caption.setTextSize(s[SIZE]);
+        caption.setTextColor(Integer.rotateRight(s[FG], 8));
+        caption.setGravity(gravity(s[ALIGN]));
+        applyTypeface(caption, slot.fontFamily, slot.registeredFont, s[WEIGHT]);
+        Spinner spinner = new Spinner(context);
+        slot.spinner = spinner;
+        spinner.setId(View.generateViewId());
+        spinner.setSaveEnabled(false);
+        caption.setLabelFor(spinner.getId());
+        group.addView(caption, MATCH_PARENT, WRAP_CONTENT);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        params.topMargin = dp(s[GAP]);
+        group.addView(spinner, params);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(context,
+                android.R.layout.simple_spinner_item, labels) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView text = (TextView)super.getView(position, convertView, parent);
+                text.setTextColor(caption.getCurrentTextColor());
+                text.setTextSize(s[SIZE]);
+                text.setTypeface(caption.getTypeface());
+                return text;
+            }
+        };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setEnabled(labels.length != 0);
+        restoreSelection(slot);
+        spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int index, long itemId) {
+                // Layout can deliver initial or superseded selections after render returns.
+                if (index == s[STATE] || index != spinner.getSelectedItemPosition()
+                        || !live(spinner) || !mounted(spinner) || renderedGeneration != generation) return;
+                commitSelection(slot);
+            }
+        });
+        attach(group, slot);
     }
 
     // JNI supplies fresh arrays for every element. No native references escape.
@@ -1251,18 +1414,19 @@ public final class BurinComponents extends ScrollView {
             boolean match = old != null && same(old, role, id, label, data, s);
             // Siblings that left the viewport go; the next identical subtree
             // stays mounted with its focus and input connection.
-            for (int j = index + 1; resizing && parent != null && !(match && Arrays.equals(old.style, s))
-                    && j < container.getChildCount(); j++) {
+            boolean summary = disclosure(role, id, s);
+            boolean keep = match && (summary || Arrays.equals(old.style, s));
+            for (int j = index + 1; resizing && parent != null && !keep && j < container.getChildCount(); j++) {
                 Object tag = container.getChildAt(j).getTag();
-                if (tag instanceof Slot && Arrays.equals(((Slot)tag).style, s)
+                if (tag instanceof Slot && (summary || Arrays.equals(((Slot)tag).style, s))
                         && same((Slot)tag, role, id, label, data, s)) {
                     container.removeViews(index, j - index);
-                    reuse((Slot)tag, label, s, family, registered);
+                    reuse((Slot)tag, label, data, s, family, registered);
                     return;
                 }
             }
             if (match) {
-                reuse(old, label, s, family, registered);
+                reuse(old, label, data, s, family, registered);
                 return;
             }
             // While resizing, a returning subtree is inserted before the
@@ -1370,11 +1534,27 @@ public final class BurinComponents extends ScrollView {
                 }
                 return;
             case LINK: case SUBMIT:
-                Button button = new Button(context);
+                if (s[CHOICE] == SELECT) {
+                    attachSelect(slot);
+                    return;
+                }
+                Button button = s[CHOICE] == CHECKBOX ? new CheckBox(context) : new Button(context);
                 button.setAllCaps(false);
                 button.setText(label);
                 style(button, s, family, registered);
-                button.setOnClickListener(this::perform);
+                if (button instanceof CheckBox) {
+                    CheckBox check = (CheckBox)button;
+                    check.setChecked(s[STATE] != 0);
+                    check.setButtonTintList(ColorStateList.valueOf(check.getCurrentTextColor()));
+                    // Android toggles before onClick. Only activation changes the model.
+                    check.setOnClickListener(v -> {
+                        perform(v);
+                        check.setChecked(slot.style[STATE] != 0);
+                    });
+                } else {
+                    if (disclosure(role, id, s)) button.setAccessibilityDelegate(DISCLOSURE);
+                    button.setOnClickListener(this::perform);
+                }
                 attach(button, slot);
                 return;
             case HEADING: case TITLE: case TEXT: case CAPTION:

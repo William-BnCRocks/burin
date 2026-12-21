@@ -7,10 +7,67 @@ static NSString *String(const char *s) {
     return s ? [NSString stringWithUTF8String:s] : @"";
 }
 
+static NSString *ChoiceString(const char *bytes, size_t length) {
+    return [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+@interface BurinChoiceSnapshot : NSObject
+@property(nonatomic, readonly) uint32_t kind, selected;
+@property(nonatomic, readonly) BOOL checked;
+@property(nonatomic, readonly, copy) NSString *label;
+@property(nonatomic, readonly, copy) NSArray<NSString *> *options;
+- (instancetype)initWithID:(uint32_t)identity;
+- (BOOL)selectIndex:(NSInteger)index;
+@end
+
+@implementation BurinChoiceSnapshot {
+    uint32_t _identity;
+}
+
+- (instancetype)initWithID:(uint32_t)identity {
+    if (!(self = [super init])) return nil;
+    BurinChoice choice;
+    if (!burin_ui_choice(identity, &choice)) return nil;
+    _identity = identity;
+    _kind = choice.kind;
+    _checked = choice.checked != 0;
+    _selected = choice.selected;
+    _label = ChoiceString(choice.label, choice.label_len);
+    NSMutableArray *options = [NSMutableArray arrayWithCapacity:choice.count];
+    for (uint32_t i = 0; i < choice.count; ++i) {
+        size_t length = 0;
+        const char *bytes = burin_ui_option_label(identity, i, &length);
+        [options addObject:bytes ? ChoiceString(bytes, length) : @""];
+    }
+    _options = [options copy];
+    return self;
+}
+
+// Commit in place so a picker action can leave the active editor mounted.
+- (BOOL)selectIndex:(NSInteger)index {
+    if (index < 0 || (NSUInteger)index >= _options.count) return NO;
+    if (_selected == (uint32_t)index) return YES;
+    if (!burin_ui_select(_identity, (uint32_t)index)) return NO;
+    _selected = (uint32_t)index;
+    return YES;
+}
+
+- (NSUInteger)hash { return _identity; }
+
+- (BOOL)isEqual:(id)object {
+    if (![object isKindOfClass:BurinChoiceSnapshot.class]) return NO;
+    BurinChoiceSnapshot *other = object;
+    return _identity == other->_identity && _kind == other.kind && _checked == other.checked &&
+        _selected == other.selected && [_label isEqual:other.label] && [_options isEqual:other.options];
+}
+@end
+
 @interface BurinSnapshot : NSObject
 @property(nonatomic, readonly) NSRange pageRange;
 @property(nonatomic, readonly, copy) NSString *pagePath;
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count;
+- (BurinChoiceSnapshot *)choice:(uint32_t)identity;
+- (NSNumber *)disclosureState:(uint32_t)identity;
 - (NSString *)commit:(NSString *)text forField:(uint32_t)field;
 - (BOOL)matchesShell:(BurinSnapshot *)other;
 - (BOOL)matchesPage:(BurinSnapshot *)other;
@@ -18,6 +75,8 @@ static NSString *String(const char *s) {
 
 @implementation BurinSnapshot {
     NSArray *_shell, *_page;
+    NSMutableDictionary<NSNumber *, BurinChoiceSnapshot *> *_choices;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_disclosures;
     NSMutableDictionary<NSNumber *, NSString *> *_shellValues, *_pageValues;
 }
 
@@ -45,7 +104,19 @@ static NSString *String(const char *s) {
             values[@(e.id)] = value;
             value = @"";
         }
-        [target addObject:@[@(e.role), @(e.id), String(e.text), value,
+        BurinChoiceSnapshot *choice = e.role == BURIN_SUBMIT ?
+            [[BurinChoiceSnapshot alloc] initWithID:e.id] : nil;
+        if (choice) {
+            if (!_choices) _choices = [NSMutableDictionary dictionary];
+            _choices[@(e.id)] = choice;
+        }
+        // A disclosure can change state without changing its title or children.
+        int state = e.role == BURIN_SUBMIT && e.id && !choice ? burin_ui_disclosure_state(e.id) : -1;
+        if (state >= 0) {
+            if (!_disclosures) _disclosures = [NSMutableDictionary dictionary];
+            _disclosures[@(e.id)] = @(state);
+        }
+        [target addObject:@[@(state), @(e.role), @(e.id), choice ?: (id)String(e.text), value,
             @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight), String(burin_ui_font_family(&items[i])),
             @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align)]];
         [target addObject:[NSData dataWithBytes:&layouts[i] length:sizeof(BurinLayout)]];
@@ -71,6 +142,14 @@ static NSString *String(const char *s) {
     _shell = shell;
     _page = page;
     return self;
+}
+
+- (BurinChoiceSnapshot *)choice:(uint32_t)identity {
+    return _choices[@(identity)];
+}
+
+- (NSNumber *)disclosureState:(uint32_t)identity {
+    return _disclosures[@(identity)];
 }
 
 // Never compare marked text or rejected drafts with committed model text.

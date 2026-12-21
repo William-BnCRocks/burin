@@ -226,6 +226,8 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 if (field.required) try out.writeAll(" required");
+                // Native disabled would exempt a required select from validation.
+                if (field.options.len == 0) try out.writeAll(if (field.required) " aria-disabled=\"true\" tabindex=\"-1\"" else " disabled");
                 try out.writeAll(">");
                 const edited = if (state) |s| s.edited(field.id) else null;
                 for (field.options) |option| {
@@ -254,10 +256,16 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("</label>");
             },
             .disclosure => |disclosure| {
+                // Native <details> toggles without script in every case. An
+                // identified one starts from the state and its focusable
+                // summary carries the ID, so a command activates it by click.
                 try out.writeAll("<details");
                 try item.attributeStyle(out);
-                if (disclosure.open) try out.writeAll(" open");
-                try out.writeAll("><summary>");
+                const open = if (state) |s| s.isOpen(disclosure) else disclosure.open;
+                if (open) try out.writeAll(" open");
+                try out.writeAll("><summary");
+                if (disclosure.id != 0) try identity(out, disclosure.id);
+                try out.writeAll(">");
                 try escape(out, disclosure.summary);
                 try out.writeAll("</summary>");
                 try nodes(out, disclosure.children, state, cursor);
@@ -1736,4 +1744,27 @@ test "typed hover and underline styles preserve focus and unstyled host defaults
         "button:hover { box-shadow: 0 0 0 2px",
         ".burin :focus-visible { outline: var(--burin-focus-ring,",
     }) |fragment| try std.testing.expect(std.mem.find(u8, out.buffered(), fragment) != null);
+}
+
+test "identified disclosures render their state on a focusable summary" {
+    const app: ui.App = .{ .name = "Disclose", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .disclosure = .{ .id = 7, .summary = "<More>", .children = &.{.{ .link = .{ .id = 8, .label = "Inner", .path = "/" } }} } },
+        .{ .disclosure = .{ .id = 9, .summary = "Open", .open = true, .children = &.{} } },
+        .{ .disclosure = .{ .summary = "Legacy", .open = true, .children = &.{} } },
+    } }} };
+    var state: ui.State = .{};
+    var buf: [8192]u8 = undefined;
+    for (0..3) |step| {
+        if (step != 0) _ = try state.activate(app, 7);
+        var out = Writer.fixed(&buf);
+        try document(app, &state, &out);
+        const markup = out.buffered();
+        // Closed children stay in the document for the browser to reveal.
+        const first = if (step == 1)
+            "<details open><summary data-burin-id=\"7\">&lt;More&gt;</summary><a href=\"/\" data-burin-id=\"8\""
+        else
+            "<details><summary data-burin-id=\"7\">&lt;More&gt;</summary><a href=\"/\" data-burin-id=\"8\"";
+        for ([_]Text{ first, "<details open><summary data-burin-id=\"9\">Open</summary></details>", "<details open><summary>Legacy</summary></details>" }) |part|
+            try std.testing.expect(std.mem.find(u8, markup, part) != null);
+    }
 }

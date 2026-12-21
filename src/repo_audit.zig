@@ -176,6 +176,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
     }
     if (std.mem.startsWith(u8, rel_path, "hosts/web/")) return "zig build test-web";
     if (std.mem.eql(u8, rel_path, "hosts/burin_desktop_image_atlas.h")) return "zig build test-linux-wayland-image + test-win32-image + ci: macos-objc";
+    if (std.mem.eql(u8, rel_path, "hosts/windows/burin_disclosure.h")) return "ci: win32-components";
     if (std.mem.eql(u8, rel_path, "hosts/linux/burin_wayland_image_test.c")) return "zig build test-linux-wayland-image";
     if (std.mem.eql(u8, rel_path, "hosts/windows/burin_win32_image_test.c")) return "zig build test-win32-image";
     if (std.mem.startsWith(u8, rel_path, "hosts/windows/") or std.mem.startsWith(u8, rel_path, "hosts/linux/")) return mapDesktopHost(rel_path);
@@ -839,6 +840,7 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     );
     try std.testing.expectEqualStrings("zig build test-linux-wayland-image", mapPathToTarget("hosts/linux/burin_wayland_image_test.c").?);
     try std.testing.expectEqualStrings("zig build test-win32-image", mapPathToTarget("hosts/windows/burin_win32_image_test.c").?);
+    try std.testing.expectEqualStrings("ci: win32-components", mapPathToTarget("hosts/windows/burin_disclosure.h").?);
     try std.testing.expectEqualStrings("ci: macos-objc", mapPathToTarget("hosts/macos/burin_macos_image_test.m").?);
     try std.testing.expect(mapPathToTarget("src/unregistered_new_file.zig") == null);
 }

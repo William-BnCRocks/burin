@@ -604,7 +604,11 @@ pub fn build(b: *std.Build) void {
     native_components.installHeader(b.path("include/burin_components.h"), "burin_components.h");
     b.step("components", "Install the native Zig component library").dependOn(&b.addInstallArtifact(native_components, .{}).step);
     const tests_ui = b.step("test-components", "Exercise cross-platform component rendering and input");
-    for ([_]*std.Build.Module{ b.createModule(.{ .root_source_file = b.path("src/components.zig"), .target = b.graph.host, .optimize = optimize }), componentModule(b, b.path("examples/navigation.zig"), "src/component_abi.zig", b.graph.host, optimize) }) |m| {
+    for ([_]*std.Build.Module{
+        b.createModule(.{ .root_source_file = b.path("src/components.zig"), .target = b.graph.host, .optimize = optimize }),
+        componentModule(b, b.path("examples/navigation.zig"), "src/component_abi.zig", b.graph.host, optimize),
+        componentModule(b, b.path("tests/components_empty_select.zig"), "tests/empty_select.zig", b.graph.host, optimize),
+    }) |m| {
         tests_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
 

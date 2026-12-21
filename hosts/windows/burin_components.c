@@ -13,6 +13,8 @@
 #include <limits.h>
 #include <wchar.h>
 #include "burin_components.h"
+#include "burin_disclosure.h"
+#include <oleacc.h>
 
 typedef void (*BurinEffect)(void *context, int action, const char *path, const char *body);
 
@@ -35,6 +37,10 @@ typedef struct {
     COLORREF base, bg, fg, edge;
     WNDPROC control_proc;
     BOOL composing, dirty;
+    uint32_t choice, selected, options;
+    int option_width;
+    int disclosure_state;
+    Disclosure *disclosure;
 } Item;
 
 enum { Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
@@ -122,6 +128,34 @@ static WCHAR *wide(const char *str, BOOL multiline) {
     return w;
 }
 
+static WCHAR *choice_text(const char *bytes, size_t len) {
+    if (!len) return calloc(1, sizeof(WCHAR));
+    if (!bytes || len > INT_MAX) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)len, NULL, 0);
+    if (!n) return NULL;
+    WCHAR *text = calloc((size_t)n + 1, sizeof *text);
+    if (text && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)len, text, n)) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+// Native checkbox captions interpret & as a mnemonic. Keep the original
+// string for measurement and only escape the copy handed to BUTTON.
+static WCHAR *checkbox_caption(const WCHAR *text) {
+    size_t length = wcslen(text);
+    if (length > (SIZE_MAX / sizeof(WCHAR) - 1) / 2) return NULL;
+    WCHAR *caption = calloc(length * 2 + 1, sizeof *caption);
+    if (!caption) return NULL;
+    WCHAR *out = caption;
+    for (; *text; ++text) {
+        if (*text == L'&') *out++ = L'&';
+        *out++ = *text;
+    }
+    return caption;
+}
+
 static void copy_font_family(const char *family, WCHAR out[LF_FACESIZE]) {
     out[0] = 0;
     if (!family) return;
@@ -197,9 +231,63 @@ static BOOL save_edit(Item *it) {
 static BOOL route(View *v, unsigned index, UINT msg, WPARAM wp, LPARAM lp);
 static Item *current_item(View *, HWND);
 
+static Disclosure *button_disclosure(Item *it) {
+    if (it->s.role != BURIN_SUBMIT || it->disclosure_state < 0) return NULL;
+    if (!it->disclosure) it->disclosure = new_disclosure(it->control, it->disclosure_state);
+    return it->disclosure;
+}
+
+// The BUTTON caption needs && for each literal &, but Windows can strip
+// just the first prefix from the accessible name. Annotate the original
+// text without changing the native checkbox role or requiring COM at startup.
+static void checkbox_name(HWND h, const WCHAR *name) {
+    HMODULE lib = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return;
+    __typeof__(&CoInitializeEx) init = (__typeof__(&CoInitializeEx))GetProcAddress(lib, "CoInitializeEx");
+    __typeof__(&CoCreateInstance) create = (__typeof__(&CoCreateInstance))GetProcAddress(lib, "CoCreateInstance");
+    __typeof__(&CoUninitialize) finish = (__typeof__(&CoUninitialize))GetProcAddress(lib, "CoUninitialize");
+    if (init && create && finish) {
+        // Respect a caller that has already selected a different apartment.
+        HRESULT result = init(NULL, COINIT_APARTMENTTHREADED);
+        if (SUCCEEDED(result) || result == RPC_E_CHANGED_MODE) {
+            IAccPropServices *props = NULL;
+            if (SUCCEEDED(create(&CLSID_AccPropServices, NULL, CLSCTX_INPROC_SERVER,
+                                 &IID_IAccPropServices, (void **)&props))) {
+                const MSAAPROPID ids[] = {PROPID_ACC_NAME, Name_Property_GUID};
+                if (name) {
+                    for (unsigned i = 0; i < ARRAYSIZE(ids); ++i)
+                        props->lpVtbl->SetHwndPropStr(props, h, OBJID_CLIENT, CHILDID_SELF, ids[i], name);
+                } else {
+                    props->lpVtbl->ClearHwndProps(props, h, OBJID_CLIENT, CHILDID_SELF, ids, ARRAYSIZE(ids));
+                }
+                props->lpVtbl->Release(props);
+            }
+            if (SUCCEEDED(result)) finish();
+        }
+    }
+    FreeLibrary(lib);
+}
+
 static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Item *it = (Item *)GetWindowLongPtrW(h, GWLP_USERDATA);
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
+    if (msg == WM_GETOBJECT && (LONG)lp == UiaRootObjectId) {
+        Disclosure *d = button_disclosure(it);
+        if (d) return UIA_PROC(d, UiaReturnRawElementProvider)(h, wp, lp, &d->simple);
+    }
+    if (msg == SET_DISCLOSURE) {
+        if (view && !view->building && it->disclosure && (LPARAM)it->disclosure == lp &&
+            it->disclosure_state != (int)wp && IsWindowEnabled(h))
+            SendMessageW(h, BM_CLICK, 0, 0);
+        return 0;
+    }
+    if (msg == WM_NCDESTROY && it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&'))
+        checkbox_name(h, NULL);
+    if (msg == WM_NCDESTROY && it->disclosure) {
+        Disclosure *d = it->disclosure;
+        it->disclosure = NULL;
+        update_disclosure(d, -1);
+    }
     BOOL editor = it->s.role == BURIN_TEXTAREA;
     if (view && !view->building) {
         if (command_press(view, msg)) return 0;
@@ -212,7 +300,8 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 si.nPos > si.nMin : si.nPos + (int)si.nPage <= si.nMax))
                 return CallWindowProcW(it->control_proc, h, msg, wp, lp);
         }
-        if ((msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL || (msg == WM_KEYDOWN && !editor)) &&
+        if (it->choice != BURIN_SELECT &&
+            (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL || (msg == WM_KEYDOWN && !editor)) &&
             route(view, (unsigned)(it-view->items), msg, wp, lp)) return 0;
         // Clicking a link focuses its BUTTON before BN_CLICKED reaches the view.
         if (msg == WM_KILLFOCUS && editor) {
@@ -369,13 +458,13 @@ static BOOL matches_value(HWND h, const WCHAR *value) {
 
 // Fields retain their native selection and undo state across navigation.
 // Action controls are reused only within the same page.
-static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value) {
+static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value, const WCHAR *caption) {
     if (!value && (!it->s.id || (previous->page && (!v->page || wcscmp(previous->page, v->page)))))
         return FALSE;
     for (unsigned i = 0; i < previous->count; ++i) {
         Item *old = &previous->items[i];
         if (old->s.role != it->s.role || old->s.id != it->s.id ||
-            old->s.align != it->s.align || !old->control) continue;
+            old->choice != it->choice || old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
         if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return FALSE;
         // Password mode is part of a field's identity. Navigation clears
@@ -393,15 +482,49 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
         if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
         it->control = h;
         it->control_proc = old->control_proc;
+        it->disclosure = old->disclosure;
+        old->disclosure = NULL;
+        if (it->disclosure) {
+            update_disclosure(it->disclosure, it->disclosure_state);
+            if (it->disclosure_state < 0) it->disclosure = NULL;
+        }
         it->font = old->font;
         // WM_SETTEXT synchronously re-enters control_proc through the new item.
-        if (!value && wcscmp(old->text, it->text)) SetWindowTextW(h, it->text);
+        if (caption && wcscmp(old->text, it->text)) {
+            SetWindowTextW(h, caption);
+            if (it->choice == BURIN_CHECKBOX) {
+                if (wcschr(it->text, L'&')) checkbox_name(h, it->text);
+                else if (wcschr(old->text, L'&')) checkbox_name(h, NULL);
+            }
+        }
         old->control = NULL;
         old->font = NULL;
         SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return TRUE;
     }
     return FALSE;
+}
+
+static BOOL populate_select(Item *it, const BurinChoice *choice) {
+    if (choice->count > INT_MAX) return FALSE;
+    HWND h = it->control;
+    SendMessageW(h, CB_RESETCONTENT, 0, 0);
+    it->options = choice->count;
+    for (uint32_t i = 0; i < it->options; ++i) {
+        size_t len = 0;
+        const char *bytes = burin_ui_option_label(it->s.id, i, &len);
+        WCHAR *text = bytes ? choice_text(bytes, len) : NULL;
+        if (!text) return FALSE;
+        // CBS_DROPDOWNLIST copies each string and preserves application order.
+        LRESULT index = SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)text);
+        free(text);
+        if (index != i) return FALSE;
+    }
+    it->selected = choice->selected < it->options ? choice->selected : UINT32_MAX;
+    if (it->selected != UINT32_MAX && SendMessageW(h, CB_SETCURSEL, it->selected, 0) == CB_ERR)
+        return FALSE;
+    EnableWindow(h, it->options != 0);
+    return TRUE;
 }
 
 static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned index, COLORREF base, int depth) {
@@ -442,14 +565,54 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
         }
         return FALSE;
     }
-    if (!s.role || s.role > BURIN_SUBMIT || !(it->text = wide(s.text, FALSE))) return FALSE;
+    if (!s.role || s.role > BURIN_SUBMIT) return FALSE;
+    BurinChoice choice = {0};
+    if (s.role == BURIN_SUBMIT && burin_ui_choice(s.id, &choice)) {
+        if (choice.kind != BURIN_CHECKBOX && choice.kind != BURIN_SELECT) return FALSE;
+        it->choice = choice.kind;
+        it->text = choice_text(choice.label, choice.label_len);
+    } else it->text = wide(s.text, FALSE);
+    if (!it->text) return FALSE;
     copy_font_family(burin_ui_font_family(&tree[index]), it->font_family);
     if (s.role == BURIN_LINK || s.role == BURIN_SUBMIT) {
-        if (reuse_control(v, previous, it, NULL)) return TRUE;
-        it->control = widget(v, it, L"BUTTON", it->text, WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY);
-        if (!it->control) return FALSE;
-        it->control_proc = (WNDPROC)SetWindowLongPtrW(it->control, GWLP_WNDPROC, (LONG_PTR)control_proc);
-        return it->control_proc != NULL;
+        it->disclosure_state = s.role == BURIN_SUBMIT && s.id && !it->choice ?
+            burin_ui_disclosure_state(s.id) : -1;
+        DWORD style = WS_TABSTOP;
+        LPCWSTR kind = L"BUTTON";
+        if (it->choice) {
+            it->brush = CreateSolidBrush(it->bg);
+            if (!it->brush) return FALSE;
+        }
+        if (it->choice == BURIN_SELECT) {
+            DWORD align = s.align == 1 ? SS_CENTER : s.align == 2 ? SS_RIGHT : SS_LEFT;
+            it->label = widget(v, it, L"STATIC", it->text, SS_NOPREFIX | align);
+            if (!it->label) return FALSE;
+            kind = L"COMBOBOX";
+            style |= CBS_DROPDOWNLIST | WS_VSCROLL;
+        } else if (it->choice == BURIN_CHECKBOX) {
+            // Only activation changes the model, including when a draft blocks it.
+            style |= BS_CHECKBOX | BS_MULTILINE | BS_NOTIFY |
+                (s.align == 1 ? BS_CENTER : s.align == 2 ? BS_RIGHT : BS_LEFT);
+        } else style |= BS_OWNERDRAW | BS_NOTIFY;
+        WCHAR *escaped = NULL;
+        if (it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&')) {
+            escaped = checkbox_caption(it->text);
+            if (!escaped) return FALSE;
+        }
+        const WCHAR *caption = it->label ? NULL : (escaped ? escaped : it->text);
+        BOOL reused = reuse_control(v, previous, it, NULL, caption);
+        if (!reused) it->control = widget(v, it, kind, caption, style);
+        free(escaped);
+        if (!reused) {
+            if (!it->control) return FALSE;
+            it->control_proc = (WNDPROC)SetWindowLongPtrW(it->control, GWLP_WNDPROC, (LONG_PTR)control_proc);
+            if (!it->control_proc) return FALSE;
+            if (it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&')) checkbox_name(it->control, it->text);
+        }
+        if (it->choice == BURIN_SELECT) return populate_select(it, &choice);
+        if (it->choice == BURIN_CHECKBOX)
+            SendMessageW(it->control, BM_SETCHECK, choice.checked ? BST_CHECKED : BST_UNCHECKED, 0);
+        return TRUE;
     }
     it->brush = CreateSolidBrush(it->bg);
     DWORD align = s.align == 1 ? SS_CENTER : s.align == 2 ? SS_RIGHT : SS_LEFT;
@@ -458,7 +621,7 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
     if (s.role == BURIN_TEXTAREA) {
         WCHAR *value = wide(s.value, TRUE);
         if (!value) return FALSE;
-        if (reuse_control(v, previous, it, value)) {
+        if (reuse_control(v, previous, it, value, NULL)) {
             free(value);
             return TRUE;
         }
@@ -501,6 +664,30 @@ static HFONT resolve_font(View *v, HDC dc, const Item *it) {
     return make_font(v, it, L"Segoe UI");
 }
 
+// Measure the combo's own copies only when the font changes. No projection
+// pointers survive the build, and ordinary resizing needs no scratch space.
+static int option_width(HDC dc, Item *it) {
+    int width = 0;
+    if (!dc || !it->options) return 0;
+    LRESULT longest = 0;
+    for (uint32_t i = 0; i < it->options; ++i) {
+        LRESULT n = SendMessageW(it->control, CB_GETLBTEXTLEN, i, 0);
+        if (n > longest) longest = n;
+    }
+    if (!longest || longest > INT_MAX) return 0;
+    WCHAR *text = calloc((size_t)longest + 1, sizeof *text);
+    if (!text) return 0;
+    HGDIOBJ old = SelectObject(dc, it->font);
+    for (uint32_t i = 0; i < it->options; ++i) {
+        LRESULT n = SendMessageW(it->control, CB_GETLBTEXT, i, (LPARAM)text);
+        SIZE size;
+        if (n > 0 && GetTextExtentPoint32W(dc, text, (int)n, &size)) width = max(width, size.cx);
+    }
+    SelectObject(dc, old);
+    free(text);
+    return width;
+}
+
 static void fonts(View *v) {
     int old_dpi = v->dpi;
     v->dpi = GetDpiForWindow(v->window);
@@ -516,7 +703,7 @@ static void fonts(View *v) {
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
         if (!it->text) continue;
-        if (it->font_family[0] && !tried_dc) {
+        if ((it->font_family[0] || it->choice == BURIN_SELECT) && !tried_dc) {
             dc = GetDC(v->window);
             tried_dc = TRUE;
         }
@@ -524,6 +711,10 @@ static void fonts(View *v) {
         it->font = resolve_font(v, dc, it);
         if (it->label) SendMessageW(it->label, WM_SETFONT, (WPARAM)it->font, TRUE);
         if (it->control) SendMessageW(it->control, WM_SETFONT, (WPARAM)it->font, TRUE);
+        if (it->choice == BURIN_SELECT) {
+            it->option_width = option_width(dc, it) + GetSystemMetricsForDpi(SM_CXVSCROLL, v->dpi) + px(v, 12);
+            SendMessageW(it->control, CB_SETDROPPEDWIDTH, it->option_width, 0);
+        }
         if (old) DeleteObject(old);
     }
     if (dc) ReleaseDC(v->window, dc);
@@ -579,6 +770,8 @@ static void preferred(View *v, HDC dc, unsigned index) {
         DrawTextW(dc, it->text, -1, &r, DT_CALCRECT | DT_NOPREFIX);
         SelectObject(dc, old);
         width = r.right;
+        if (it->choice == BURIN_CHECKBOX) width += GetSystemMetricsForDpi(SM_CXMENUCHECK, v->dpi) + px(v, 6);
+        if (it->choice == BURIN_SELECT) width = max(width, it->option_width);
     } else {
         CHILDREN(j) {
             preferred(v, dc, j);
@@ -604,6 +797,7 @@ static void measure(View *v, HDC dc, unsigned index) {
     int pad = inset(v, it), gap = px(v, it->s.gap);
     int inner = max(0, it->width-2*pad), used = 0;
     if (it->text) {
+        if (it->choice == BURIN_CHECKBOX) inner -= GetSystemMetricsForDpi(SM_CXMENUCHECK, v->dpi) + px(v, 6);
         RECT r = {0, 0, max(1, inner), 0};
         HGDIOBJ old = SelectObject(dc, it->font);
         DrawTextW(dc, it->text, -1, &r, TEXT_FLAGS | DT_CALCRECT);
@@ -611,6 +805,9 @@ static void measure(View *v, HDC dc, unsigned index) {
         GetTextMetricsW(dc, &tm);
         SelectObject(dc, old);
         used = it->label_height = max(tm.tmHeight, r.bottom);
+        if (it->choice == BURIN_CHECKBOX) used = max(used, GetSystemMetricsForDpi(SM_CYMENUCHECK, v->dpi));
+        if (it->choice == BURIN_SELECT)
+            used += gap + (int)SendMessageW(it->control, CB_GETITEMHEIGHT, (WPARAM)-1, 0) + px(v, 10);
         if (it->s.role == BURIN_TEXTAREA) used += gap + 3*tm.tmHeight;
     } else if (it->children) {
         // The app's optional maximum centres its children in the padded width.
@@ -704,6 +901,9 @@ static void place(View *v, unsigned index, int x, int y, RECT clip) {
         move_clipped(it->label, label, it->clip);
         r.top += it->label_height + px(v, it->s.gap);
     }
+    // A combo's requested height includes the expanded list.
+    if (it->choice == BURIN_SELECT)
+        r.bottom += (int)min(it->options, 8u) * (int)SendMessageW(it->control, CB_GETITEMHEIGHT, 0, 0);
     if (it->control) move_clipped(it->control, r, it->clip);
 }
 #undef CHILDREN
@@ -1583,9 +1783,9 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         button(v, it, draw);
         return TRUE;
     }
-    case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
+    case WM_CTLCOLORBTN: case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
         Item *it = current_item(v, (HWND)lp);
-        if (!it) break;
+        if (!it || (msg == WM_CTLCOLORBTN && it->choice != BURIN_CHECKBOX)) break;
         SetTextColor((HDC)wp, it->fg);
         SetBkColor((HDC)wp, it->bg);
         return (LRESULT)it->brush;
@@ -1599,6 +1799,22 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Item *it = current_item(v, (HWND)lp);
         if (!it || it->control != (HWND)lp || LOWORD(wp) != GetDlgCtrlID(it->control)) return 0;
         int event = HIWORD(wp);
+        if (it->choice == BURIN_SELECT) {
+            // Combo and button notification codes overlap.
+            if (event == CBN_SETFOCUS) {
+                v->editor = v->next_focus = NULL;
+                if (!v->restoring) reveal(v, (unsigned)(it-v->items));
+            } else if (event == CBN_SELCHANGE) {
+                LRESULT index = SendMessageW(it->control, CB_GETCURSEL, 0, 0);
+                if (index >= 0 && index < it->options && (uint32_t)index == it->selected) return 0;
+                if (index >= 0 && index < it->options && burin_ui_select(it->s.id, (uint32_t)index)) {
+                    it->selected = (uint32_t)index;
+                    if (v->refused) request_width(v);
+                } else SendMessageW(it->control, CB_SETCURSEL,
+                    it->selected == UINT32_MAX ? (WPARAM)-1 : it->selected, 0);
+            }
+            return 0;
+        }
         if (event == BN_KILLFOCUS && it->control == v->next_focus) {
             v->editor = v->next_focus = NULL;
         } else if (event == EN_CHANGE && it->s.role == BURIN_TEXTAREA) {

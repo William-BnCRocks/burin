@@ -204,13 +204,13 @@ def unique_command_ids(page):
     }""")
 
 
-def fixture_page(browser, name, width):
+def fixture_page(browser, name, width, *, live=True):
     subprocess.run([
         "zig", "build", "navigation", f"-Dcomponent-app=tests/components_{name}.zig",
         f"-Dout-dir={name}", "-Dbase-path=./", "-Dsluice=false", "-j2",
     ], check=True)
     root = Path("zig-out") / name
-    page = browser.new_page(viewport={"width": width, "height": 700})
+    page = browser.new_page(java_script_enabled=live, viewport={"width": width, "height": 700})
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -225,6 +225,102 @@ def fixture_page(browser, name, width):
     page.route("**/*", serve)
     page.goto("http://localhost/")
     return page, errors
+
+
+def empty_select(browser):
+    for live in (False, True):
+        page, errors = fixture_page(browser, "empty_select", 599, live=live)
+        form = page.locator("form")
+        sort = form.locator('[name="sort"]')
+        blank = form.locator('[name="blank"]')
+        expect(form.locator('[name="absent"]')).to_be_disabled()
+        expect(blank).to_be_enabled()
+        sort.press("Tab")
+        expect(blank).to_be_focused()
+        assert form.evaluate("""form => {
+            const needed = form.elements.namedItem("needed");
+            const data = new FormData(form);
+            return needed.options.length === 0 && needed.validity.valueMissing &&
+                !form.checkValidity() && !data.has("absent") && !data.has("needed") &&
+                data.get("blank") === "";
+        }""")
+        if not live:
+            form.get_by_role("button", name="Save").click()
+            expect(page).to_have_url("http://localhost/")
+        else:
+            page.get_by_role("button", name="Commands", exact=True).click()
+            dialog = page.get_by_role("dialog")
+            for name in ("Cycle absent", "Cycle needed"):
+                expect(dialog.get_by_role("option", name=name)).to_be_disabled()
+            expect(dialog.get_by_role("option", name="Cycle sort")).to_have_attribute("aria-selected", "true")
+            dialog.get_by_role("combobox").press("Enter")
+            expect(sort).to_have_value("date")
+        assert not errors, errors
+        page.close()
+
+
+def disclosures(browser):
+    for live in (False, True):
+        page, errors = fixture_page(browser, "disclosures", 400, live=live)
+        outer = page.locator('details > summary[data-burin-id="2"]')
+        inner = page.locator('details details > summary[data-burin-id="3"]')
+        expect(outer).to_have_text("Settings")
+        expect(inner).to_have_text("Preferences")
+        expect(page.locator("details[open]")).to_have_count(0)
+        note = page.get_by_role("textbox", name="Note")
+        if not live:
+            expect(page.locator("[data-burin-commands]")).to_have_count(0)
+            outer.click()
+            inner.click()
+            expect(note).to_be_visible()
+            outer.click()
+            expect(note).to_be_hidden()
+            page.close()
+            continue
+
+        launcher = page.get_by_role("button", name="Commands", exact=True)
+        dialog = page.get_by_role("dialog")
+        search = dialog.get_by_role("combobox")
+        settings = dialog.get_by_role("option", name="Toggle settings")
+        preferences = dialog.get_by_role("option", name="Toggle preferences")
+        cycle = dialog.get_by_role("option", name="Cycle sort")
+        sort = page.locator('select[data-burin-id="5"]')
+
+        # Disabled commands precede the first reachable summary in the palette.
+        launcher.click()
+        expect(preferences).to_be_disabled()
+        expect(cycle).to_be_disabled()
+        expect(settings).to_have_attribute("aria-selected", "true")
+        search.press("Enter")
+        expect(inner).to_be_visible()
+        launcher.click()
+        expect(cycle).to_be_disabled()
+        expect(preferences).to_have_attribute("aria-selected", "true")
+        search.press("Enter")
+        note.fill("draft")
+
+        # Leave the inner details open while its ancestor blocks both shortcuts.
+        outer.click()
+        expect(page.locator("details:not([open]) > details[open]")).to_have_count(1)
+        launcher.click()
+        expect(preferences).to_be_disabled()
+        expect(cycle).to_be_disabled()
+        search.press("Escape")
+        launcher.press("Control+i")
+        launcher.press("Control+j")
+        expect(page.locator("details details[open]")).to_have_count(1)
+        expect(sort).to_have_value("name")
+        launcher.press("Control+e")
+        expect(note).to_have_value("draft")
+        launcher.click()
+        expect(cycle).to_have_attribute("aria-selected", "true")
+        expect(search).to_have_attribute("aria-activedescendant", cycle.get_attribute("id"))
+        search.press("Escape")
+        launcher.press("Control+j")
+        expect(sort).to_have_value("date")
+        expect(note).to_have_value("draft")
+        assert not errors, errors
+        page.close()
 
 
 def headerless(browser):
@@ -356,6 +452,8 @@ if __name__ == "__main__":
         args = ["--use-gl=angle", "--use-angle=swiftshader"] if os.getenv("GITHUB_ACTIONS") == "true" else []
         browser = driver.chromium.launch(executable_path=os.getenv("CHROME"), args=args)
         commands(browser)
+        empty_select(browser)
+        disclosures(browser)
         headerless(browser)
         high_ids(browser)
         mismatched_commands(browser)

@@ -10,6 +10,7 @@
 //! Layout uses the first usable fold pane and up to 2048 boxes per frame.
 const std = @import("std");
 const ui = @import("components.zig");
+const controls = @import("component_control.zig");
 const kit = @import("kit.zig");
 const atlas = @import("atlas.zig");
 const theme = @import("theme.zig");
@@ -212,7 +213,9 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     actions.publish(f.items[0..f.count]);
     actions.component_width = f.viewport_clip[2];
     actions.clearFocus();
-    if (actions.findById(state.focus) != null) try actions.focusById(state.focus);
+    if (actions.findById(state.focus)) |item| {
+        if (item.canFocus()) try actions.focusById(state.focus);
+    }
     f.next.root = .{ .offset = scroll, .max_offset = limit };
     if (retained) |old| {
         if (old.page == state.page) f.next.retire(old);
@@ -420,7 +423,10 @@ const Frame = struct {
         return self.groupWithSummary(children, role, overrides, x, y, w, null, null);
     }
 
-    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Text, arrangement: ?ui.Layout) anyerror!f32 {
+    // An identified summary is a toggle and anonymous ones are plain text.
+    const Summary = struct { label: Text, id: u32 = 0, open: bool = false };
+
+    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Summary, arrangement: ?ui.Layout) anyerror!f32 {
         const s = ui.resolve(self.app, role, overrides);
         const bounds = try self.box();
         if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
@@ -505,7 +511,20 @@ const Frame = struct {
         self.track_index += slots;
         var focus_child: usize = 0;
         var offset: f32 = 0;
-        var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
+        var h: f32 = 0;
+        if (summary) |head| {
+            const style = self.textStyle(s, role, overrides);
+            const line = style.lineHeightPx();
+            // Keep every wrapped line clear of the first-line chevron.
+            const gutter = if (head.id == 0) 0 else @min(inner / 3, line);
+            h = try self.paragraph(head.label, x + pad + gutter, y + pad, inner - gutter, style, s.alignment);
+            if (head.id != 0) {
+                if (self.paint and gutter > 0 and self.visible(y + pad, line)) {
+                    try self.chevron(x + pad, y + pad + line / 2, gutter, style.color, head.open);
+                }
+                h = try self.toggle(head, s, .{ x, y, w, @max(44, pad + h) }) - pad;
+            }
+        }
         var seen = summary != null;
         for (children, 0..) |child, i| {
             if (!self.groupChildVisible(child, mask, i)) {
@@ -643,7 +662,13 @@ const Frame = struct {
             .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
-            .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary, null),
+            .disclosure => |d| {
+                const head: Summary = .{ .label = d.summary, .id = d.id, .open = d.id == 0 or self.state.isOpen(d) };
+                // Closed panes keep later anonymous scroll offsets stable.
+                if (!head.open and self.previous != null and !self.paint) self.ordinal += scrollports(node);
+                const shown: []const ui.Node = if (head.open) d.children else &.{};
+                return self.groupWithSummary(shown, role, overrides, x, y, w, head, null);
+            },
             .form => |form| return self.group(form.children, role, overrides, x, y, w),
             else => {},
         }
@@ -665,15 +690,20 @@ const Frame = struct {
             .link => |v| v.label,
             else => unreachable,
         };
+        // Selects cycle options on activation. Edits accept only option
+        // values, so they claim a choice rather than free-text set_value.
         const caps: u16 = switch (node) {
             .textarea, .input => Item.DEFAULT_UI_INPUT_CAPS,
             .link => Item.DEFAULT_UI_LINK_CAPS,
+            .checkbox => Item.DEFAULT_UI_TOGGLE_CAPS,
+            .select => Item.DEFAULT_UI_BUTTON_CAPS | Item.CAP_SELECT,
             else => Item.DEFAULT_UI_BUTTON_CAPS,
         };
+        const checked = node == .checkbox and self.state.fieldValue(node).len > 0;
         const value = switch (node) {
             .textarea => |f| if (self.state.fieldValue(node).len == 0) f.placeholder else self.state.fieldValue(node),
             .input => |f| if (f.kind == .password and self.state.fieldValue(node).len != 0) "********" else self.state.fieldValue(node),
-            .checkbox => if (self.state.fieldValue(node).len > 0) "[x]" else "[ ]",
+            .checkbox => if (checked) "[x]" else "[ ]",
             .select => |f| blk: {
                 for (f.options) |o| if (std.mem.eql(u8, o.value, self.state.fieldValue(node))) break :blk o.label;
                 break :blk "";
@@ -694,7 +724,9 @@ const Frame = struct {
         if (self.paint and self.visible(top, bounds.height)) {
             const r: Rect = .{ x, top, w, bounds.height };
             try self.decorate(r, s, id);
-            if (id != 0 and try self.target(id, label, caps, r)) {
+            var name: @FieldType(Item, "label") = undefined;
+            const action_label = if (node == .select) selectLabel(&name, label, value) else label;
+            if (id != 0 and try self.target(id, action_label, caps, checked, controls.enabled(node), r)) {
                 self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
@@ -713,6 +745,36 @@ const Frame = struct {
             self.reveal = top + bounds.height + 8 - self.clip[1] - self.clip[3];
         }
         return top - y + bounds.height;
+    }
+
+    fn chevron(self: *Frame, x: f32, cy: f32, gutter: f32, color: theme.Color, open: bool) !void {
+        const step = gutter / 8;
+        // Transpose the right-facing steps to point down when expanded.
+        for (0..5) |i| {
+            const along = dp(@intCast(i)) * step;
+            const inset = dp(@intCast(@min(i, 4 - i))) * step;
+            const dx = if (open) along else inset + step / 2;
+            const dy = if (open) inset + step / 2 else along;
+            try self.b.rect(x + dx, cy - 2.5 * step + dy, if (open) step else 2 * step, if (open) 2 * step else step, color, rgba(0), 0, 0);
+        }
+    }
+
+    // Publish a disclosure summary like any other control and return its height.
+    fn toggle(self: *Frame, head: Summary, s: ui.Resolved, r: Rect) !f32 {
+        if (self.paint and self.visible(r[1], r[3])) {
+            try self.b.rectId(r[0], r[1], r[2], r[3], rgba(0), rgba(0), 0, dp(s.radius), head.id);
+            if (try self.target(head.id, head.label, Item.DEFAULT_UI_TOGGLE_CAPS, head.open, true, r)) {
+                self.b.registerCursor(r[0], r[1], r[2], r[3], .pointer);
+                if (head.id == self.state.focus) try self.b.focusRing(r[0], r[1], r[2], r[3], dp(s.radius), self.focus_color);
+            }
+        }
+        if (!self.paint and head.id == self.state.focus) {
+            self.focus_measured = true;
+            self.focus_top = r[1];
+            self.focus_bottom = r[1] + r[3];
+            self.reveal = r[1] + r[3] + 8 - self.clip[1] - self.clip[3];
+        }
+        return r[3];
     }
 
     fn visible(self: *Frame, y: f32, h: f32) bool {
@@ -769,16 +831,29 @@ const Frame = struct {
         return h;
     }
 
-    fn target(self: *Frame, id: u32, label: Text, caps: u16, r: Rect) !bool {
+    // Match the widget projection's "field: option". Share space when both
+    // are long so a long field name cannot hide the current selection.
+    fn selectLabel(buf: *@FieldType(Item, "label"), field: Text, option: Text) Text {
+        const separator = ": ";
+        const room = buf.len - separator.len;
+        const n = a11y.utf8SafePrefixLen(field, room - @min(room / 2, option.len));
+        const m = a11y.utf8SafePrefixLen(option, room - n);
+        @memcpy(buf[0..n], field[0..n]);
+        @memcpy(buf[n..][0..separator.len], separator);
+        const start = n + separator.len;
+        @memcpy(buf[start..][0..m], option[0..m]);
+        return buf[0 .. start + m];
+    }
+
+    fn target(self: *Frame, id: u32, label: Text, caps: u16, checked: bool, enabled: bool, r: Rect) !bool {
         const hit = kit.intersectRects(self.clip, r);
         if (hit[2] <= 0 or hit[3] <= 0) return false;
         if (self.count == self.items.len) return error.TooManyActions;
-        var end = @min(label.len, 64);
-        while (end > 0 and end < label.len and label[end] & 0xc0 == 0x80) end -= 1;
         if (id == self.state.focus) self.next.focus_visible = hit[3] >= r[3] - 0.01;
-        self.items[self.count] = Item.initWithCaps(id, label[0..end], caps, true, hit);
+        self.items[self.count] = Item.initWithCaps(id, label, caps, enabled, hit);
+        self.items[self.count].checked = checked;
         self.count += 1;
-        return true;
+        return enabled;
     }
 };
 
@@ -2182,4 +2257,259 @@ test "opt-in app name uses ordinary text before full-width navigation" {
     try t.expectEqual(72, nav[1]);
     try t.expectEqual(0, nav[0]);
     try t.expectEqual(nav[1] + nav[3], actions.findById(2).?.rect[1]);
+}
+
+test "canvas select announces the displayed option across activation and redraw" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Choices", .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .select = .{ .id = 17, .name = "size", .label = "Size", .options = &.{
+                .{ .value = "s", .label = "Small" },
+                .{ .value = "l", .label = "Large", .selected = true },
+            } } },
+            .{ .select = .{ .id = 18, .name = "empty", .label = "Empty", .options = &.{} } },
+        } } },
+    } }} };
+    try ui.validate(app);
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    const vp = try viewport.ViewportMetrics.desktop(800, 600, 1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    const before = actions.findById(17).?.*;
+    const generation = actions.generation;
+    try t.expectEqualStrings("Size: Large", before.labelSlice());
+    try t.expectEqualStrings("Empty: ", actions.findById(18).?.labelSlice());
+    try t.expectEqual(Item.DEFAULT_UI_BUTTON_CAPS | Item.CAP_SELECT, before.capabilities_mask);
+    try t.expect(!before.checked and !before.focused);
+
+    var inbox: a11y.ActionInbox(2) = .{};
+    _ = try actions.invokeById(17, .uia_invoke, &inbox);
+    const invocation = inbox.popValidated(&actions).?;
+    try t.expectEqual(17, invocation.action_id);
+    try t.expect(try state.activate(app, invocation.action_id) == .none);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    const after = actions.findById(17).?;
+    try t.expectEqualStrings("Size: Small", after.labelSlice());
+    try t.expectEqualStrings("Empty: ", actions.findById(18).?.labelSlice());
+    try t.expectEqual(17, actions.focused_action_id);
+    try t.expect(after.focused and !after.checked);
+    try t.expectEqual(before.capabilities_mask, after.capabilities_mask);
+    try t.expectEqual(before.rect, after.rect);
+    try t.expectEqual(before.node_incarnation, after.node_incarnation);
+    try t.expectEqual(generation, actions.generation);
+}
+
+test "canvas select shares the action label budget at UTF-8 boundaries" {
+    const t = std.testing;
+    var buf: @FieldType(Item, "label") = undefined;
+    const prefix: [30]u8 = @splat('x');
+    const field = prefix ++ "猫" ++ prefix ++ "猫";
+    const option = prefix ++ "🌊" ++ prefix ++ "🌊";
+    try t.expectEqualStrings(prefix ++ "猫" ++ prefix[0..25] ++ ": 🌊", Frame.selectLabel(&buf, field, "🌊"));
+    try t.expectEqualStrings("猫: " ++ prefix ++ "🌊" ++ prefix[0..25], Frame.selectLabel(&buf, "猫", option));
+    const both = Frame.selectLabel(&buf, field, option);
+    try t.expectEqualStrings(prefix ++ ": " ++ prefix, both);
+    try t.expect(std.unicode.utf8ValidateSlice(both));
+}
+
+test "typed choice actions publish their real checked state and capabilities" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const toggle_caps = Item.DEFAULT_UI_TOGGLE_CAPS;
+    const select_caps = Item.DEFAULT_UI_BUTTON_CAPS | Item.CAP_SELECT;
+    const app: ui.App = .{ .name = "Choices", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }}, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{.{ .form = .{ .action = "/save", .children = &.{
+        .{ .checkbox = .{ .id = 1, .name = "a", .label = "A" } },
+        .{ .checkbox = .{ .id = 2, .name = "b", .label = "B", .value = "yes", .checked = true } },
+        .{ .select = .{ .id = 3, .name = "s", .label = "S", .options = &.{ .{ .value = "x", .label = "X" }, .{ .value = "y", .label = "Y" } } } },
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .checkbox = .{ .id = 4, .name = "w", .label = "Wide", .checked = true } }} }),
+        ui.arrange(.{ .scroll = true, .scroll_id = 9, .height = .{ .fixed = 90 } }, .{ .column = &.{
+            .{ .text = "Spacer" },
+            .{ .checkbox = .{ .id = 5, .name = "c", .label = "C" } },
+        } }),
+    } } }} }} };
+    try ui.validate(app);
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    var inbox: a11y.ActionInbox(8) = .{};
+    var log: a11y.ActionLog(8) = .{};
+    var state: ui.State = .{};
+    const wide = try viewport.ViewportMetrics.desktop(800, 2000, 1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(actions.findById(5).?.rect[3] < 44);
+    const geometry = [_]Rect{ actions.findById(1).?.rect, actions.findById(2).?.rect, actions.findById(3).?.rect };
+    const incarnation = actions.findById(1).?.node_incarnation;
+    const generation = actions.generation;
+    for ([_]u32{ 1, 2, 4, 5 }, [_]bool{ false, true, true, false }) |id, checked| {
+        const item = actions.findById(id).?;
+        try t.expectEqual(toggle_caps, item.capabilities_mask);
+        try t.expectEqual(checked, item.checked);
+        try t.expect(item.canFocus() and item.canInvoke());
+    }
+    // Activation cycles options; free text and toggling are not offered.
+    const select = actions.findById(3).?;
+    try t.expectEqual(select_caps, select.capabilities_mask);
+    try t.expect(!select.checked);
+
+    // Keyboard, pointer and replayed invocations all reach State.activate.
+    log.record(try actions.invokeById(1, .keyboard, &inbox));
+    const center = actions.findById(2).?.centerLogical();
+    log.record(try actions.invokeAtPoint(center[0], center[1], &inbox));
+    while (inbox.popValidated(&actions)) |inv| _ = try state.activate(app, inv.action_id);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(actions.findById(1).?.checked and !actions.findById(2).?.checked);
+    try t.expectEqual(2, actions.focused_action_id);
+    try t.expectEqual(incarnation, actions.findById(1).?.node_incarnation);
+    try t.expectEqual(generation, actions.generation);
+    for (geometry, 1..) |rect, id| try t.expectEqual(rect, actions.findById(@intCast(id)).?.rect);
+    log.rewind();
+    while (try log.replayNext(&inbox)) {}
+    while (inbox.popValidated(&actions)) |inv| _ = try state.activate(app, inv.action_id);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(!actions.findById(1).?.checked and actions.findById(2).?.checked);
+
+    // A clipped checkbox inside a scrolled port keeps its state.
+    _ = try state.activate(app, 5);
+    try t.expect(scrolls.scrollBy(9, 1e6));
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, wide, &b, &actions, &scrolls);
+    try t.expect(actions.findById(5).?.checked and actions.findById(5).?.focused);
+    try t.expectEqual(44, actions.findById(5).?.rect[3]);
+    try t.expectEqual(toggle_caps, actions.findById(5).?.capabilities_mask);
+
+    // Hidden by width, then reshown with its edit intact.
+    _ = try state.activate(app, 4);
+    for ([_]f32{ 390, 800 }) |w| {
+        state.setViewportWidth(app, w);
+        b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        _ = try drawWithScroll(app, &state, try viewport.ViewportMetrics.desktop(w, 2000, 1), &b, &actions, &scrolls);
+        try t.expectEqual(w >= 600, actions.findById(4) != null);
+    }
+    try t.expect(!actions.findById(4).?.checked);
+    try t.expectEqual(toggle_caps, actions.findById(4).?.capabilities_mask);
+}
+
+test "disclosure renders right and down chevrons beside the same wrapped label" {
+    const t = std.testing;
+    const foreground = 0x123456ff;
+    const app: ui.App = .{
+        .name = "Example",
+        .show_name = false,
+        .styles = &.{.{ .role = .disclosure, .style = .{ .foreground = foreground, .alignment = .end } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .disclosure = .{ .id = 1, .summary = "More details about this item", .children = &.{} } },
+        } }},
+    };
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    for ([_]bool{ false, true }) |open| {
+        if (open) _ = try state.activate(app, 1);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try draw(app, &state, try viewport.ViewportMetrics.desktop(150, 600, 1), &b, &actions);
+        var steps: [5]Rect = undefined;
+        var count: usize = 0;
+        var label_left: f32 = 150;
+        for (b.slice()) |inst| {
+            if (!std.mem.eql(f32, &inst.fill_rgba, &rgba(foreground))) continue;
+            if (inst.kind == @backingInt(@import("instance.zig").Kind.rect)) {
+                try t.expect(count < steps.len);
+                try t.expectEqual(0, inst.node_id);
+                steps[count] = inst.rect;
+                count += 1;
+            } else label_left = @min(label_left, inst.clip_rect[0]);
+        }
+        try t.expectEqual(steps.len, count);
+        try t.expect(label_left < 150);
+        for (steps) |r| try t.expect(r[2] > 0 and r[3] > 0 and r[0] + r[2] <= label_left);
+        const axis: usize = if (open) 1 else 0;
+        try t.expect(steps[2][axis] > steps[0][axis]);
+        try t.expectEqual(steps[0][axis], steps[4][axis]);
+        try t.expect(steps[0][1 - axis] < steps[4][1 - axis]);
+    }
+}
+
+test "identified disclosures publish a summary toggle and only open children" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Disclose", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }}, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        links(20),
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                .{ .link = .{ .id = 2, .label = "Inner", .path = "/" } },
+                .{ .checkbox = .{ .id = 3, .name = "c", .label = "C" } },
+                .{ .disclosure = .{ .id = 5, .summary = "Nested", .open = true, .children = &.{.{ .link = .{ .id = 6, .label = "Deep", .path = "/" } }} } },
+            } } },
+            .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .link = .{ .id = 4, .label = "Old", .path = "/" } }} } },
+        } } },
+    } }} };
+    try ui.validate(app);
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    var inbox: a11y.ActionInbox(8) = .{};
+    var state: ui.State = .{ .focus = 1 };
+    const vp = try viewport.ViewportMetrics.desktop(500, 240, 1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    // Focus reveals the summary below the fold.
+    const root = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(root.offset > 0);
+    const summary = actions.findById(1).?.*;
+    try t.expectEqualStrings("More", summary.labelSlice());
+    try t.expectEqual(Item.DEFAULT_UI_TOGGLE_CAPS, summary.capabilities_mask);
+    try t.expect(!summary.checked and summary.focused);
+    try t.expectEqual(44, summary.rect[3]);
+    try t.expect(summary.rect[1] >= 0 and summary.rect[1] + 44 <= 240);
+    for ([_]u32{ 2, 3, 5, 6 }) |id| try t.expect(actions.findById(id) == null);
+    // The anonymous disclosure keeps its always-expanded legacy projection.
+    try t.expect(actions.findById(4) != null);
+    const closed = try t.allocator.dupe(@import("instance.zig").Instance, b.slice());
+    defer t.allocator.free(closed);
+    const generation = actions.generation;
+
+    // An idle redraw replays the same frame and actions.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(closed), std.mem.sliceAsBytes(b.slice()));
+    try t.expectEqual(generation, actions.generation);
+
+    _ = try actions.invokeFocused(.keyboard, &inbox);
+    while (inbox.popValidated(&actions)) |inv| _ = try state.activate(app, inv.action_id);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(actions.findById(1).?.checked and actions.focused_action_id == 1);
+    try t.expectEqual(summary.node_incarnation, actions.findById(1).?.node_incarnation);
+    try t.expect(actions.generation != generation);
+    // Children appear below the summary once scrolled into view.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawScrolled(app, &state, try viewport.ViewportMetrics.desktop(500, 2000, 1), &b, &actions, 0);
+    for ([_]u32{ 2, 3, 5, 6 }) |id| try t.expect(actions.findById(id).?.rect[1] > actions.findById(1).?.rect[1]);
+    try t.expect(actions.findById(5).?.checked);
+
+    // A queued action from an open child goes stale once the summary closes.
+    _ = try actions.invokeById(2, .keyboard, &inbox);
+    _ = try state.activate(app, 1);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(inbox.popValidated(&actions) == null);
+    try t.expectError(error.UnknownControl, state.activate(app, 2));
+    try t.expect(!actions.findById(1).?.checked and actions.findById(2) == null);
+    // Toggled twice, the frame is the original one again.
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(closed), std.mem.sliceAsBytes(b.slice()));
 }

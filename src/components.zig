@@ -32,7 +32,12 @@ pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .
 pub const Option = struct { value: Text, label: Text, selected: bool = false };
 pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false };
 pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false };
-pub const Disclosure = struct { summary: Text, children: []const Node, open: bool = false };
+/// An anonymous disclosure (`id` zero) keeps the legacy projection: HTML uses
+/// browser-owned `<details>`, while canvas and native widgets always show its
+/// children because nothing can toggle it there. A nonzero `id` makes the
+/// summary a toggle in every tier. `open` is then only the initial state,
+/// and children and their actions are published only while it is open.
+pub const Disclosure = struct { summary: Text, children: []const Node, open: bool = false, id: u32 = 0 };
 /// Zero-based cell in a regular sprite sheet. Cell aspect is width:height
 /// (square icons by default), independent of the requested display size.
 pub const Sprite = struct {
@@ -710,7 +715,12 @@ const Check = struct {
             .badge, .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
             .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, inner),
             .disclosure => |d| {
-                try name(d.summary);
+                if (d.id == 0) try name(d.summary) else {
+                    // Open state shares the bounded edit entries.
+                    try self.add(d.id, d.summary);
+                    self.fields += 1;
+                    if (self.fields > max_fields) return error.TooManyFields;
+                }
                 try self.walk(d.children, depth + 1, inner);
             },
             .link => |l| try self.link(l),
@@ -825,31 +835,9 @@ pub fn validate(app: App) !void {
     try interactions.validate(app);
 }
 
-const Control = struct { node: Node, form: ?Form = null, hidden: bool = false };
-fn find(nodes: []const Node, id: u32, form: ?Form, width: ?f32) ?Control {
-    for (nodes) |raw| {
-        const n = raw.viewportContent(width) orelse continue;
-        switch (n) {
-            .styled => unreachable,
-            .card, .column, .row, .list, .list_row => |children| if (find(children, id, form, width)) |hit| return hit,
-            .fragment => |f| if (find(f.children, id, form, width)) |hit| return hit,
-            .disclosure => |d| if (find(d.children, id, form, width)) |hit| {
-                var child = hit;
-                child.hidden = child.hidden or !d.open;
-                return child;
-            },
-            .form => |f| if (find(f.children, id, f, width)) |hit| return hit,
-            .link => |l| if (l.id == id) return .{ .node = n },
-            .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .input => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .select => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
-            inline .submit, .palette_button => |b| if (b.id == id) return .{ .node = n, .form = form },
-            else => {},
-        }
-    }
-    return null;
-}
+const control_lookup = @import("component_control.zig");
+const Control = control_lookup.Control;
+const find = control_lookup.find;
 
 /// A single select initially uses its last selected option, or its first
 /// option when none is selected, matching the HTML single-select default.
@@ -915,7 +903,7 @@ pub const State = struct {
         const hit = self.visible(app, submit_id) orelse return false;
         if (hit.node != .submit) return false;
         const form = hit.form orelse return false;
-        const editor = find(form.children, editor_id, form, null) orelse return false;
+        const editor = find(form.children, editor_id, form, null, null) orelse return false;
         return editor.node == .input or editor.node == .textarea;
     }
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
@@ -924,20 +912,16 @@ pub const State = struct {
     }
     /// Commands can only invoke controls on the active page or persistent shell.
     pub fn canActivate(app: App, page: usize, id: u32) bool {
-        return activationVisibility(app, page, id) orelse false;
+        const hit = control_lookup.target(app, page, id, null) orelse return false;
+        return !hit.hidden and control_lookup.enabled(hit.node);
     }
     /// Null means the control is not an activation target on this page.
     pub fn activationVisibility(app: App, page: usize, id: u32) ?bool {
         return activationVisibilityAt(app, page, id, null);
     }
     pub fn activationVisibilityAt(app: App, page: usize, id: u32, width: ?f32) ?bool {
-        if (id == 0 or page >= app.pages.len) return null;
-        for (app.navigation) |l| if (l.id == id) return true;
-        const hit = find(app.pages[page].children, id, null, width) orelse find(app.panel, id, null, width) orelse return null;
-        return switch (hit.node) {
-            .link, .checkbox, .select, .submit => !hit.hidden,
-            else => null,
-        };
+        const hit = control_lookup.target(app, page, id, width) orelse return null;
+        return !hit.hidden;
     }
     pub fn hasControl(self: *const State, app: App, id: u32) bool {
         return self.visible(app, id) != null;
@@ -951,10 +935,31 @@ pub const State = struct {
     fn visible(self: *const State, app: App, id: u32) ?Control {
         return self.lookup(app, id, self.viewport_width);
     }
+    /// Whether an identified disclosure is open. Anonymous ones report
+    /// their declaration; canvas and native widgets still show their children.
+    pub fn isOpen(self: *const State, d: Disclosure) bool {
+        return if (self.edited(d.id)) |v| v.len != 0 else d.open;
+    }
+    /// Null unless the current projection contains this disclosure toggle.
+    pub fn disclosureOpen(self: *const State, app: App, id: u32) ?bool {
+        const hit = self.visible(app, id) orelse return null;
+        return if (hit.node == .disclosure) self.isOpen(hit.node.disclosure) else null;
+    }
+    /// Null unless an identified disclosure encloses the control at the
+    /// current width. Otherwise whether every such disclosure is open.
+    pub fn disclosedVisibility(self: *const State, app: App, id: u32) ?bool {
+        const hit = self.locate(app, id, self.viewport_width) orelse return null;
+        return if (hit.gated) !hit.closed else null;
+    }
+    // Controls inside a closed identified disclosure are absent.
     fn lookup(self: *const State, app: App, id: u32, width: ?f32) ?Control {
+        const hit = self.locate(app, id, width) orelse return null;
+        return if (hit.closed) null else hit;
+    }
+    fn locate(self: *const State, app: App, id: u32, width: ?f32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
         for (app.navigation) |l| if (l.id == id) return .{ .node = .{ .link = l } };
-        return find(app.pages[self.page].children, id, null, width) orelse find(app.panel, id, null, width);
+        return find(app.pages[self.page].children, id, null, width, self) orelse find(app.panel, id, null, width, self);
     }
     pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
         const hit = self.visible(app, id) orelse return error.UnknownControl;
@@ -972,6 +977,9 @@ pub const State = struct {
         }
         if (hit.node == .checkbox and text.len != 0 and
             !std.mem.eql(u8, text, hit.node.checkbox.value)) return error.InvalidValue;
+        return self.store(id, text);
+    }
+    fn store(self: *State, id: u32, text: Text) !void {
         for (&self.entries) |*e| {
             if (e.id != 0 and e.id != id) continue;
             @memmove(e.text[0..text.len], text);
@@ -1016,7 +1024,7 @@ pub const State = struct {
                 const next_page = pageFor(app, l.path) orelse return error.UnknownRoute;
                 for (&self.entries) |*entry| {
                     // Navigation clears passwords even in a dormant group.
-                    const control = self.lookup(app, entry.id, null) orelse continue;
+                    const control = self.locate(app, entry.id, null) orelse continue;
                     if (control.node == .input and control.node.input.kind == .password) {
                         @memset(&entry.text, 0);
                         entry.len = 0;
@@ -1027,6 +1035,7 @@ pub const State = struct {
                 return .{ .navigate = l.path };
             },
             .select => |f| {
+                if (!control_lookup.enabled(hit.node)) return error.UnknownControl;
                 const current = self.fieldValue(hit.node);
                 for (f.options, 0..) |o, i| {
                     if (std.mem.eql(u8, o.value, current)) {
@@ -1045,11 +1054,18 @@ pub const State = struct {
                 try self.edit(app, id, if (checked) "" else f.value);
                 return .none;
             },
+            .disclosure => |d| {
+                try self.store(id, if (self.isOpen(d)) "" else "open");
+                return .none;
+            },
             .submit => |b| {
                 const form = hit.form orelse return error.MissingForm;
                 if (b.validate) if (self.required(form.children)) |field| {
-                    // Never focus a control the current viewport hides.
-                    self.focus = if (self.visible(app, field) != null) field else id;
+                    // Keep focus on the submitter for hidden or disabled fields.
+                    self.focus = id;
+                    if (self.visible(app, field)) |invalid| {
+                        if (control_lookup.enabled(invalid.node)) self.focus = field;
+                    }
                     return error.Required;
                 };
                 self.focus = id;
@@ -1927,4 +1943,80 @@ test "palette buttons are ordinary submit-styled controls that open commands" {
         try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = &.{} }}, .panel = nodes }));
         try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = nodes }} }));
     }
+}
+
+test "identified disclosures own their open state and gate their controls" {
+    const t = std.testing;
+    const inner: Node = .{ .disclosure = .{ .id = 12, .summary = "Inner", .open = true, .children = &.{
+        .{ .checkbox = .{ .id = 13, .name = "c", .label = "C" } },
+    } } };
+    const page = [_]Node{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .id = 10, .summary = "Advanced", .children = &.{
+                .{ .input = .{ .id = 11, .name = "note", .label = "Note" } },
+                inner,
+            } } },
+            .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .submit = .{ .id = 14, .label = "Old", .name = "a", .value = "old" } }} } },
+            arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .disclosure = .{ .id = 16, .summary = "Wide", .children = &.{} } }} }),
+            .{ .submit = .{ .id = 15, .label = "Save", .name = "a", .value = "save" } },
+        } } },
+    };
+    const app: App = .{ .name = "Disclose", .pages = &.{.{ .path = "/", .title = "Home", .children = &page }} };
+    try validate(app);
+    var state: State = .{};
+    try t.expectEqual(false, state.disclosureOpen(app, 10).?);
+    // Closed children are absent, so stale activations and edits fail.
+    for ([_]u32{ 11, 12, 13 }) |id| try t.expect(!state.hasControl(app, id));
+    try t.expectError(error.UnknownControl, state.activate(app, 13));
+    try t.expectError(error.UnknownControl, state.edit(app, 11, "x"));
+    try t.expectError(error.NotEditable, state.edit(app, 10, "open"));
+    try t.expectEqual(false, state.disclosedVisibility(app, 11).?);
+    // Anonymous disclosures keep their legacy, ungated controls.
+    try t.expect(state.hasControl(app, 14) and state.disclosedVisibility(app, 14) == null);
+    try t.expectEqual(true, State.activationVisibility(app, 0, 10).?);
+    try t.expectEqual(false, State.activationVisibility(app, 0, 13).?);
+    // The submit still includes editors a closed disclosure hides.
+    try t.expect(state.submitsEditor(app, 15, 11));
+
+    try t.expect(try state.activate(app, 10) == .none);
+    try t.expectEqual(10, state.focus);
+    for ([_]u32{ 11, 12, 13 }) |id| try t.expect(state.hasControl(app, id));
+    try t.expectEqual(true, state.disclosedVisibility(app, 13).?);
+    try state.edit(app, 11, "draft");
+    _ = try state.activate(app, 12);
+    try t.expect(!state.hasControl(app, 13) and state.hasControl(app, 11));
+    // Closing twice and reopening restores each level and keeps the edit.
+    _ = try state.activate(app, 10);
+    try t.expect(!state.hasControl(app, 11) and !state.hasControl(app, 12));
+    try t.expectEqualStrings("draft", state.value(11));
+    _ = try state.activate(app, 10);
+    try t.expectEqualStrings("draft", state.currentValue(app, 11));
+    try t.expect(!state.hasControl(app, 13));
+    _ = try state.activate(app, 12);
+    try t.expect(state.hasControl(app, 13));
+
+    // Viewport ranges apply to the summary like any control.
+    state.setViewportWidth(app, 400);
+    try t.expectError(error.UnknownControl, state.activate(app, 16));
+    state.setViewportWidth(app, 800);
+    _ = try state.activate(app, 16);
+    try t.expect(state.isOpen(.{ .id = 16, .summary = "Wide", .children = &.{} }));
+
+    // IDs are shared with every control and the open state is bounded.
+    const duplicate: App = .{ .name = "Disclose", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .link = .{ .id = 3, .label = "Home", .path = "/" } },
+        .{ .disclosure = .{ .id = 3, .summary = "More", .children = &.{} } },
+    } }} };
+    try t.expectError(error.InvalidId, validate(duplicate));
+    const blank: App = .{ .name = "Disclose", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .disclosure = .{ .id = 3, .summary = " ", .children = &.{} } },
+    } }} };
+    try t.expectError(error.EmptyName, validate(blank));
+    var nodes: [max_fields]Node = undefined;
+    for (&nodes, 1..) |*n, i| n.* = .{ .checkbox = .{ .id = @intCast(i), .name = "c", .label = "C" } };
+    const full: App = .{ .name = "Disclose", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/", .children = &nodes } },
+        .{ .disclosure = .{ .id = 999, .summary = "More", .children = &.{} } },
+    } }} };
+    try t.expectError(error.TooManyFields, validate(full));
 }

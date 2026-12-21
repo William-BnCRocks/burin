@@ -50,7 +50,8 @@ static jbyteArray byte_array(JNIEnv *env, jsize n) {
 }
 
 static jintArray int_array(JNIEnv *env, jsize n) {
-    (void)env; (void)n;
+    (void)env;
+    assert(n == 25);
     return failed() ? NULL : (jintArray)&token;
 }
 
@@ -60,7 +61,8 @@ static void put_bytes(JNIEnv *env, jbyteArray a, jsize start, jsize n, const jby
 }
 
 static void put_ints(JNIEnv *env, jintArray a, jsize start, jsize n, const jint *data) {
-    (void)env; (void)a; (void)start; (void)n; (void)data;
+    (void)env; (void)a; (void)data;
+    assert(start == 0 && n == 25);
     failed();
 }
 

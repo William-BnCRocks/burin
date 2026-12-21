@@ -10,7 +10,7 @@ import android.view.ViewTreeObserver;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
-import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.TextView;
 
@@ -33,6 +33,14 @@ public final class ComponentsVisibility extends Activity {
 
     private static void check(boolean ok, String what) {
         if (!ok) throw new AssertionError(what);
+    }
+
+    private CheckBox compactChoice(boolean checked) {
+        View field = find(root, "Compact");
+        if (field == null) return null;
+        check(field instanceof CheckBox, "compact checkbox");
+        CheckBox box = (CheckBox)field;
+        return box.isChecked() == checked ? box : null;
     }
 
     private static View find(View view, String label) {
@@ -159,11 +167,11 @@ public final class ComponentsVisibility extends Activity {
         expectSelection(draft, 1, 3);
         size(root, px(600, density));
         check(find(root, "Sidebar") != null, "at 600");
-        View compact = find(root, "Compact: [ ]");
-        check(compact instanceof Button, "compact button");
+        View compact = compactChoice(false);
+        check(compact != null, "compact unchecked");
         compact.setFocusableInTouchMode(true);
         check(compact.requestFocus() && toggleShortcut(), "focus and toggle");
-        check(find(root, "Compact: [x]") == compact && compact.hasFocus(), "choice focus");
+        check(compactChoice(true) == compact && compact.hasFocus(), "choice focus");
         View saveButton = find(root, "Save");
         saveButton.setFocusableInTouchMode(true);
         check(saveButton.requestFocus(), "focus save");
@@ -173,8 +181,8 @@ public final class ComponentsVisibility extends Activity {
         toggleShortcut();
         save(CHECKED);
         size(root, px(700, density));
-        View returning = find(root, "Compact: [x]");
-        check(returning instanceof Button && returning != compact, "compact returns checked");
+        View returning = compactChoice(true);
+        check(returning != null && returning != compact, "compact returns checked");
         compact.performClick();
         save(CHECKED);
         returning.performClick();
@@ -215,7 +223,7 @@ public final class ComponentsVisibility extends Activity {
             check(rebuilds == before + (next == band ? 0 : 1), "projection at " + width);
             check(editor("Draft") == draft && tracks(draft).getChildCount() == next + 1,
                     "retained tracks at " + width);
-            check((find(root, "Compact: [ ]") instanceof Button) == (next == 1),
+            check((compactChoice(false) != null) == (next == 1) && compactChoice(true) == null,
                     "compact visibility at " + width);
             expectSelection(draft, 1, 3);
             band = next;
@@ -260,10 +268,10 @@ public final class ComponentsVisibility extends Activity {
         check(!note.isAttachedToWindow() && root.findFocus() != note, "hidden focus");
         save(null);
         size(root, px(700, density));
-        find(root, "Compact: [ ]").performClick();
-        check(find(root, "Compact: [x]") != null, "choice with a hidden refusal");
-        find(root, "Compact: [x]").performClick();
-        check(find(root, "Compact: [ ]") != null, "choice restored");
+        compactChoice(false).performClick();
+        check(compactChoice(true) != null, "choice with a hidden refusal");
+        compactChoice(true).performClick();
+        check(compactChoice(false) != null, "choice restored");
         save(null);
         check(find(root, "Sidebar").performClick(), "same-page link");
         save(null);
@@ -361,8 +369,8 @@ public final class ComponentsVisibility extends Activity {
         check(model == logical, "retained model width " + model + ", expected " + logical);
         boolean sidebar = find(root, "Sidebar") != null;
         boolean inspector = find(root, "Inspector") != null;
-        boolean clear = find(root, "Compact: [ ]") != null;
-        boolean checked = find(root, "Compact: [x]") != null;
+        boolean clear = compactChoice(false) != null;
+        boolean checked = compactChoice(true) != null;
         check(sidebar == (logical >= 600), "sidebar " + sidebar + " at " + logical);
         check(inspector == (logical >= 900), "inspector " + inspector + " at " + logical);
         check(clear == (logical >= 600 && logical < 900) && !checked,

@@ -53,6 +53,27 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = used;
     return tree;
 }
+static BOOL Projected(uint32_t id);
+static BOOL checked;
+int burin_ui_choice(uint32_t id, BurinChoice *out) {
+    if (!out) return 0;
+    *out = (BurinChoice){0};
+    if (id != 93 || !Projected(id)) return 0;
+    *out = (BurinChoice){.kind = BURIN_CHECKBOX, .checked = checked, .selected = UINT32_MAX,
+        .label = "Notify", .label_len = sizeof("Notify") - 1};
+    return 1;
+}
+const char *burin_ui_option_label(uint32_t id, uint32_t index, size_t *length) {
+    (void)id;
+    (void)index;
+    if (length) *length = 0;
+    return NULL;
+}
+int burin_ui_select(uint32_t id, uint32_t index) {
+    (void)id;
+    (void)index;
+    return 0;
+}
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
 // Drafts over eight bytes are refused, as an overlong value would be. The
 // note with ID 3 keeps its last accepted value.
@@ -71,6 +92,10 @@ static BOOL Projected(uint32_t id) {
     for (uint32_t i = 0; id && i < used; ++i) if (tree[i].id == id) return YES;
     return NO;
 }
+static BOOL expanded;
+int burin_ui_disclosure_state(uint32_t id) {
+    return id == 91 && Projected(id) ? expanded : -1;
+}
 // Only the ID marks the palette button. Label and role are never consulted.
 static uint32_t paletteButton = 78;
 int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
@@ -82,6 +107,8 @@ int burin_ui_activate(uint32_t id) {
     ++calls;
     if (!Projected(id)) return -1;
     if (id == paletteButton && enabled) return burin_ui_command_event(1, id, NULL, 0) ? 4 : 0;
+    if (id == 91) expanded = !expanded;
+    if (id == 93) checked = !checked;
     activated = id;
     return 1;
 }
@@ -413,9 +440,11 @@ static BOOL CheckScrollRow(BOOL tracked) {
 #if TARGET_OS_IOS
 typedef UIButton TestButton;
 typedef UITextField TestSearch;
+typedef UITextView TestEditor;
 #else
 typedef NSButton TestButton;
 typedef NSSearchField TestSearch;
+typedef NSTextView TestEditor;
 #endif
 
 static void Click(TestButton *button) {
@@ -425,6 +454,121 @@ static void Click(TestButton *button) {
     [button performClick:nil];
 #endif
 }
+
+static BOOL CheckDisclosure(void) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    Push(BURIN_APP, "Example");
+    Push(BURIN_PAGE, "Inbox");
+    // Identical titles and values. Only the ABI state changes on activation.
+    Push(BURIN_SUBMIT, "詳細");
+    tree[2].id = 91;
+    Push(BURIN_SUBMIT, "詳細");
+    tree[3].id = 92;
+    // Neither opening nor closing the disclosure hides this editor.
+    Push(BURIN_TEXTAREA, "Note");
+    tree[4].id = 3;
+    memcpy(noteValue, "draft", sizeof("draft"));
+    tree[4].value = noteValue;
+    Push(BURIN_SUBMIT, "Notify");
+    tree[5].id = 93;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    expanded = NO;
+    checked = NO;
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 540, 520);
+    NSRange selection = NSMakeRange(1, 3);
+    // Open, close, toggle the sibling checkbox, then use the ordinary submit.
+    for (int step = 0; step < 4; ++step) {
+        TestButton *button = (TestButton *)[host viewWithTag:91];
+        TestButton *submit = (TestButton *)[host viewWithTag:92];
+        TestEditor *editor = (TestEditor *)[host viewWithTag:3];
+        if (![editor isKindOfClass:[TestEditor class]]) return NO;
+        if (!button || !submit || expanded != (step == 1) ||
+            ![button.accessibilityLabel isEqual:@"詳細"] || ![submit.accessibilityLabel isEqual:@"詳細"]) return NO;
+#if TARGET_OS_IOS
+        UISwitch *toggle = (UISwitch *)[host viewWithTag:93];
+        if (![toggle isKindOfClass:UISwitch.class] || toggle.on != (step == 3)) return NO;
+        if (!step && ![editor becomeFirstResponder]) return NO;
+        if (!editor.isFirstResponder) return NO;
+        NSString *value = expanded ? NSLocalizedString(@"Expanded", @"Disclosure state") :
+            NSLocalizedString(@"Collapsed", @"Disclosure state");
+        if (![button.configuration.attributedTitle.string isEqual:@"詳細"] ||
+            ![submit.configuration.attributedTitle.string isEqual:@"詳細"] ||
+            ![button.accessibilityValue isEqual:value] || submit.accessibilityValue.length) return NO;
+#else
+        NSButton *toggle = (NSButton *)[host viewWithTag:93];
+        if (![toggle isKindOfClass:NSButton.class] || (toggle.state == NSControlStateValueOn) != (step == 3)) return NO;
+        if (!step && ![window makeFirstResponder:editor]) return NO;
+        if (window.firstResponder != editor) return NO;
+        if (![button.title isEqual:@"詳細"] || ![submit.title isEqual:@"詳細"] ||
+            ![button.accessibilityRole isEqual:NSAccessibilityDisclosureTriangleRole] ||
+            ![button.accessibilityValue isEqual:@(expanded)] ||
+            button.isAccessibilityExpanded != expanded ||
+            ![submit.accessibilityRole isEqual:NSAccessibilityButtonRole]) return NO;
+#endif
+        if (!step) editor.selectedRange = selection;
+        if (!NSEqualRanges(editor.selectedRange, selection)) return NO;
+        if (step == 2) {
+#if TARGET_OS_IOS
+            toggle.on = YES;
+            [toggle sendActionsForControlEvents:UIControlEventValueChanged];
+#else
+            Click(toggle);
+#endif
+        } else Click(step < 2 ? button : submit);
+    }
+    if (activated != 92 || expanded || !checked) return NO;
+#if !TARGET_OS_IOS
+    // A keyboard activation can replace the focused button. A second
+    // activation should reach the same control without an intervening Tab.
+    for (NSNumber *identity in @[@91, @93]) {
+        NSButton *button = (NSButton *)[host viewWithTag:identity.integerValue];
+        if (!button || ![window makeFirstResponder:button]) return NO;
+        for (int press = 0; press < 2; ++press) {
+            Click(button);
+            button = (NSButton *)[host viewWithTag:identity.integerValue];
+            if (!button || window.firstResponder != button || activated != identity.unsignedIntValue) return NO;
+            if (identity.intValue == 91 ? expanded != (press == 0) : checked != (press == 1)) return NO;
+        }
+    }
+#endif
+    return YES;
+}
+
+#if TARGET_OS_IOS
+static BOOL CheckChoiceAnchors(UIView *surface) {
+    UIView *original = [surface valueForKey:@"controls"];
+    UIView *controls = [[UIView alloc] initWithFrame:surface.bounds];
+    [surface addSubview:controls];
+    [surface setValue:controls forKey:@"controls"];
+    UIView *panel = [surface valueForKey:@"panel"];
+    UISwitch *toggle = [UISwitch new];
+    UIPickerView *picker = [[UIPickerView alloc] initWithFrame:CGRectMake(0, 0, 300, 162)];
+    UISwitch *unrelated = [UISwitch new];
+    unrelated.tag = 76;
+    [controls addSubview:unrelated];
+    [controls addSubview:toggle];
+    [controls addSubview:picker];
+    toggle.tag = picker.tag = 77;
+    toggle.frame = CGRectMake(0, 20, 51, 31);
+    for (UIView *anchor in @[toggle, picker]) {
+        toggle.hidden = anchor == picker;
+        [surface setNeedsLayout];
+        [surface layoutIfNeeded];
+        if (fabs(CGRectGetMinY(panel.frame) - CGRectGetMaxY(anchor.frame)) > 1) return NO;
+    }
+    [surface setValue:original forKey:@"controls"];
+    [controls removeFromSuperview];
+    return YES;
+}
+#endif
 
 static BOOL CheckCommands(void) {
     used = 0;
@@ -476,6 +620,9 @@ static BOOL CheckCommands(void) {
     Click(items[0]);
     Resize(host, 360, 420);
     if (mode != 2 || !search.hidden || !FindLabel(surface, @"Review the current file.")) return NO;
+#if TARGET_OS_IOS
+    if (!CheckChoiceAnchors(surface)) return NO;
+#endif
     Click([surface valueForKey:@"dismiss"]);
     if (mode || !surface.hidden) return NO;
 #if !TARGET_OS_IOS
@@ -511,12 +658,6 @@ static BOOL CheckCommands(void) {
     [(NSTimer *)[surface valueForKey:@"expiry"] fire];
     return !sequence && surface.hidden;
 }
-
-#if TARGET_OS_IOS
-typedef UITextView TestEditor;
-#else
-typedef NSTextView TestEditor;
-#endif
 
 static void Type(TestEditor *field, NSString *text) {
 #if TARGET_OS_IOS
@@ -1153,6 +1294,7 @@ int main(void) {
 #endif
         if (!CheckRowTracks(BURIN_COLUMN, 1080) || !CheckRowTracks(BURIN_CARD, 1080) ||
             !CheckRowTracks(BURIN_FORM, 1080) || !CheckRowTracks(BURIN_COLUMN, 0)) return 17;
+        if (!CheckDisclosure()) return 18;
         return 0;
     }
 }

@@ -139,6 +139,18 @@ jobs:
           cc -Iinclude -Wall -Wextra -Werror tests/components_field_fonts_gtk.c hosts/linux/burin_components_gtk.c \
             "$RUNNER_TEMP/field-fonts/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/field-font-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/field-font-test"
+      - name: Exercise typed choices through C, GTK and Android JNI
+        run: |
+          zig build components -Dcomponent-app=tests/components_choices.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/choices"
+          archive="$RUNNER_TEMP/choices/lib/libburin-components.a"
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/components_choices.c "$archive" -o "$RUNNER_TEMP/choices-c"
+          "$RUNNER_TEMP/choices-c"
+          cc -Wall -Wextra -Werror -Iinclude tests/components_choices_gtk.c hosts/linux/burin_components_gtk.c \
+            "$archive" $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/choices-gtk"
+          GTK_OVERLAY_SCROLLING=0 G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/choices-gtk"
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            hosts/android/burin_components_jni.c tests/android_choices_jni.c "$archive" -o "$RUNNER_TEMP/choices-jni"
+          "$RUNNER_TEMP/choices-jni"
       - name: Check Android JNI frame cleanup on allocation and callback failures
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
@@ -229,8 +241,11 @@ jobs:
           fi
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
           javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java \
-            tests/ComponentSmoke.java tests/FontSmoke.java tests/ComponentsVisibility.java \
+            tests/ComponentSmoke.java tests/AndroidChoicesSmoke.java tests/AndroidChoiceCommandsSmoke.java \
+            tests/FontSmoke.java tests/ComponentsVisibility.java \
             tests/AndroidDraftNavigationSmoke.java tests/AndroidNavigationSmoke.java
+          zig build components -Dcomponent-app=tests/components_android_choices.zig -Dtarget=x86_64-linux-android \
+            -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/android-choice-commands"
           for arch in aarch64 x86_64; do
             zig build components -Dtarget="$arch-linux-android" -Doptimize=ReleaseSmall -Dsluice=false
             "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
@@ -306,6 +321,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\layout-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig build components "-Dcomponent-app=tests/components_choices.zig" -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix choices-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_choices_windows.c choices-out/lib/burin-components.lib -luser32 -lgdi32 -lole32 -loleacc -loleaut32 -luuid -o choices-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\choices-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig build components "-Dcomponent-app=examples/visibility.zig" -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix visibility-out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows_visibility.c visibility-out/lib/burin-components.lib -luser32 -lgdi32 -o visibility-test.exe
@@ -351,6 +372,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Exercise typed choices in AppKit
+        run: bash tests/components_apple_choices.sh --mac-only
       - name: Exercise AppKit command focus and keyboard routing
         run: |
           zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
@@ -406,7 +429,7 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m tests/components_apple_visibility.m tests/components_apple_viewport.m tests/ios_resize.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_choices.m tests/components_apple_pages.m tests/components_apple_visibility.m tests/components_apple_viewport.m tests/ios_resize.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \

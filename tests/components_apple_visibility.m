@@ -79,6 +79,27 @@ static id Button(View *host, NSString *title) {
     return nil;
 }
 
+static BOOL SetCompact(View *host, BOOL checked) {
+#if TARGET_OS_IOS
+    UISwitch *toggle = (UISwitch *)[host viewWithTag:5];
+    if (![toggle isKindOfClass:UISwitch.class] || ![toggle.accessibilityLabel isEqual:@"Compact"] ||
+        toggle.on == checked) return NO;
+    toggle.on = checked;
+    DispatchControlEvent(toggle, UIControlEventValueChanged);
+    toggle = (UISwitch *)[host viewWithTag:5];
+    if (![toggle isKindOfClass:UISwitch.class] || ![toggle.accessibilityLabel isEqual:@"Compact"] ||
+        toggle.on != checked) return NO;
+#else
+    NSButton *toggle = Button(host, @"Compact");
+    if (toggle.tag != 5 || toggle.state != (checked ? NSControlStateValueOff : NSControlStateValueOn)) return NO;
+    [toggle performClick:nil];
+    toggle = Button(host, @"Compact");
+    if (toggle.tag != 5 || toggle.state != (checked ? NSControlStateValueOn : NSControlStateValueOff)) return NO;
+#endif
+    BurinChoice choice;
+    return burin_ui_choice(5, &choice) && choice.kind == BURIN_CHECKBOX && choice.checked == (uint32_t)checked;
+}
+
 // Command rows carry plain titles rather than configurations.
 static id Titled(View *host, NSString *prefix) {
 #if TARGET_OS_IOS
@@ -351,10 +372,8 @@ static int Check(void) {
     Resize(host, 700, 90);
     if (!Matches(host, 700) || Field(host, @"Inspector") || rejections != 3) return 76;
     Type(Field(host, @"Draft"), @"alpha");
-    Press(Button(host, @"Compact: [ ]"));
-    if (!Button(host, @"Compact: [x]")) return 77;
-    Press(Button(host, @"Compact: [x]"));
-    if (!Button(host, @"Compact: [ ]")) return 85;
+    if (!SetCompact(host, YES)) return 77;
+    if (!SetCompact(host, NO)) return 85;
     if (Submit(host) || !Shown(host, hidden) || rejections != 3) return 78;
     // A link back to the same page keeps the page and its refused draft.
     Press(Button(host, @"Sidebar"));

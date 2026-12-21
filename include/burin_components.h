@@ -1,6 +1,7 @@
 #ifndef BURIN_COMPONENTS_H
 #define BURIN_COMPONENTS_H
 #include <stdint.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -36,6 +37,26 @@ float burin_ui_viewport_width(void);
 // APP padding, limited to this value. The root background still fills the view.
 uint16_t burin_ui_max_width(void);
 const BurinElement *burin_ui_elements(uint32_t *count);
+// Interactive disclosure in the current projection: 0 collapsed, 1 expanded.
+// Returns -1 for hidden, missing, anonymous or other controls.
+int burin_ui_disclosure_state(uint32_t id);
+// Choices still project as SUBMIT with legacy display text and empty value.
+// Query current projected IDs after burin_ui_elements. Reproject after a
+// visibility change or navigation. Labels borrow UTF-8 bytes from the app
+// (no terminating NUL guaranteed). All indices are zero based.
+enum BurinChoiceKind { BURIN_CHECKBOX = 1, BURIN_SELECT = 2 };
+typedef struct BurinChoice {
+    uint32_t kind, checked, selected, count; // UINT32_MAX selected when none
+    const char *label;
+    size_t label_len;
+} BurinChoice;
+// Returns 1 on success. Invalid calls return 0/NULL and clear supplied
+// outputs. Both out and length are required by their respective queries.
+int burin_ui_choice(uint32_t id, BurinChoice *out);
+const char *burin_ui_option_label(uint32_t id, uint32_t index, size_t *length);
+// Returns 1 for an accepted selection, 0 without mutation on failure.
+// Toggle checkboxes with burin_ui_activate. Query again for current state.
+int burin_ui_select(uint32_t id, uint32_t index);
 // Parallel to the most recent successful element projection. Copy layout
 // records together with the elements before the next call to burin_ui_elements.
 // Parent and child properties are independent: a group can occupy a track
@@ -86,7 +107,7 @@ void burin_ui_reset(void);
 // bits 8..11, editable in bit 12. Hosts suppress repeats and IME composition.
 // Returns 0 ignored, 1 refresh command UI, 2 activate get(10,0) normally.
 int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32_t len);
-// 0 enabled, 1 mode (0 closed, 1 palette, 2 popover), 2 count, 3 selected,
+// 0 enabled, 1 mode (0 closed, 1 palette, 2 popover), 2 count, 3 selected (count if none while open),
 // 4 enabled[index], 5 notice ID, 6 urgent, 7 anchor, 8 remaining ms,
 // 9 focus return ID, 10 activation target, 11 last announcement ID,
 // 12 last announcement urgent, 13 command count, 14 activation ID[index],

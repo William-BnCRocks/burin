@@ -64,10 +64,10 @@ static void Cap(UIStackView *root, UIView *view, uint16_t limit) {
     [NSLayoutConstraint activateConstraints:@[fill, [view.widthAnchor constraintLessThanOrEqualToConstant:limit]]];
 }
 
-static UILabel *Label(const BurinElement *element) {
+static UILabel *Label(const BurinElement *element, NSString *text) {
     BurinElement e = *element;
     UILabel *label = [UILabel new];
-    label.text = String(e.text);
+    label.text = text;
     label.numberOfLines = 0;
     label.font = Font(element);
     label.textColor = Color(e.foreground);
@@ -77,7 +77,7 @@ static UILabel *Label(const BurinElement *element) {
     return label;
 }
 
-@interface BurinComponentView : UIView <UITextViewDelegate>
+@interface BurinComponentView : UIView <UITextViewDelegate, UIPickerViewDataSource, UIPickerViewDelegate>
 @property(nonatomic, copy) BurinEffect effect;
 - (void)activateControl:(uint32_t)identity;
 @end
@@ -205,7 +205,7 @@ static UILabel *Label(const BurinElement *element) {
 }
 
 - (void)layoutSubviews {
-    if ([self adoptViewportWidth]) [self reprojectViewport];
+    if ([self adoptViewportWidth]) [self reprojectKeepingHiddenFocus:YES];
     [super layoutSubviews];
 }
 
@@ -214,9 +214,12 @@ static UILabel *Label(const BurinElement *element) {
     [self setNeedsLayout];
 }
 
-- (void)reprojectViewport {
+// Resizing can temporarily hide an editor. Closing a disclosure should
+// release it, while leaving a visible sibling's selection intact.
+- (void)reprojectKeepingHiddenFocus:(BOOL)keepHidden {
     UIView *focused = CommandResponder(self);
-    if ([_fields containsObject:(UITextView *)focused]) {
+    BOOL editing = [_fields containsObject:(UITextView *)focused];
+    if (editing) {
         _focusTarget = (uint32_t)focused.tag;
         _focusSelection = ((UITextView *)focused).selectedRange;
     } else if (focused && focused != self) {
@@ -231,11 +234,12 @@ static UILabel *Label(const BurinElement *element) {
     [self render];
     if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;
     [self restoreDrafts];
+    if (!keepHidden && !editing) return;
     UITextView *target = nil;
     for (UITextView *field in _fields)
         if (_focusTarget && (uint32_t)field.tag == _focusTarget) target = field;
-    // A hidden target is remembered until another control takes focus.
     if (!target) {
+        if (!keepHidden) _focusTarget = 0;
         if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
         return;
     }
@@ -358,18 +362,60 @@ static UILabel *Label(const BurinElement *element) {
     return saved;
 }
 
-// A shorter committed value frees projection space, so a width this
-// projection refused is offered again by the next layout.
-- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
-    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+// A commit can free projection space. Leave the controls mounted until layout.
+- (void)retryRefusedWidth {
+    if (_refusedWidth) {
         _refusedWidth = 0;
         [self setNeedsLayout];
     }
 }
 
+- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
+    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        [self retryRefusedWidth];
+}
+
 - (void)textViewDidChange:(UITextView *)field {
     [self save:field];
     if (_viewportPending) [self setNeedsLayout];
+}
+
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)picker {
+    (void)picker;
+    return 1;
+}
+
+- (NSInteger)pickerView:(UIPickerView *)picker numberOfRowsInComponent:(NSInteger)component {
+    (void)component;
+    return [_snapshot choice:(uint32_t)picker.tag].options.count;
+}
+
+- (NSString *)pickerView:(UIPickerView *)picker titleForRow:(NSInteger)row forComponent:(NSInteger)component {
+    (void)component;
+    NSArray *options = [_snapshot choice:(uint32_t)picker.tag].options;
+    return (NSUInteger)row < options.count ? options[row] : nil;
+}
+
+- (void)pickerView:(UIPickerView *)picker didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
+    if (!_root || ![picker isDescendantOfView:_root]) return;
+    BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)picker.tag];
+    uint32_t previous = choice.selected;
+    if (![choice selectIndex:row]) {
+        if (choice.selected < choice.options.count)
+            [picker selectRow:choice.selected inComponent:component animated:NO];
+        [self showRefusal:YES];
+    } else {
+        if (previous != choice.selected) [self retryRefusedWidth];
+        if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+    }
+    if (choice.selected < choice.options.count) picker.accessibilityValue = choice.options[choice.selected];
+}
+
+- (void)toggle:(UISwitch *)sender {
+    if (!_root || ![sender isDescendantOfView:_root]) return;
+    // Restore the committed state if activation is blocked by an editor.
+    [self activateControl:(uint32_t)sender.tag];
+    if ([sender isDescendantOfView:_root]) sender.on = [_snapshot choice:(uint32_t)sender.tag].checked;
 }
 
 - (void)activate:(UIButton *)sender {
@@ -414,8 +460,12 @@ static UILabel *Label(const BurinElement *element) {
             _viewportWidth = width;
             _refusedWidth = 0;
         }
-        [self render];
-        [self restoreDrafts];
+        if ([_snapshot choice:identity] || [_snapshot disclosureState:identity]) {
+            [self reprojectKeepingHiddenFocus:NO];
+        } else {
+            [self render];
+            [self restoreDrafts];
+        }
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
@@ -459,10 +509,7 @@ static UILabel *Label(const BurinElement *element) {
     }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
-    if (_refusedWidth) {
-        _refusedWidth = 0;
-        [self setNeedsLayout];
-    }
+    [self retryRefusedWidth];
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (UITextView *field in [_fields copy]) {
@@ -510,7 +557,8 @@ static UILabel *Label(const BurinElement *element) {
             parent = Stack((BurinElement){ .role = BURIN_COLUMN });
             [group addSlot:parent track:layout element:e];
         }
-        NSString *text = String(e.text);
+        BurinChoiceSnapshot *choice = e.role == BURIN_SUBMIT ? [next choice:e.id] : nil;
+        NSString *text = choice.label ?: String(e.text);
         switch (e.role) {
             case BURIN_END:
                 [parents removeLastObject];
@@ -531,7 +579,7 @@ static UILabel *Label(const BurinElement *element) {
                 break;
             }
             case BURIN_TEXTAREA: {
-                [parent addArrangedSubview:Label(&items[i])];
+                [parent addArrangedSubview:Label(&items[i], text)];
                 UITextView *field = [UITextView new];
                 field.tag = e.id;
                 if (burin_ui_password(e.id)) {
@@ -557,6 +605,37 @@ static UILabel *Label(const BurinElement *element) {
                 break;
             }
             case BURIN_LINK: case BURIN_SUBMIT: {
+                if (choice) {
+                    UIStackView *box = Stack(e);
+                    UILabel *label = Label(&items[i], text);
+                    label.isAccessibilityElement = NO;
+                    [box addArrangedSubview:label];
+                    if (choice.kind == BURIN_CHECKBOX) {
+                        box.axis = UILayoutConstraintAxisHorizontal;
+                        box.alignment = UIStackViewAlignmentCenter;
+                        UISwitch *toggle = [UISwitch new];
+                        toggle.tag = e.id;
+                        toggle.on = choice.checked;
+                        toggle.accessibilityLabel = text;
+                        [toggle addTarget:self action:@selector(toggle:) forControlEvents:UIControlEventValueChanged];
+                        [box addArrangedSubview:toggle];
+                    } else {
+                        UIPickerView *picker = [UIPickerView new];
+                        picker.tag = e.id;
+                        picker.accessibilityLabel = text;
+                        picker.dataSource = self;
+                        picker.delegate = self;
+                        picker.userInteractionEnabled = choice.options.count > 0;
+                        if (!choice.options.count) picker.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
+                        if (choice.selected < choice.options.count) {
+                            [picker selectRow:choice.selected inComponent:0 animated:NO];
+                            picker.accessibilityValue = choice.options[choice.selected];
+                        }
+                        [box addArrangedSubview:picker];
+                    }
+                    [parent addArrangedSubview:box];
+                    break;
+                }
                 UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
                 config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
                 config.background.cornerRadius = e.radius;
@@ -566,10 +645,20 @@ static UILabel *Label(const BurinElement *element) {
                 CGFloat p = e.padding;
                 config.contentInsets = NSDirectionalEdgeInsetsMake(p, p, p, p);
                 UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+                // An attributed configuration title is not always the accessible name.
+                button.accessibilityLabel = text;
                 button.contentHorizontalAlignment = e.align == 1 ? UIControlContentHorizontalAlignmentCenter :
                     e.align == 2 ? UIControlContentHorizontalAlignmentTrailing : UIControlContentHorizontalAlignmentLeading;
                 BurinApplyStyle(button, e);
                 if (e.role == BURIN_LINK) button.accessibilityTraits = UIAccessibilityTraitLink;
+                else {
+                    NSNumber *state = [next disclosureState:e.id];
+                    if (state) {
+                        button.accessibilityValue = state.boolValue ?
+                            NSLocalizedString(@"Expanded", @"Disclosure state") :
+                            NSLocalizedString(@"Collapsed", @"Disclosure state");
+                    }
+                }
                 button.tag = e.id;
                 [button addTarget:self action:@selector(activate:) forControlEvents:UIControlEventTouchUpInside];
                 [parent addArrangedSubview:button];
@@ -577,7 +666,7 @@ static UILabel *Label(const BurinElement *element) {
             }
             default: {
                 UIStackView *box = Stack(e);
-                [box addArrangedSubview:Label(&items[i])];
+                [box addArrangedSubview:Label(&items[i], text)];
                 [parent addArrangedSubview:box];
                 break;
             }

@@ -69,6 +69,11 @@ pub const State = struct {
     mode: u32 = 0,
     page: usize = 0,
     selected: u32 = 0,
+    // A projection can temporarily remove the row. Keep its identity while
+    // exposing the result count as the no-selection index.
+    selected_id: u32 = 0,
+    // Only a search with no matches may acquire its first selection on resize.
+    awaiting_match: bool = false,
     opener: u32 = 0,
     popup: u32 = 0,
     activation: u32 = 0,
@@ -76,8 +81,13 @@ pub const State = struct {
     query_len: usize = 0,
     ids: [fuzzy.MAX_COMMANDS]u32 = undefined,
     count: u32 = 0,
-    // Canvas and native widgets always render disclosure children.
+    // Canvas and native widgets always render anonymous disclosure children.
     native_projection: bool = false,
+    // Native projections own identified disclosure state, so their closed
+    // targets are disabled regardless of host reports. Refreshed from the
+    // component state on every event and resize.
+    closed: [fuzzy.MAX_COMMANDS]u32 = undefined,
+    closed_count: usize = 0,
     viewport_width: ?f32 = null,
     visibility: [fuzzy.MAX_COMMANDS]struct { target: u32, visible: bool } = undefined,
     visibility_count: usize = 0,
@@ -144,22 +154,23 @@ pub const State = struct {
         if (width) |w| if (!std.math.isFinite(w) or w <= 0) return;
         state.setViewportWidth(app, width);
         const page_changed = self.page != state.page;
-        if (self.viewport_width == width and !page_changed) return;
+        if (self.viewport_width == width and !page_changed) return self.sync(app, state);
+        self.disclose(app, state);
         const old_width = self.viewport_width;
         self.viewport_width = width;
         self.page = state.page;
         if (page_changed) self.visibility_count = 0 else self.keepProjectedReports(app, old_width);
         if (self.activation != 0 and !state.hasControl(app, self.activation)) self.activation = 0;
         if (self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
-        if (self.mode == 1) {
-            const selected = if (self.selected < self.count) self.ids[self.selected] else 0;
-            _ = self.filter(app, self.query[0..self.query_len]);
-            if (std.mem.findScalar(u32, self.ids[0..self.count], selected)) |i| {
-                if (self.get(app, 4, @intCast(i)) != 0) self.selected = @intCast(i);
-            }
-        } else if (self.mode == 2 and self.get(app, 4, self.selected) == 0) {
-            self.selectNext(app, 0, false);
+        if (page_changed) {
+            self.selected_id = 0;
+            self.awaiting_match = false;
         }
+        if (self.mode == 1) {
+            _ = self.rebuild(app, self.query[0..self.query_len]);
+            if (self.awaiting_match) return self.selectNext(app, 0, false);
+        }
+        self.restoreSelection(app);
     }
 
     /// A width-only change keeps host reports for targets projected at both
@@ -176,13 +187,54 @@ pub const State = struct {
         self.visibility_count = kept;
     }
 
+    /// Apply identified disclosure state after the component state changes.
+    pub fn sync(self: *State, app: ui.App, state: *const ui.State) void {
+        self.disclose(app, state);
+        if (self.native_projection and self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
+        self.restoreSelection(app);
+    }
+
+    // Native hosts know which controls are mounted even before the first
+    // resize. An unbounded web host owns its disclosure state in the DOM.
+    fn acceptsFocus(self: *const State, app: ui.App, state: *const ui.State, id: u32) bool {
+        return id == 0 or (!self.native_projection and state.viewport_width == null) or state.hasControl(app, id);
+    }
+
+    fn restoreSelection(self: *State, app: ui.App) void {
+        if (self.mode == 0) return;
+        const ids = self.results(app);
+        // A popover can name the same command more than once. Keep the
+        // current occurrence while it still names the selected command.
+        const previous = self.selected;
+        self.selected = @intCast(ids.len);
+        if (self.selected_id == 0) return;
+        const index = if (previous < ids.len and ids[previous] == self.selected_id)
+            previous
+        else
+            std.mem.findScalar(u32, ids, self.selected_id) orelse return;
+        if (self.get(app, 4, @intCast(index)) != 0) self.selected = @intCast(index);
+    }
+    fn disclose(self: *State, app: ui.App, state: *const ui.State) void {
+        self.closed_count = 0;
+        if (!self.native_projection or app.commands.len > fuzzy.MAX_COMMANDS) return;
+        for (app.commands) |c| if (c.action == .activate) {
+            const id = c.action.activate;
+            if (state.disclosedVisibility(app, id) != false) continue;
+            if (std.mem.findScalar(u32, self.closed[0..self.closed_count], id) != null) continue;
+            self.closed[self.closed_count] = id;
+            self.closed_count += 1;
+        };
+    }
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
         if (!c.enabled or c.action != .activate) return c.enabled;
-        const visible = ui.State.activationVisibilityAt(app, self.page, c.action.activate, self.viewport_width) orelse return false;
+        const controls = @import("component_control.zig");
+        const hit = controls.target(app, self.page, c.action.activate, self.viewport_width) orelse return false;
+        if (!controls.enabled(hit.node)) return false;
+        if (std.mem.findScalar(u32, self.closed[0..self.closed_count], c.action.activate) != null) return false;
         for (self.visibility[0..self.visibility_count]) |report| {
             if (report.target == c.action.activate) return report.visible;
         }
-        return self.native_projection or visible;
+        return self.native_projection or !hit.hidden;
     }
     fn targets(app: ui.App, id: u32) bool {
         for (app.commands) |cmd| {
@@ -213,17 +265,26 @@ pub const State = struct {
     }
     fn selectNext(self: *State, app: ui.App, first: u32, reverse: bool) void {
         const n = self.get(app, 2, 0);
-        self.selected = 0;
+        self.selected = n;
+        self.selected_id = 0;
         for (0..n) |step| {
             const delta: u32 = @intCast(step);
             const i = (first + if (reverse) n - delta else delta) % n;
             if (self.get(app, 4, i) != 0) {
                 self.selected = i;
+                self.selected_id = self.results(app)[i];
+                self.awaiting_match = false;
                 return;
             }
         }
     }
     fn filter(self: *State, app: ui.App, query: Text) u32 {
+        if (self.rebuild(app, query) == 0) return 0;
+        self.awaiting_match = self.count == 0;
+        self.selectNext(app, 0, false);
+        return 1;
+    }
+    fn rebuild(self: *State, app: ui.App, query: Text) u32 {
         if (!valid(query, self.query.len) or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
         if (query.len == 0) {
             self.query_len = 0;
@@ -233,7 +294,6 @@ pub const State = struct {
                 self.ids[self.count] = c.id;
                 self.count += 1;
             }
-            self.selectNext(app, 0, false);
             return 1;
         }
         var descriptors: [fuzzy.MAX_COMMANDS]commands.Command = undefined;
@@ -253,7 +313,6 @@ pub const State = struct {
             self.ids[self.count] = m.id;
             self.count += 1;
         }
-        self.selectNext(app, 0, false);
         return 1;
     }
     fn close(self: *State, state: *ui.State) void {
@@ -261,6 +320,8 @@ pub const State = struct {
         self.mode = 0;
         self.popup = 0;
         self.selected = 0;
+        self.selected_id = 0;
+        self.awaiting_match = false;
         self.query_len = 0;
     }
     fn syncToast(self: *State) void {
@@ -297,14 +358,18 @@ pub const State = struct {
     }
     pub fn event(self: *State, app: ui.App, state: *ui.State, kind: u32, arg: u32, data: Text) u32 {
         if (app.commands.len == 0) return 0;
-        if (self.viewport_width != state.viewport_width) self.resize(app, state, state.viewport_width);
-        if (self.page != state.page) self.visibility_count = 0;
-        self.page = state.page;
+        // An Enter that itself discovers a projection change must not invoke
+        // a row that was absent from the previously presented results.
+        const presented = self.get(app, 15, self.selected);
+        if (self.viewport_width != state.viewport_width or self.page != state.page)
+            self.resize(app, state, state.viewport_width)
+        else
+            self.sync(app, state);
         self.activation = 0;
         switch (kind) {
             1 => {
                 if (self.mode != 0 or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
-                self.opener = if (state.viewport_width == null or state.hasControl(app, arg)) arg else 0;
+                self.opener = if (self.acceptsFocus(app, state, arg)) arg else 0;
                 self.mode = 1;
                 _ = self.filter(app, "");
                 state.focus = 0;
@@ -324,9 +389,13 @@ pub const State = struct {
                     const n = self.get(app, 2, 0);
                     switch (k) {
                         27 => self.close(state),
-                        13 => return self.event(app, state, 3, self.selected, ""),
+                        13 => {
+                            if (presented == 0 or presented != self.selected_id) return 0;
+                            return self.execute(app, state, self.item(app, self.selected) orelse return 0);
+                        },
                         38, 40 => if (n != 0) {
-                            self.selectNext(app, self.selected + if (k == 38) n - 1 else @as(u32, 1), k == 38);
+                            const first = if (k == 38) self.selected + n - 1 else if (self.selected < n) self.selected + 1 else 0;
+                            self.selectNext(app, first, k == 38);
                         },
                         else => return 0,
                     }
@@ -352,17 +421,20 @@ pub const State = struct {
             8 => {
                 if (self.get(app, 4, arg) == 0) return 0;
                 self.selected = arg;
+                self.selected_id = self.results(app)[arg];
+                self.awaiting_match = false;
             },
             // Hosts can report native focus before a shortcut, including no control.
             9 => {
                 if (self.mode != 0) return 0;
-                if (arg != 0 and state.viewport_width != null and !state.hasControl(app, arg)) return 0;
+                if (!self.acceptsFocus(app, state, arg)) return 0;
                 state.focus = arg;
             },
             // Runtime disclosure state belongs to the host. Never override page membership.
             10, 11 => {
                 if (app.commands.len > fuzzy.MAX_COMMANDS) return 0;
                 self.reportVisibility(app, arg, kind == 11);
+                self.restoreSelection(app);
             },
             else => return 0,
         }
@@ -518,10 +590,13 @@ test "filtered command identity is independent of title and index" {
     try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
     try t.expectEqual(10, c.get(app, 15, 0));
     try t.expectEqual(11, c.get(app, 15, 1));
+    try t.expectEqual(1, c.event(app, &state, 8, 1, ""));
     c.resize(app, &state, 599);
     try t.expectEqualStrings("Open", c.text(app, 2, 0));
     try t.expectEqual(11, c.get(app, 15, 0));
     try t.expectEqual(0, c.get(app, 15, 1));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(3, c.activation);
 }
 
 test "resizing removes hidden targets from open search and shortcuts" {
@@ -550,6 +625,83 @@ test "resizing removes hidden targets from open search and shortcuts" {
     try t.expectEqual(0, c.activation);
 }
 
+test "initially empty search selects its first eligible match on resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &.{
+            .{ .link = .{ .id = 5, .label = "Compact", .path = "/" } },
+        } }),
+    } }}, .commands = &.{.{ .id = 10, .title = "Toggle compact", .action = .{ .activate = 5 } }} };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{};
+    c.resize(app, &state, 901);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "compact"));
+    try t.expectEqual(0, c.count);
+    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+    c.resize(app, &state, 899);
+    try t.expectEqual(1, c.event(app, &state, 11, 5, ""));
+    try t.expectEqual(10, c.get(app, 15, c.selected));
+    c.resize(app, &state, 599);
+    try t.expectEqual(0, c.count);
+    c.resize(app, &state, 600);
+    try t.expectEqual(10, c.get(app, 15, c.selected));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(5, c.activation);
+
+    // A disabled match is still a result. Losing it must not arm a new selection.
+    try t.expectEqual(1, c.event(app, &state, 10, 5, ""));
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "compact"));
+    try t.expectEqual(1, c.count);
+    try t.expectEqual(0, c.get(app, 4, 0));
+    c.resize(app, &state, 599);
+    c.resize(app, &state, 600);
+    try t.expectEqual(1, c.get(app, 4, 0));
+    try t.expectEqual(c.count, c.selected);
+    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+}
+
+test "initially empty search cannot activate unseen results or follow a page change" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{
+            ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                .{ .disclosure = .{ .id = 1, .summary = "More", .children = &.{
+                    .{ .link = .{ .id = 2, .label = "Hidden", .path = "/" } },
+                } } },
+                .{ .link = .{ .id = 3, .label = "Visible", .path = "/" } },
+            } }),
+        } },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 3 } },
+    } };
+    try ui.validate(app);
+    for ([_]bool{ false, true }) |change_page| {
+        var state: ui.State = .{};
+        var c: State = .{};
+        c.resize(app, &state, 599);
+        try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+        try t.expectEqual(1, c.event(app, &state, 2, 0, "Open"));
+        try t.expectEqual(0, c.count);
+        if (change_page) {
+            state.page = 1;
+            c.resize(app, &state, 599);
+            state.page = 0;
+            c.resize(app, &state, 599);
+        }
+        state.setViewportWidth(app, 600);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(0, c.activation);
+        try t.expectEqual(0, c.get(app, 4, 0));
+        try t.expectEqual(1, c.get(app, 4, 1));
+        try t.expectEqual(@as(u32, if (change_page) 0 else 11), c.get(app, 15, c.selected));
+    }
+}
+
 test "hidden matches cannot crowd out visible commands or restore stale focus" {
     const t = std.testing;
     var list: [fuzzy.MAX_MATCHES + 1]Command = undefined;
@@ -569,6 +721,7 @@ test "hidden matches cannot crowd out visible commands or restore stale focus" {
     for (0..3) |_| {
         c.resize(app, &state, 600);
         try t.expectEqual(fuzzy.MAX_MATCHES, c.count);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
         c.resize(app, &state, 599);
         try t.expectEqual(1, c.count);
         try t.expectEqualStrings("Find more", c.text(app, 2, 0));
@@ -636,4 +789,226 @@ test "width-only resizes keep host visibility reports for targets that stay proj
     try t.expectEqual(1, c.get(app, 4, 1));
     try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
     try t.expectEqual(2, c.activation);
+}
+
+test "closing a disclosure retires its command opener without a resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .disclosure = .{ .id = 5, .open = true, .summary = "More", .children = &.{
+            .{ .palette_button = .{ .id = 2, .label = "Commands" } },
+        } } },
+    } }}, .commands = &.{.{ .id = 10, .title = "More", .action = .{ .activate = 5 } }} };
+    try ui.validate(app);
+    for ([_]?f32{ null, 600 }) |width| {
+        var state: ui.State = .{};
+        var c: State = .{ .native_projection = true };
+        c.resize(app, &state, width);
+        try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+        try t.expectEqual(2, c.get(app, 9, 0));
+        _ = try state.activate(app, 5);
+        c.sync(app, &state);
+        try t.expectEqual(0, c.get(app, 9, 0));
+        try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+        try t.expectEqual(0, state.focus);
+        // A stale host notification cannot restore a hidden opener.
+        try t.expectEqual(0, c.event(app, &state, 9, 2, ""));
+        try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+        try t.expectEqual(0, c.get(app, 9, 0));
+        try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+        _ = try state.activate(app, 5);
+        try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+        try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+        try t.expectEqual(2, state.focus);
+    }
+}
+
+test "identified disclosure state gates native commands without touching host reports" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .disclosure = .{ .id = 5, .summary = "More", .children = &.{.{ .link = .{ .id = 2, .label = "Inner", .path = "/" } }} } },
+        .{ .disclosure = .{ .summary = "Legacy", .children = &.{.{ .link = .{ .id = 3, .label = "Old", .path = "/" } }} } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Inner", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Old", .action = .{ .activate = 3 } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    // A host collapses the anonymous disclosure and reports its target.
+    try t.expectEqual(1, c.event(app, &state, 10, 3, ""));
+    // A show report cannot revive a target the closed summary hides.
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+    _ = try state.activate(app, 5);
+    c.sync(app, &state);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.get(app, 4, 0));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(0, c.selected);
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
+    try t.expectEqual(2, c.visibility_count);
+
+    // Browsers own <details>, so web commands still follow host reports.
+    state = .{};
+    var web: State = .{};
+    try t.expectEqual(1, web.event(app, &state, 11, 2, ""));
+    try t.expectEqual(1, web.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, web.get(app, 4, 0));
+}
+
+test "stale Enter cannot choose a replacement after visibility reports or responsive rebuilds" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .link = .{ .id = 1, .label = "Other", .path = "/" } },
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Wide", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Menu", .action = .{ .popover = .{ .title = "Menu", .items = &.{ 10, 11 } } } },
+    } };
+    try ui.validate(app);
+    for (0..5) |variant| {
+        var state: ui.State = .{};
+        var c: State = .{ .native_projection = variant != 0 };
+        c.resize(app, &state, 700);
+        try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+        if (variant == 4) try t.expectEqual(1, c.event(app, &state, 3, 2, ""));
+        try t.expectEqual(1, c.event(app, &state, 8, 1, ""));
+        switch (variant) {
+            0, 1 => {
+                try t.expectEqual(1, c.event(app, &state, 10, 2, ""));
+                if (variant == 1) c.resize(app, &state, 650);
+            },
+            2 => c.resize(app, &state, 500),
+            else => state.setViewportWidth(app, 500),
+        }
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(0, c.activation);
+        try t.expectEqual(@as(u32, if (variant == 4) 2 else 1), c.mode);
+        try t.expectEqual(c.get(app, 2, 0), c.selected);
+        c.resize(app, &state, if (variant < 2) 700 else 499);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        if (variant == 0) {
+            try t.expectEqual(1, c.event(app, &state, 8, 0, ""));
+        } else {
+            try t.expectEqual(1, c.event(app, &state, 5, 40, ""));
+        }
+        if (variant < 2) try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+        c.resize(app, &state, 700);
+        try t.expectEqual(10, c.get(app, 15, c.selected));
+        try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(1, c.activation);
+    }
+}
+
+test "popover traversal keeps repeated command positions through sync and resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .link = .{ .id = 1, .label = "First", .path = "/" } },
+        .{ .link = .{ .id = 2, .label = "Last", .path = "/" } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "First", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Last", .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Menu", .action = .{ .popover = .{ .title = "Menu", .items = &.{ 10, 10, 11 } } } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 390);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 3, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 40, ""));
+    try t.expectEqual(1, c.selected);
+    c.resize(app, &state, 901);
+    try t.expectEqual(1, c.selected);
+    for ([_]u32{ 40, 38, 38, 38 }, [_]u32{ 2, 1, 0, 2 }) |arrow, index| {
+        try t.expectEqual(1, c.event(app, &state, 5, arrow, ""));
+        try t.expectEqual(index, c.selected);
+    }
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
+}
+
+test "popover restores only its selected command across viewport bands" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Compact", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Compact", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Menu", .action = .{ .popover = .{ .title = "Menu", .items = &.{10} } } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 600);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 3, 1, ""));
+    c.resize(app, &state, 899);
+    try t.expectEqual(0, c.get(app, 3, 0));
+    for ([_]f32{ 599, 900 }) |width| {
+        c.resize(app, &state, width);
+        try t.expectEqual(1, c.get(app, 3, 0));
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(2, c.mode);
+        try t.expectEqual(0, c.activation);
+    }
+    c.resize(app, &state, 600);
+    try t.expectEqual(0, c.get(app, 3, 0));
+    try t.expectEqual(10, c.get(app, 15, c.selected));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
+}
+
+test "same-index replacement cannot inherit Enter or a selection from another context" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{
+            ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Wide", .path = "/" } }} }),
+            ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Narrow", .path = "/" } }} }),
+        } },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 2 } },
+    } };
+    try ui.validate(app);
+    for (0..4) |variant| {
+        var state: ui.State = .{};
+        var c: State = .{};
+        c.resize(app, &state, 600);
+        try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+        try t.expectEqual(10, c.get(app, 15, c.selected));
+        try t.expectEqual(1, c.event(app, &state, 10, 1, ""));
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        c.resize(app, &state, 599);
+        try t.expectEqual(11, c.get(app, 15, 0));
+        try t.expectEqual(1, c.get(app, 4, 0));
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        switch (variant) {
+            0 => {
+                c.resize(app, &state, 600);
+                try t.expectEqual(10, c.get(app, 15, c.selected));
+                try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+                try t.expectEqual(1, c.activation);
+                continue;
+            },
+            1 => {
+                try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+                try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+            },
+            2 => try t.expectEqual(1, c.event(app, &state, 2, 0, "Open")),
+            else => {
+                state.page = 1;
+                c.resize(app, &state, 599);
+                state.page = 0;
+            },
+        }
+        c.resize(app, &state, 600);
+        try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+        try t.expectEqual(0, c.activation);
+    }
 }
