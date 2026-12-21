@@ -5,6 +5,9 @@ builds a departure board with its own colors, type scale, spacing and reusable r
 Both use `@import("burin").ui`. Each example exports one `pub const app: ui.App`.
 Neither needs an application stylesheet, template, script or platform-specific UI.
 
+For local model changes, start with the [task list](tasks.md). It uses the
+same packaging commands and adds an optional Zig interaction handler.
+
 ## Build
 
 See [portable previews](preview.md) for subpaths, offline ZIPs, screenshots and Wasm verification.

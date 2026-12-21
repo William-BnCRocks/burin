@@ -112,7 +112,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     NSMutableSet<UITextView *> *_rejectedFields;
     // Refused drafts of hidden editors by field ID, until they return, the
     // user corrects them or the page changes.
-    NSMutableDictionary<NSNumber *, NSString *> *_dormant;
+    NSMutableDictionary<NSNumber *, BurinDraft *> *_dormant;
     NSString *_pagePath;
     BOOL _showingEditError;
     // The message shown says the last projection could not be displayed.
@@ -122,15 +122,15 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     CGFloat _viewportWidth;
     CGFloat _refusedWidth;
     BOOL _viewportPending;
-    NSMutableSet<NSNumber *> *_composed;
-    uint32_t _focusTarget;
+    NSHashTable *_composed;
+    NSArray *_focusRecord;
     NSRange _focusSelection;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _dormant = [NSMutableDictionary dictionary];
-    _composed = [NSMutableSet set];
+    _composed = [NSHashTable weakObjectsHashTable];
     _error = [UILabel new];
     _error.numberOfLines = 0;
     _error.hidden = YES;
@@ -188,13 +188,13 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     // available until it commits. Install the new bounds after that.
     if ([self composing]) {
         _viewportPending = YES;
-        for (UITextView *field in _fields) if (field.markedTextRange) [_composed addObject:@(field.tag)];
+        for (UITextView *field in _fields) if (field.markedTextRange) [_composed addObject:field];
         [self awaitComposition];
         return NO;
     }
     // A composition can end on the characters it showed, which reports no
     // edit. Save them before the new bounds can hide their editor.
-    for (UITextView *field in _fields) if ([_composed containsObject:@(field.tag)]) [self save:field];
+    for (UITextView *field in _fields) if ([_composed containsObject:field]) [self save:field];
     [_composed removeAllObjects];
     if (!offerWidth) return NO;
     // Zero means unchanged or refused, so read back the width the model kept.
@@ -241,38 +241,39 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     UIView *focused = CommandResponder(self);
     BOOL editing = [_fields containsObject:(UITextView *)focused];
     if (editing) {
-        _focusTarget = (uint32_t)focused.tag;
+        _focusRecord = [_snapshot control:(uint32_t)focused.tag];
         _focusSelection = ((UITextView *)focused).selectedRange;
     } else if (focused && focused != self) {
-        _focusTarget = 0;
+        _focusRecord = nil;
     }
     // Committed values stay in the model while their controls are hidden.
     // Each accepted edit was saved while its control was available; saving
-    // now would target the new bounds. Refused drafts follow their field ID
-    // to a replacement, or wait until their editor returns.
-    for (UITextView *field in _rejectedFields) _dormant[@(field.tag)] = [field.text copy];
+    // now would target the new bounds. Capture the mounted owner with each draft.
+    for (UITextView *field in _rejectedFields)
+        _dormant[@(field.tag)] = [_snapshot draft:field.text forField:(uint32_t)field.tag];
     CGPoint offset = _scroll.contentOffset;
     [self render];
     if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;
     [self restoreDrafts];
     if (!keepHidden && !editing) return;
+    uint32_t focusTarget = [_focusRecord[BurinIDIndex] unsignedIntValue];
     UITextView *target = nil;
     for (UITextView *field in _fields)
-        if (_focusTarget && (uint32_t)field.tag == _focusTarget) target = field;
+        if (focusTarget && (uint32_t)field.tag == focusTarget) target = field;
     if (!target) {
-        if (!keepHidden) _focusTarget = 0;
+        if (!keepHidden) _focusRecord = nil;
         if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
         return;
     }
     if (target.isFirstResponder) {
-        _focusTarget = 0;
+        _focusRecord = nil;
         return;
     }
     if (![target becomeFirstResponder]) return;
     NSUInteger length = target.text.length;
     NSUInteger location = MIN(_focusSelection.location, length);
     target.selectedRange = NSMakeRange(location, MIN(_focusSelection.length, length - location));
-    _focusTarget = 0;
+    _focusRecord = nil;
 }
 
 // A projection that shows an editor again, after a resize or a link on the
@@ -280,15 +281,16 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
 - (void)restoreDrafts {
     BOOL returned = NO;
     for (UITextView *field in _fields) {
-        NSString *draft = _dormant[@(field.tag)];
+        NSString *draft = _dormant[@(field.tag)].text;
         if (!draft) continue;
-        field.text = draft;
+        if (![field.text isEqual:draft]) field.text = draft;
         [_rejectedFields addObject:field];
         returned = YES;
         [_dormant removeObjectForKey:@(field.tag)];
     }
     // A returning draft replaces any message about it being hidden.
     if (returned || (_rejectedFields.count && !_showingEditError)) [self showRefusal:NO];
+    else if (_showingEditError && !_rejectedFields.count && !_dormant.count) [self feedback:nil];
 }
 
 - (BOOL)canBecomeFirstResponder { return _commands != nil; }
@@ -367,13 +369,14 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
 // editor, which would send its accepted value. Other actions stay available.
 - (BOOL)submitUsesHiddenRefusal:(uint32_t)identity {
     for (NSNumber *field in _dormant)
-        if (burin_ui_submits_editor(identity, field.unsignedIntValue)) return YES;
+        if ([_snapshot keepsEditor:_dormant[field].record] &&
+            burin_ui_submits_editor(identity, field.unsignedIntValue)) return YES;
     return NO;
 }
 
 - (BOOL)save:(UITextView *)field {
     if (![_fields containsObject:field] || ![field isDescendantOfView:_root]) return NO;
-    if (field.markedTextRange) return NO;
+    if (field.markedTextRange || ![_snapshot isCurrent:(uint32_t)field.tag]) return NO;
     NSData *bytes = [field.text dataUsingEncoding:NSUTF8StringEncoding];
     BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length);
     if (!saved) {
@@ -423,6 +426,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
 
 - (void)pickerView:(UIPickerView *)picker didSelectRow:(NSInteger)row inComponent:(NSInteger)component {
     if (!_root || ![picker isDescendantOfView:_root]) return;
+    if (![_snapshot isCurrent:(uint32_t)picker.tag]) return;
     BurinChoiceSnapshot *choice = [_snapshot choice:(uint32_t)picker.tag];
     uint32_t previous = choice.selected;
     if (![choice selectIndex:row]) {
@@ -449,6 +453,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
 }
 
 - (void)activateControl:(uint32_t)identity {
+    if ([_snapshot control:identity] && ![_snapshot isCurrent:identity]) return;
     // Opening the palette submits nothing, so like the palette key it leaves
     // refused drafts and their error in place. Composition still blocks it.
     if (_commands && burin_ui_is_palette_button(identity)) {
@@ -662,6 +667,8 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     }
     if (_showingDisplayError) [self feedback:nil];
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
+    [next pruneDrafts:_dormant];
+    if (_focusRecord && ![next keepsEditor:_focusRecord]) _focusRecord = nil;
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;
     NSUInteger pageIndex = NSNotFound;
@@ -679,7 +686,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
         if (items[i].role == BURIN_PAGE) path = String(items[i].value);
     if (path != _pagePath && ![path isEqual:_pagePath]) {
         [_dormant removeAllObjects];
-        _focusTarget = 0;
+        _focusRecord = nil;
     }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.

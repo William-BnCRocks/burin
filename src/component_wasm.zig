@@ -1,15 +1,123 @@
+const std = @import("std");
 const burin = @import("burin");
-const app = @import("application").app;
-fn render(route: []const u8, out: *@import("std").Io.Writer) ![]const u8 {
-    return burin.ui.web.view(app, route, out);
+const ui = burin.ui;
+const application = @import("application");
+const app = application.app;
+const Session = ui.Session(application);
+const capacity = if (@hasDecl(application, "views_capacity")) application.views_capacity else 65536;
+
+var session: Session = .{};
+var state: ui.State = .{};
+const Commands = @import("component_command_exports.zig").BoundHost(&state, false, currentApp);
+
+pub fn currentApp() ui.App {
+    return session.current();
 }
+
+fn render(route: []const u8, out: *std.Io.Writer) ![]const u8 {
+    if (!Session.dynamic) return ui.web.view(app, route, out);
+    const current = currentApp();
+    if (!syncing) return ui.web.viewWithState(current, route, out, &state);
+    errdefer syncing = false;
+    const page = ui.pageFor(current, route) orelse return error.NativeRoute;
+    ui.web.clearPasswords(current, &staged);
+    @memset(&input, 0);
+    staged.page = page;
+    staged.focus = 0;
+    return ui.web.viewWithState(current, route, out, &staged);
+}
+
 comptime {
-    const application = @import("application");
-    const capacity = if (@hasDecl(application, "views_capacity")) application.views_capacity else 65536;
     if (capacity == 0) @compileError("views_capacity must be positive");
     burin.html.exportViews(render, capacity);
+    Commands.expose(true);
+    if (Session.dynamic) {
+        @export(&owner, .{ .name = "burin_ui_session_owner" });
+        @export(&focused, .{ .name = "burin_ui_session_focus" });
+        @export(&buffer, .{ .name = "burin_ui_session_buffer" });
+        @export(&begin, .{ .name = "burin_ui_session_begin" });
+        @export(&edit, .{ .name = "burin_ui_session_edit" });
+        @export(&submit, .{ .name = "burin_ui_session_submit" });
+    }
 }
-var command_state: burin.ui.State = .{};
-comptime {
-    @import("component_command_exports.zig").Host(&command_state).expose(true);
+
+var input: [ui.max_value_bytes]u8 = undefined;
+var staged: ui.State = undefined;
+var syncing = false;
+var width: f32 = 0;
+var source_path: []const u8 = undefined;
+
+fn owner(id: u32, previous: u32) callconv(.c) u64 {
+    const I = application.Interaction;
+    if (!@hasDecl(I, "identity")) return 0;
+    const frame = &session.frames[session.active ^ @as(u1, @intFromBool(previous != 0))];
+    return I.identity(&frame.model, id);
+}
+
+fn focused() callconv(.c) u32 {
+    return state.focus;
+}
+
+fn buffer() callconv(.c) usize {
+    return @intFromPtr(&input);
+}
+
+fn begin(len: usize, viewport: f32) callconv(.c) u32 {
+    syncing = false;
+    if (len > input.len or !std.math.isFinite(viewport) or viewport <= 0) return 0;
+    const current = session.current();
+    const page = ui.pageFor(current, input[0..len]) orelse return 0;
+    staged = state;
+    source_path = current.pages[page].path;
+    staged.page = page;
+    // Include drafts in responsive groups, then check activation at the real width.
+    staged.viewport_width = null;
+    width = viewport;
+    syncing = true;
+    return input.len;
+}
+
+fn edit(id: u32, len: usize, disclosure: u32) callconv(.c) u32 {
+    if (!syncing) return 0;
+    syncing = false;
+    if (len > input.len) return 0;
+    staged.restoreControl(session.current(), id, if (disclosure != 0)
+        .{ .disclosure = len != 0 }
+    else
+        .{ .field = input[0..len] }) catch return 0;
+    syncing = true;
+    return 1;
+}
+
+// The packet contains three little-endian byte lengths followed by UTF-8
+// title, workspace and stylesheet. Zero delegates, -1 rejects without a POST.
+var packet: [12 + 512 + 3 * capacity]u8 = undefined;
+fn project(current: ui.App, candidate: *const ui.State) !void {
+    if (candidate.page >= current.pages.len or
+        ui.pageFor(current, source_path) != candidate.page) return error.NativeRoute;
+    const title = current.pages[candidate.page].title;
+    if (title.len > 512) return error.TitleTooLong;
+    var out = std.Io.Writer.fixed(packet[12..]);
+    try out.writeAll(title);
+    try ui.web.workspace(current, candidate, &out, .{ .navigation = true, .session = true });
+    const end = out.buffered().len;
+    try ui.web.stylesheet(current, &out);
+    std.mem.writeInt(u32, packet[0..4], @intCast(title.len), .little);
+    std.mem.writeInt(u32, packet[4..8], @intCast(end - title.len), .little);
+    std.mem.writeInt(u32, packet[8..12], @intCast(out.buffered().len - end), .little);
+}
+
+fn submit(id: u32, focus: u32) callconv(.c) i32 {
+    if (!syncing) return -1;
+    syncing = false;
+    staged.focus = focus;
+    staged.setViewportWidth(session.current(), width);
+    if (id == 0) {
+        state = staged;
+        return 0;
+    }
+    if (!(session.dispatchChecked(&staged, id, project) catch return -1)) return 0;
+    state = staged;
+    Commands.reset();
+    return @bitCast(@intFromPtr(&packet));
 }

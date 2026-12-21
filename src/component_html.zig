@@ -7,8 +7,9 @@ const Text = []const u8;
 /// Script-free by default. Enable only when serving the Burin navigation and Wasm assets.
 pub const DocumentOptions = struct {
     navigation: bool = false,
+    session: bool = false,
     fragments: bool = false,
-    /// For command-enabled navigation, hash the exact served _burin/views.wasm bytes.
+    /// For session or command navigation, hash the exact served _burin/views.wasm bytes.
     /// Omitting the digest keeps the static HTML fallback and disables client activation.
     wasm_sha256: ?[32]u8 = null,
 };
@@ -32,12 +33,21 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     };
     try doc.begin(out);
     try out.writeAll("<div class=\"burin\"");
+    if (options.session) try out.writeAll(" data-burin-session");
     if (app.commands.len != 0) try out.writeAll(" data-burin-command-ui");
     if (options.wasm_sha256) |digest| {
         var encoded: [44]u8 = undefined;
         try out.print(" data-burin-wasm=\"sha256-{s}\"", .{std.base64.standard.Encoder.encode(&encoded, &digest)});
     }
     try out.writeAll(">");
+    try workspace(app, state, out, options);
+    try out.writeAll("</div>");
+    try doc.end(out);
+}
+
+/// Contents of the mounted component root, including the persistent panel.
+pub fn workspace(app: ui.App, state: *const ui.State, out: *Writer, options: DocumentOptions) !void {
+    const page = app.pages[state.page];
     // Apps author every visible control. These legacy fields are plain content.
     if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "p", app.name);
     if (app.navigation.len != 0) {
@@ -46,26 +56,43 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         try out.writeAll("</nav>");
     }
     try out.writeAll(if (options.fragments) "<div class=\"workspace\"><main>" else "<div class=\"workspace\"><main data-burin-view>");
-    var cursor = Cursor{ .scope = state.page, .navigation = options.navigation };
+    var cursor = Cursor{ .scope = state.page, .navigation = options.navigation, .session = options.session };
     try nodes(out, page.children, state, &cursor);
     try out.writeAll("</main>");
     if (app.panel.len != 0) {
         try out.writeAll("<aside>");
-        var panel_cursor = Cursor{ .scope = app.pages.len, .navigation = options.navigation };
+        var panel_cursor = Cursor{ .scope = app.pages.len, .navigation = options.navigation, .session = options.session };
         try nodes(out, app.panel, state, &panel_cursor);
         try out.writeAll("</aside>");
     }
-    try out.writeAll("</div></div>");
-    try doc.end(out);
+    try out.writeAll("</div>");
+}
+
+/// Clear even editors behind closed disclosures or outside the viewport.
+pub fn clearPasswords(app: ui.App, state: *ui.State) void {
+    const find = @import("component_control.zig").find;
+    for (&state.entries) |*entry| {
+        if (entry.id == 0) continue;
+        const hit = find(app.pages[state.page].children, entry.id, null, null, null) orelse
+            find(app.panel, entry.id, null, null, null) orelse continue;
+        if (hit.node == .input and hit.node.input.kind == .password) {
+            @memset(&entry.text, 0);
+            entry.len = 0;
+        }
+    }
 }
 
 /// Only main is replaced on navigation. The persistent panel keeps its live controls.
 pub fn view(app: ui.App, route: Text, out: *Writer) !Text {
+    return viewWithState(app, route, out, null);
+}
+
+pub fn viewWithState(app: ui.App, route: Text, out: *Writer, state: ?*const ui.State) !Text {
     try ui.validate(app);
     const index = ui.pageFor(app, route) orelse return error.NativeRoute;
     const page = app.pages[index];
     var cursor = Cursor{ .scope = index };
-    try nodes(out, page.children, null, &cursor);
+    try nodes(out, page.children, state, &cursor);
     return page.title;
 }
 
@@ -214,7 +241,11 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 const edited = if (state) |s| s.edited(field.id) else null;
-                if (field.kind != .password) try attribute(out, "value", edited orelse field.value);
+                if (field.kind != .password) {
+                    try attribute(out, "value", edited orelse field.value);
+                } else if (cursor.session and edited != null) {
+                    try out.writeAll(" data-burin-edited");
+                }
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll("></label>");
             },
@@ -415,6 +446,41 @@ test "document and routed view share escaped main content and keep the shell sep
     try std.testing.expectEqualStrings(content, out.buffered());
 }
 
+test "session markup carries panel drafts without serializing passwords" {
+    const app: ui.App = .{
+        .name = "Example",
+        .pages = &.{.{ .path = "/", .title = "Page", .children = &.{} }},
+        .panel = &.{.{ .form = .{ .action = "/save", .children = &.{
+            .{ .input = .{ .id = 1, .name = "title", .label = "Title" } },
+            .{ .disclosure = .{ .id = 4, .summary = "More", .open = true, .children = &.{
+                .{ .input = .{ .id = 2, .name = "secret", .label = "Secret", .kind = .password } },
+            } } },
+            .{ .select = .{ .id = 5, .name = "choice", .label = "Choice", .options = &.{
+                .{ .value = "a", .label = "A" }, .{ .value = "b", .label = "B" },
+            } } },
+            .{ .submit = .{ .id = 3, .name = "save", .label = "Save", .value = "yes" } },
+        } } }},
+    };
+    var state: ui.State = .{};
+    try state.edit(app, 1, "<draft>");
+    try state.edit(app, 2, "sensitive");
+    try state.edit(app, 5, "b");
+    _ = try state.activate(app, 4);
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try documentWithOptions(app, &state, &out, .{ .navigation = true, .session = true, .wasm_sha256 = @as([32]u8, @splat(0)) });
+    for ([_]Text{ " data-burin-session data-burin-wasm=", "</main><aside>", "&lt;draft&gt;", " data-burin-edited" }) |part|
+        try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "sensitive") == null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "<option value=\"b\" selected>B") != null);
+    clearPasswords(app, &state);
+    try std.testing.expectEqual(false, state.disclosureOpen(app, 4).?);
+    _ = try state.activate(app, 4);
+    try std.testing.expectEqualStrings("b", state.currentValue(app, 5));
+    try std.testing.expectEqualStrings("", state.currentValue(app, 2));
+    try std.testing.expectEqualStrings("<draft>", state.currentValue(app, 1));
+}
+
 test "control attributes are escaped even when rendered independently" {
     var buf: [512]u8 = undefined;
     var out = Writer.fixed(&buf);
@@ -432,6 +498,7 @@ const Cursor = struct {
     ordinal: usize = 0,
     forms: usize = 0,
     navigation: bool = true,
+    session: bool = false,
 
     fn next(self: *Cursor, child: ui.Node) Item {
         var item: Item = .{ .node = child };

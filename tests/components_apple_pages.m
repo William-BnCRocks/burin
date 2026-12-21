@@ -10,6 +10,7 @@ typedef NSView View;
 typedef NSStackView Stack;
 #endif
 #include <math.h>
+#include <stdlib.h>
 #include "burin_components.h"
 #import "../hosts/apple_component_fonts.h"
 
@@ -78,6 +79,12 @@ int burin_ui_password(uint32_t id) { (void)id; return 0; }
 // Drafts over eight bytes are refused, as an overlong value would be. The
 // note with ID 3 keeps its last accepted value.
 static char noteValue[9];
+static uint64_t noteOwner;
+static BOOL replaceNote;
+uint64_t burin_ui_owner(uint32_t id) {
+    if (!id) abort();
+    return id == 3 ? noteOwner : 0;
+}
 int burin_ui_edit(uint32_t id, const char *text, uint32_t len) {
     if (len > 8) return 0;
     if (id == 3) {
@@ -107,7 +114,10 @@ int burin_ui_activate(uint32_t id) {
     ++calls;
     if (!Projected(id)) return -1;
     if (id == paletteButton && enabled) return burin_ui_command_event(1, id, NULL, 0) ? 4 : 0;
-    if (id == 91) expanded = !expanded;
+    if (id == 91) {
+        expanded = !expanded;
+        if (replaceNote) noteOwner += UINT64_C(1) << 32;
+    }
     if (id == 93) checked = !checked;
     activated = id;
     return 1;
@@ -468,6 +478,7 @@ static BOOL CheckDisclosure(void) {
     // Neither opening nor closing the disclosure hides this editor.
     Push(BURIN_TEXTAREA, "Note");
     tree[4].id = 3;
+    noteOwner = UINT64_C(0x100000003);
     memcpy(noteValue, "draft", sizeof("draft"));
     tree[4].value = noteValue;
     Push(BURIN_SUBMIT, "Notify");
@@ -539,7 +550,23 @@ static BOOL CheckDisclosure(void) {
         }
     }
 #endif
-    return YES;
+    TestEditor *old = (TestEditor *)[host viewWithTag:3];
+#if TARGET_OS_IOS
+    if (![old becomeFirstResponder]) return NO;
+#else
+    if (![window makeFirstResponder:old]) return NO;
+#endif
+    old.selectedRange = selection;
+    replaceNote = YES;
+    Click((TestButton *)[host viewWithTag:91]);
+    replaceNote = NO;
+    TestEditor *fresh = (TestEditor *)[host viewWithTag:3];
+    if (!fresh || fresh == old || old.delegate || NSEqualRanges(fresh.selectedRange, selection)) return NO;
+#if TARGET_OS_IOS
+    return !fresh.isFirstResponder;
+#else
+    return window.firstResponder != fresh;
+#endif
 }
 
 #if TARGET_OS_IOS

@@ -5,6 +5,7 @@ const ui = @import("components.zig");
 const a11y = @import("a11y.zig");
 const shell = @import("shell.zig");
 const mobile = @import("mobile.zig");
+const control_lookup = @import("component_control.zig");
 
 const Kind = enum { field, command };
 
@@ -62,11 +63,18 @@ const Press = struct {
     touch: ?u32,
 };
 
+const Binding = struct {
+    context: *anyopaque,
+    checker: ?*anyopaque,
+    dispatch: *const fn (Binding, *ui.State, u32) anyerror!?ui.App,
+};
+
 pub const Input = struct {
     app: ui.App,
     state: *ui.State,
     surface: *a11y.ActionSurface,
     press: ?Press = null,
+    session: ?Binding = null,
     /// Borrowed for the lifetime of this input. Leave null without a command host.
     command_state: ?*ui.CommandState = null,
     /// Share with ui.draw.drawWithScroll. Redraw after consuming a wheel or drag.
@@ -78,6 +86,42 @@ pub const Input = struct {
 
     touch_x: f32 = 0,
     touch_y: f32 = 0,
+
+    /// Borrow a stable ui.Session and its State. Draw input.app again after a
+    /// handled submit. Rebind after resetting or dispatching outside this input.
+    pub fn initSession(session: anytype, state: *ui.State, surface: *a11y.ActionSurface) Input {
+        return initSessionChecked(session, state, surface, null);
+    }
+
+    /// Like initSession, also borrowing a stable checker pointer for the input's
+    /// lifetime. Its pub fn check(*T, ui.App, *const ui.State) !void runs before
+    /// commit. Draw into separate bounded storage, including a separate action
+    /// surface. Never retain the candidate arguments or reenter the session.
+    /// An error keeps the current view and actions available for retry.
+    pub fn initSessionChecked(session: anytype, state: *ui.State, surface: *a11y.ActionSurface, checker: anytype) Input {
+        const Adapter = struct {
+            fn dispatch(binding: Binding, edits: *ui.State, id: u32) !?ui.App {
+                const typed: @TypeOf(session) = @ptrCast(@alignCast(binding.context));
+                if (@TypeOf(checker) == @TypeOf(null)) {
+                    if (!try typed.dispatch(edits, id)) return null;
+                } else {
+                    const check: @TypeOf(checker) = @ptrCast(@alignCast(binding.checker.?));
+                    if (!try typed.dispatchChecked(edits, id, check)) return null;
+                }
+                return typed.current();
+            }
+        };
+        return .{
+            .app = session.current(),
+            .state = state,
+            .surface = surface,
+            .session = if (@TypeOf(session.*).dynamic) .{
+                .context = session,
+                .checker = checker,
+                .dispatch = Adapter.dispatch,
+            } else null,
+        };
+    }
 
     fn controls(self: Input, id: u32) Controls {
         var order: Controls = .{ .state = self.state, .id = id, .width = self.surface.component_width orelse self.state.viewport_width };
@@ -122,6 +166,24 @@ pub const Input = struct {
 
     fn activate(self: *Input, id: u32) !ui.Effect {
         self.press = null;
+        if (self.session) |binding| {
+            const target = control_lookup.target(self.app, self.state.page, id, self.state.viewport_width);
+            if (target) |control| if (control.node == .submit) {
+                const form = control.form orelse return error.MissingForm;
+                if (control.node.submit.validate and self.state.required(form.children) != null) {
+                    // State owns validation focus, including hidden fields.
+                    defer self.syncFocus();
+                    return self.state.activate(self.app, id);
+                }
+                if (try binding.dispatch(binding, self.state, id)) |app| {
+                    self.app = app;
+                    self.drag_contact = null;
+                    // A new view can reuse every action ID and rectangle.
+                    self.surface.publish(&.{});
+                    return .none;
+                }
+            };
+        }
         defer self.syncFocus();
         if (self.state.isPaletteButton(self.app, id)) {
             const commands = self.command_state orelse return .none;

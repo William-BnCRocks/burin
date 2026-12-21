@@ -20,12 +20,15 @@ typedef void (*BurinEffect)(void *context, int action, const char *path, const c
 
 typedef struct {
     BurinElement s;
+    uint64_t owner;
     unsigned next, children;
     RECT box;
     BurinLayout spec;
     unsigned parent;
     RECT clip;
-    int label_height, preferred, width, natural, height, left, top;
+    int preferred, width, natural, height, left, top;
+    // Only text metrics follow a retained label. Layout adds its own insets and gaps.
+    int text_width, wrap_width, label_height, line_height;
     int offset, limit, wheel;
     int x_offset, x_limit, x_wheel;
     BOOL collapsed, row, tracked;
@@ -42,6 +45,7 @@ typedef struct {
     BOOL kept;
     uint32_t choice, selected, options;
     int option_width;
+    int requested_height, closed_height;
     int disclosure_state;
     Disclosure *disclosure;
 } Item;
@@ -49,9 +53,15 @@ typedef struct {
 enum { Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
 enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1, RETRY_WIDTH = WM_USER + 1 };
 typedef struct {
+    uint32_t id, role;
+    uint64_t owner;
+} FocusTarget;
+
+typedef struct {
     HWND widget[CommandCount];
     WNDPROC proc[CommandCount];
     unsigned mode, toast, announced, opener, dismiss_target;
+    FocusTarget palette_focus, notice_focus;
     ULONGLONG tick;
     BOOL syncing, composing, stale_query;
     WCHAR pending_high;
@@ -62,6 +72,7 @@ typedef struct {
 // Every draft belongs to the page in View.draft_page.
 typedef struct {
     uint32_t id;
+    uint64_t owner;
     WCHAR *text;
 } Draft;
 
@@ -205,8 +216,12 @@ static void request_width(View *v) {
     if (!v->retry && !v->building) v->retry = PostMessageW(v->window, RETRY_WIDTH, 0, 0);
 }
 
+static uint64_t owner_of(uint32_t id) {
+    return id ? burin_ui_owner(id) : 0;
+}
+
 static BOOL save_edit(Item *it) {
-    if (!it->dirty) return TRUE;
+    if (!it->dirty || it->owner != owner_of(it->s.id)) return TRUE;
     WCHAR *w = control_text(it->control);
     if (!w) return FALSE;
     int len = (int)wcslen(w), n = 0;
@@ -367,6 +382,15 @@ static void drop_drafts(View *v) {
     v->draft_page = NULL;
 }
 
+// Filtered editors still have a model owner, even without a native window.
+static void retire_drafts(View *v) {
+    for (unsigned i = 0; i < v->draft_count;) {
+        Draft *d = &v->drafts[i];
+        if (d->owner != owner_of(d->id)) drop_draft(v, i);
+        else ++i;
+    }
+}
+
 // Copy every unsaved edit before a projection can retire its editor. If any
 // copy fails, the caller keeps the current view so that no draft is lost.
 static BOOL hold_drafts(View *v) {
@@ -394,7 +418,7 @@ static BOOL hold_drafts(View *v) {
             if (!v->draft_count) drop_drafts(v);
             return FALSE;
         }
-        v->drafts[v->draft_count++] = (Draft){it->s.id, text};
+        v->drafts[v->draft_count++] = (Draft){it->s.id, it->owner, text};
     }
     return TRUE;
 }
@@ -402,12 +426,14 @@ static BOOL hold_drafts(View *v) {
 // A returning editor on the same page shows its draft again, still unsaved.
 // An editor that survived the projection already shows its own draft.
 static void restore_drafts(View *v) {
+    retire_drafts(v);
     if (!v->page || !v->draft_page || wcscmp(v->page, v->draft_page)) return;
     for (unsigned i = 0; i < v->draft_count;) {
         Item *it = NULL;
         for (unsigned j = 0; !it && j < v->count; ++j) {
             Item *match = &v->items[j];
-            if (match->s.id == v->drafts[i].id && match->s.role == BURIN_TEXTAREA && match->control)
+            if (match->s.id == v->drafts[i].id && match->owner == v->drafts[i].owner &&
+                match->s.role == BURIN_TEXTAREA && match->control)
                 it = match;
         }
         if (it && !it->dirty) it->dirty = SetWindowTextW(it->control, v->drafts[i].text);
@@ -474,7 +500,8 @@ static Item *reusable(View *v, View *previous, Item *it, const WCHAR *value) {
     for (unsigned i = 0; i < previous->count; ++i) {
         Item *old = &previous->items[i];
         if (old->s.role != it->s.role || old->s.id != it->s.id ||
-            old->choice != it->choice || old->s.align != it->s.align || !old->control) continue;
+            old->owner != it->owner || old->choice != it->choice ||
+            old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
         if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return NULL;
         // Password mode is part of a field's identity. Navigation clears
@@ -494,7 +521,7 @@ static Item *reusable_text(View *v, View *previous, Item *it) {
     for (unsigned i = 0; i < previous->count; ++i) {
         Item *old = &previous->items[i];
         if (old->label && !old->control && old->s.role == it->s.role && old->s.id == it->s.id &&
-            old->s.align == it->s.align && !wcscmp(old->text, it->text)) return old;
+            old->owner == it->owner && old->s.align == it->s.align && !wcscmp(old->text, it->text)) return old;
     }
     return NULL;
 }
@@ -523,8 +550,15 @@ static BOOL move_window(View *v, Item *it, HWND h, Item *old, const WCHAR *text)
 
 static BOOL adopt_label(View *v, Item *it, Item *old) {
     HWND h = old->label;
+    BOOL changed = wcscmp(old->text, it->text) != 0;
     if (!h || (Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old ||
-        !move_window(v, it, h, old, wcscmp(old->text, it->text) ? it->text : NULL)) return FALSE;
+        !move_window(v, it, h, old, changed ? it->text : NULL)) return FALSE;
+    if (!changed && it->kept && !it->choice) {
+        it->text_width = old->text_width;
+        it->wrap_width = old->wrap_width;
+        it->label_height = old->label_height;
+        it->line_height = old->line_height;
+    }
     it->label = h;
     old->label = NULL;
     return TRUE;
@@ -603,6 +637,7 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
     Item *it = &v->items[index];
     BurinElement s = tree[index];
     it->s = s;
+    it->owner = owner_of(s.id);
     if (it->spec.scroll && it->spec.scroll_id) {
         for (unsigned i = 0; i < previous->count; ++i) {
             Item *old = &previous->items[i];
@@ -684,8 +719,11 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
         }
         if (it->choice == BURIN_SELECT) {
             BOOL keep = reused && listed(it, &choice);
-            if (keep) it->option_width = old->option_width;
-            else it->kept = FALSE;
+            if (keep) {
+                it->option_width = old->option_width;
+                it->requested_height = old->requested_height;
+                it->closed_height = old->closed_height;
+            } else it->kept = FALSE;
             return populate_select(it, &choice, keep);
         }
         if (it->choice == BURIN_CHECKBOX)
@@ -786,6 +824,7 @@ static void fonts(View *v) {
         BOOL kept = it->kept && !rescaled;
         it->kept = FALSE;
         if (!it->text || kept) continue;
+        it->text_width = it->wrap_width = 0;
         if ((it->font_family[0] || it->choice == BURIN_SELECT) && !tried_dc) {
             dc = GetDC(v->window);
             tried_dc = TRUE;
@@ -795,6 +834,7 @@ static void fonts(View *v) {
         if (it->label) SendMessageW(it->label, WM_SETFONT, (WPARAM)it->font, TRUE);
         if (it->control) SendMessageW(it->control, WM_SETFONT, (WPARAM)it->font, TRUE);
         if (it->choice == BURIN_SELECT) {
+            it->requested_height = 0;
             it->option_width = option_width(dc, it) + GetSystemMetricsForDpi(SM_CXVSCROLL, v->dpi) + px(v, 12);
             SendMessageW(it->control, CB_SETDROPPEDWIDTH, it->option_width, 0);
         }
@@ -848,11 +888,16 @@ static void preferred(View *v, HDC dc, unsigned index) {
     it->tracked = !it->collapsed && it->children && v->items[index+1].spec.tracked;
     int width = 0;
     if (it->text) {
-        RECT r = {0};
-        HGDIOBJ old = SelectObject(dc, it->font);
-        DrawTextW(dc, it->text, -1, &r, DT_CALCRECT | DT_NOPREFIX);
-        SelectObject(dc, old);
-        width = r.right;
+        width = it->text_width;
+        if (!width) {
+            RECT r = {0};
+            HGDIOBJ old = SelectObject(dc, it->font);
+            int drawn = DrawTextW(dc, it->text, -1, &r, DT_CALCRECT | DT_NOPREFIX);
+            SelectObject(dc, old);
+            width = r.right;
+            if (it->label && !it->choice && old && old != HGDI_ERROR && drawn)
+                it->text_width = width;
+        }
         if (it->choice == BURIN_CHECKBOX) width += GetSystemMetricsForDpi(SM_CXMENUCHECK, v->dpi) + px(v, 6);
         if (it->choice == BURIN_SELECT) width = max(width, it->option_width);
     } else {
@@ -881,17 +926,24 @@ static void measure(View *v, HDC dc, unsigned index) {
     int inner = max(0, it->width-2*pad), used = 0;
     if (it->text) {
         if (it->choice == BURIN_CHECKBOX) inner -= GetSystemMetricsForDpi(SM_CXMENUCHECK, v->dpi) + px(v, 6);
-        RECT r = {0, 0, max(1, inner), 0};
-        HGDIOBJ old = SelectObject(dc, it->font);
-        DrawTextW(dc, it->text, -1, &r, TEXT_FLAGS | DT_CALCRECT);
-        TEXTMETRICW tm;
-        GetTextMetricsW(dc, &tm);
-        SelectObject(dc, old);
-        used = it->label_height = max(tm.tmHeight, r.bottom);
+        int wrap = max(1, inner);
+        if (it->wrap_width != wrap) {
+            RECT r = {0, 0, wrap, 0};
+            HGDIOBJ old = SelectObject(dc, it->font);
+            int drawn = DrawTextW(dc, it->text, -1, &r, TEXT_FLAGS | DT_CALCRECT);
+            TEXTMETRICW tm = {0};
+            BOOL measured = GetTextMetricsW(dc, &tm);
+            SelectObject(dc, old);
+            BOOL valid = old && old != HGDI_ERROR && drawn && measured;
+            it->wrap_width = it->label && !it->choice && valid ? wrap : 0;
+            it->line_height = tm.tmHeight;
+            it->label_height = max(tm.tmHeight, r.bottom);
+        }
+        used = it->label_height;
         if (it->choice == BURIN_CHECKBOX) used = max(used, GetSystemMetricsForDpi(SM_CYMENUCHECK, v->dpi));
         if (it->choice == BURIN_SELECT)
             used += gap + (int)SendMessageW(it->control, CB_GETITEMHEIGHT, (WPARAM)-1, 0) + px(v, 10);
-        if (it->s.role == BURIN_TEXTAREA) used += gap + 3*tm.tmHeight;
+        if (it->s.role == BURIN_TEXTAREA) used += gap + 3*it->line_height;
     } else if (it->children) {
         // The app's optional maximum centres its children in the padded width.
         int x = pad, limit = index ? 0 : px(v, burin_ui_max_width());
@@ -953,15 +1005,50 @@ static void allocate_height(View *v, unsigned index, int height, BOOL constraine
     }
 }
 
-// Retain direct HWND children for dialog traversal, notifications and IME.
-// Window regions clip both native painting and pointer hit testing.
-static void move_clipped(HWND h, RECT r, RECT clip) {
-    RECT visible;
-    IntersectRect(&visible, &r, &clip);
-    OffsetRect(&visible, -r.left, -r.top);
-    MoveWindow(h, r.left, r.top, max(1, r.right-r.left), max(1, r.bottom-r.top), FALSE);
+// Compare in parent coordinates. Windows can reposition a child between layouts.
+static BOOL placed(HWND h, RECT r, int width, int height) {
+    RECT actual;
+    HWND parent = GetParent(h);
+    if (!parent || !GetWindowRect(h, &actual)) return FALSE;
+    SetLastError(0);
+    if (!MapWindowPoints(NULL, parent, (POINT *)&actual, 2) && GetLastError()) return FALSE;
+    return actual.left == r.left && actual.top == r.top &&
+        actual.right-actual.left == width && actual.bottom-actual.top == height;
+}
+
+// Regions are local to the child and govern both painting and hit testing.
+// An empty region is different from a window without a region.
+static void clip_window(HWND h, RECT r, RECT clip) {
+    RECT visible, current;
+    BOOL inside = IntersectRect(&visible, &r, &clip);
+    if (inside) OffsetRect(&visible, -r.left, -r.top);
+    int kind = GetWindowRgnBox(h, &current);
+    if (inside ? kind == SIMPLEREGION && EqualRect(&visible, &current) : kind == NULLREGION) return;
     HRGN region = CreateRectRgnIndirect(&visible);
     if (region && !SetWindowRgn(h, region, FALSE)) DeleteObject(region);
+}
+
+static void move_clipped(HWND h, RECT r, RECT clip) {
+    int width = max(1, r.right-r.left), height = max(1, r.bottom-r.top);
+    if (!placed(h, r, width, height)) MoveWindow(h, r.left, r.top, width, height, FALSE);
+    clip_window(h, r, clip);
+}
+
+// MoveWindow takes the expanded height, but GetWindowRect reports the closed
+// combo. Remember that pair only for a successful move of this control.
+static void move_combo(Item *it, RECT r) {
+    HWND h = it->control;
+    r.bottom += (int)min(it->options, 8u) * (int)SendMessageW(h, CB_GETITEMHEIGHT, 0, 0);
+    int width = max(1, r.right-r.left), height = max(1, r.bottom-r.top);
+    if (height != it->requested_height || !placed(h, r, width, it->closed_height)) {
+        RECT actual;
+        it->requested_height = 0;
+        if (MoveWindow(h, r.left, r.top, width, height, FALSE) && GetWindowRect(h, &actual)) {
+            it->requested_height = height;
+            it->closed_height = actual.bottom-actual.top;
+        }
+    }
+    clip_window(h, r, it->clip);
 }
 
 static void place(View *v, unsigned index, int x, int y, RECT clip) {
@@ -984,10 +1071,8 @@ static void place(View *v, unsigned index, int x, int y, RECT clip) {
         move_clipped(it->label, label, it->clip);
         r.top += it->label_height + px(v, it->s.gap);
     }
-    // A combo's requested height includes the expanded list.
-    if (it->choice == BURIN_SELECT)
-        r.bottom += (int)min(it->options, 8u) * (int)SendMessageW(it->control, CB_GETITEMHEIGHT, 0, 0);
-    if (it->control) move_clipped(it->control, r, it->clip);
+    if (it->choice == BURIN_SELECT) move_combo(it, r);
+    else if (it->control) move_clipped(it->control, r, it->clip);
 }
 #undef CHILDREN
 
@@ -1208,7 +1293,10 @@ static BOOL project(View *v, BOOL activation) {
             clear(v);
     }
     BOOL navigation = v->count && previous.page && (!v->page || wcscmp(v->page, previous.page));
-    if (navigation) v->offset = v->wheel = 0;
+    if (navigation) {
+        v->offset = v->wheel = 0;
+        v->commands.palette_focus = v->commands.notice_focus = (FocusTarget){0};
+    }
     clear(&previous);
     restack(v);
     restore_drafts(v);
@@ -1299,6 +1387,7 @@ static void activate(View *v, uint32_t id) {
             return;
         }
     }
+    retire_drafts(v);
     for (unsigned i = 0; !palette && i < v->draft_count; ++i) {
         if (burin_ui_submits_editor(id, v->drafts[i].id)) {
             error(v, L"A hidden field has text that could not be saved. "
@@ -1332,9 +1421,16 @@ static HWND command_target(View *v, uint32_t id) {
     return NULL;
 }
 
-static void command_focus(View *v, uint32_t id) {
-    HWND h = command_target(v, id);
-    SetFocus(h && IsWindowEnabled(h) ? h : v->window);
+static FocusTarget focus_target(View *v, uint32_t id) {
+    Item *it = current_item(v, command_target(v, id));
+    return it ? (FocusTarget){id, it->s.role, it->owner} : (FocusTarget){0};
+}
+
+static void command_focus(View *v, FocusTarget target) {
+    HWND h = command_target(v, target.id);
+    Item *it = current_item(v, h);
+    SetFocus(it && it->s.role == target.role && it->owner == target.owner &&
+        target.owner == owner_of(target.id) && IsWindowEnabled(h) ? h : v->window);
 }
 
 // The control's rectangle in view coordinates. Nonzero when some of it lies
@@ -1468,10 +1564,11 @@ static void command_notice(View *v) {
     }
     c->toast = seq;
     if (!seq) {
-        if (GetFocus() == c->widget[Dismiss]) command_focus(v, burin_ui_command_get(9, 0));
+        if (GetFocus() == c->widget[Dismiss]) command_focus(v, c->notice_focus);
         ShowWindow(c->widget[Dismiss], SW_HIDE);
         ShowWindow(c->widget[Notice], SW_HIDE);
     } else {
+        c->notice_focus = focus_target(v, burin_ui_command_get(9, 0));
         // Revealing a queued notice changes its label without a new announcement.
         BOOL announce = push == seq && push != c->announced;
         BOOL labeled = command_label(c->widget[Notice], announce ? 7 : 4);
@@ -1492,6 +1589,8 @@ static void command_refresh(View *v) {
     c->mode = burin_ui_command_get(1, 0);
     if (old != c->mode) c->pending_high = 0;
     c->syncing = TRUE;
+    if (c->mode && !old)
+        c->palette_focus = focus_target(v, c->opener ? c->opener : burin_ui_command_get(9, 0));
     // Never expose a command under a missing title or stale confirmation.
     // Dismiss in the shared model too, so Enter cannot invoke a hidden row.
     if (c->mode && (!command_label(w[Title], 1) ||
@@ -1540,9 +1639,8 @@ static void command_refresh(View *v) {
     } else if (old) {
         c->composing = FALSE;
         for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
-        command_focus(v, c->opener ? c->opener : burin_ui_command_get(9, 0));
+        command_focus(v, c->palette_focus);
     }
-    // A key opener only outlives the keydown that opened the palette.
     if (!c->mode) c->opener = 0;
     command_notice(v);
     command_layout(v);
@@ -1572,7 +1670,8 @@ static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text
     // Effects may destroy the entire view synchronously.
     if (action) {
         Item *target = current_item(v, command_target(v, action));
-        if (target && (target->s.role == BURIN_LINK || target->s.role == BURIN_SUBMIT))
+        if (target && target->owner == owner_of(action) &&
+            (target->s.role == BURIN_LINK || target->s.role == BURIN_SUBMIT))
             activate(v, action);
     }
     return TRUE;
@@ -1896,7 +1995,8 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         Item *it = current_item(v, (HWND)lp);
-        if (!it || it->control != (HWND)lp || LOWORD(wp) != GetDlgCtrlID(it->control)) return 0;
+        if (!it || it->control != (HWND)lp || it->owner != owner_of(it->s.id) ||
+            LOWORD(wp) != GetDlgCtrlID(it->control)) return 0;
         int event = HIWORD(wp);
         if (it->choice == BURIN_SELECT) {
             // Combo and button notification codes overlap.

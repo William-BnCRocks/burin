@@ -17,7 +17,8 @@
     const scope = main.closest(".burin");
     const commandIntent = scope?.hasAttribute("data-burin-command-ui");
     const integrity = scope?.getAttribute("data-burin-wasm");
-    if (commandIntent && !integrity) return;
+    const session = scope?.hasAttribute("data-burin-session");
+    if ((commandIntent || session) && !integrity) return;
     if (integrity != null && (!/^sha256-[A-Za-z0-9+/]{43}=$/.test(integrity) ||
         !("integrity" in Request.prototype))) return;
     // Scrolling input states where the reader wants to be even when nothing
@@ -43,14 +44,18 @@
         });
     const app = instance.exports;
     if ((commandIntent && !app.burin_ui_command_get) || (app.burin_ui_command_get && !integrity)) { early.abort(); return; }
+    if (!!session !== !!app.burin_ui_session_submit || session &&
+        (!app.burin_ui_session_buffer || !app.burin_ui_session_begin || !app.burin_ui_session_edit ||
+            !app.burin_ui_session_owner || !app.burin_ui_session_focus || !TextEncoder.prototype.encodeInto)) { early.abort(); return; }
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
     const bytes = (ptr, len) => new Uint8Array(app.memory.buffer, ptr, len);
 
-    function render(url) {
+    function render(url, beforeMount) {
         if (!url.pathname.startsWith(root.pathname)) return false;
         const path = encoder.encode("/" + url.pathname.slice(root.pathname.length) + url.search);
         if (path.length > app.route_cap()) return false;
+        if (session && synchronize(0) < 0) return false;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
         // Older modules use zero exclusively for native fallback.
@@ -61,6 +66,14 @@
         const template = document.createElement("template");
         template.innerHTML = html;
         pin(template.content, url);
+        beforeMount();
+        if (session) {
+            if (app.burin_ui_session_submit(0, 0) !== 0) return false;
+            for (const field of scope.querySelectorAll('input[type="password"][data-burin-id]')) {
+                field.value = "";
+                field.setCustomValidity("");
+            }
+        }
         main.replaceChildren(template.content);
         document.title = title;
         return true;
@@ -85,6 +98,121 @@
     pin(document, location.href);
     let displayed = location.href;
     let generation = 0;
+    const fields = "input[data-burin-id],textarea[data-burin-id],select[data-burin-id]";
+    const owner = (id, previous = 0) => String(app.burin_ui_session_owner(Number(id), previous));
+    function synchronize(id) {
+        const path = encoder.encode("/" + new URL(displayed).pathname.slice(root.pathname.length));
+        if (path.length > app.route_cap()) return -1;
+        const ptr = app.burin_ui_session_buffer();
+        bytes(ptr, path.length).set(path);
+        const capacity = app.burin_ui_session_begin(path.length, innerWidth);
+        if (!capacity) return -1;
+        // Send native state parent first, including summaries inside closed details.
+        for (const node of scope.querySelectorAll("details > summary[data-burin-id]"))
+            if (!app.burin_ui_session_edit(Number(node.dataset.burinId), +node.parentElement.open, 1)) return -1;
+        for (const node of scope.querySelectorAll(fields)) {
+            if (!id && node.type === "password") continue;
+            const value = node.type === "checkbox" && !node.checked ? "" : node.value;
+            if (value.length > capacity) return -1;
+            const result = encoder.encodeInto(value, bytes(ptr, capacity));
+            if (result.read !== value.length ||
+                !app.burin_ui_session_edit(Number(node.dataset.burinId), result.written, 0)) return -1;
+        }
+        return id && app.burin_ui_session_submit(id, Number(document.activeElement?.dataset.burinId) || 0);
+    }
+
+    let sheet;
+    function updateWorkspace(address) {
+        const lengths = new DataView(app.memory.buffer, address, 12);
+        let cursor = address + 12;
+        function read(index) {
+            const length = lengths.getUint32(index * 4, true);
+            const text = decoder.decode(bytes(cursor, length));
+            cursor += length;
+            return text;
+        }
+        const title = read(0);
+        const template = document.createElement("template");
+        template.innerHTML = read(1);
+        const css = read(2);
+        const fragment = template.content;
+        pin(fragment, location.href);
+        const active = document.activeElement;
+        const focus = app.burin_ui_session_focus() >>> 0;
+        const pane = active.dataset.burinScroll;
+        const selection = active.selectionStart == null ? null :
+            [active.selectionStart, active.selectionEnd, active.selectionDirection];
+        const viewport = position(window);
+        const offsets = new Map(Array.from(scope.querySelectorAll("[data-burin-scroll]"),
+            node => [node.dataset.burinScroll, position(node)]));
+        forget();
+        // A form ordinal can change when rows move. Compare the submission
+        // destination and the record owning the control instead.
+        function compatible(old, fresh) {
+            const id = fresh.dataset.burinId;
+            return old && old.localName === fresh.localName && old.type === fresh.type &&
+                old.name === fresh.name && owner(id, 1) === owner(id) &&
+                old.form?.method === fresh.form?.method &&
+                old.form?.getAttribute("action") === fresh.form?.getAttribute("action") &&
+                (!old.matches("button,input[type=checkbox]") || old.value === fresh.value);
+        }
+        const replacement = focus && fragment.querySelector(`[data-burin-id="${focus}"]`);
+        const keepFocus = replacement && compatible(active, replacement);
+        let keepSelection = false;
+        for (const fresh of fragment.querySelectorAll(fields)) {
+            const old = scope.querySelector(`[data-burin-id="${fresh.dataset.burinId}"]`);
+            if (!compatible(old, fresh)) continue;
+            const value = fresh.type === "password" && fresh.hasAttribute("data-burin-edited")
+                ? old.value : fresh.value;
+            const changed = old.type === "checkbox" ? old.checked !== fresh.checked : old.value !== value;
+            if (old === active) keepSelection = !changed;
+            if (changed) old.setCustomValidity("");
+            const checked = fresh.checked;
+            const selected = fresh.selectedIndex;
+            const offset = position(old);
+            for (const key of old.getAttributeNames()) if (!fresh.hasAttribute(key)) old.removeAttribute(key);
+            for (const attr of fresh.attributes)
+                if (old.getAttribute(attr.name) !== attr.value) old.setAttribute(attr.name, attr.value);
+            if (old.localName !== "input") old.replaceChildren(...fresh.childNodes);
+            // Moving options can change the selected index in both selects.
+            if (old.localName === "select") {
+                if (selected >= 0) old.selectedIndex = selected;
+            } else if (old.value !== value) old.value = value;
+            if (old.type === "checkbox") old.checked = checked;
+            fresh.replaceWith(old);
+            offsets.set(old, offset);
+        }
+        const next = fragment.querySelector("main[data-burin-view]");
+        main.replaceChildren(...next.childNodes);
+        next.replaceWith(main);
+        scope.replaceChildren(fragment);
+        document.title = title;
+        if (!sheet) {
+            sheet = document.createElement("style");
+            const link = Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
+                .find(el => el.href === new URL("_burin/components.css", root).href);
+            if (link) link.replaceWith(sheet);
+            else document.head.append(sheet);
+        }
+        sheet.textContent = portable ? css.replaceAll('src:url("/', 'src:url("' + root.pathname) : css;
+        generation++;
+        commandPage?.(location, true);
+        const target = keepFocus ? scope.querySelector(`[data-burin-id="${focus}"]`) :
+            pane ? scope.querySelector(`[data-burin-scroll="${pane}"]`) : active === main ? main : null;
+        if (target?.getClientRects().length) {
+            target.focus({ preventScroll: true });
+            if (keepSelection && selection && target.selectionStart != null) target.setSelectionRange(...selection);
+        }
+        for (const node of scope.querySelectorAll("[data-burin-scroll]")) {
+            const pos = offsets.get(node.dataset.burinScroll);
+            if (pos) pending.set(node, { pos });
+        }
+        for (const [node, pos] of offsets) if (typeof node !== "string") node.scrollTo(...pos);
+        pending.set(window, { pos: viewport });
+        settle(loaded());
+        follow();
+    }
+
     function mountCommands() {
         const { burin_ui_command_get: rawGet, burin_ui_command_event: send,
             burin_ui_command_len: length, burin_ui_command_text: pointer,
@@ -384,21 +512,24 @@
             if (dispatch(5, code | shiftKey << 8 | ctrlKey << 9 | altKey << 10 |
                 metaKey << 11 | editable << 12)) event.preventDefault();
         });
-        return url => {
+        return (url, updating = false) => {
             const path = encoder.encode("/" + url.pathname.slice(root.pathname.length));
             if (path.length > app.route_cap()) return;
             const ptr = app.route_ptr();
             bytes(ptr, path.length).set(path);
-            page(ptr, path.length);
+            if (!updating) page(ptr, path.length);
+            const enabled = !!get(0, 0);
+            if (session) scope.toggleAttribute("data-burin-command-ui", enabled);
             app.burin_ui_command_width?.(innerWidth);
             launchers = scope.querySelectorAll('button[data-burin-palette][data-burin-id]');
             for (const button of launchers) {
                 button.dataset.burinCommands = "launcher";
-                button.hidden = false;
+                button.hidden = !enabled;
                 button.onclick = () => {
                     if (scope.contains(button) && reachable(button)) dispatch(1, Number(button.dataset.burinId));
                 };
             }
+            if (session) syncTargets();
             refresh();
         };
     }
@@ -539,6 +670,8 @@
             viewport: offset(window),
             panes: Array.from(panes(), el => [el.dataset.burinScroll, offset(el)]),
             control: main.contains(active) ? active.dataset.burinId : undefined,
+            owner: session && main.contains(active) && active.dataset.burinId
+                ? owner(active.dataset.burinId) : undefined,
             pane: main.contains(active) ? active.dataset.burinScroll : undefined,
             version: stamp(),
         };
@@ -660,7 +793,8 @@
             }
             if (saved.control) {
                 for (const el of main.querySelectorAll("[data-burin-id]"))
-                    if (el.dataset.burinId === saved.control) target = el;
+                    if (el.dataset.burinId === saved.control &&
+                        (!session || saved.owner === owner(saved.control))) target = el;
             }
         }
         if (!skip.size) {
@@ -683,10 +817,12 @@
             // History has already moved on popstate, so keep the entry left
             // before rendering. A failure, even midway, then reloads with it.
             if (back) remember(entry, outgoing);
-            else history.replaceState({ ...history.state, burin: outgoing }, "");
+
             // Only a replaced view drops the targets. One still shown after a
             // failure keeps them for the pagehide of the full navigation.
-            if (!render(url)) return false;
+            if (!render(url, () => {
+                if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
+            })) return false;
             forget();
             shown = true;
             // Once Wasm replaces the view, Burin restores both the page and its panes.
@@ -760,6 +896,24 @@
             !["get", "post"].includes(form.method)) return;
         const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
         if (!local(url)) return;
+        if (session && scope.contains(form) && button instanceof HTMLButtonElement &&
+            button.type === "submit" && button.dataset.burinId && form.dataset.burinForm) {
+            let result;
+            try {
+                result = synchronize(Number(button.dataset.burinId));
+            } catch {
+                result = -1;
+            }
+            if (result !== 0) {
+                event.preventDefault();
+                notice.remove();
+                if (result === -1) {
+                    notice.textContent = "Could not apply this change.";
+                    form.after(notice);
+                } else updateWorkspace(result >>> 0);
+                return;
+            }
+        }
         const key = formKey(form);
         if (posting.has(key)) return event.preventDefault();
         const data = new FormData(form, button ?? undefined);

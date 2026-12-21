@@ -17,6 +17,7 @@ HWND burin_components_create(HWND, Effect, void *);
 #endif
 static int changed, horizontal, vertical, wide_row, builds;
 static uint16_t app_max_width, app_padding;
+uint64_t burin_ui_owner(uint32_t id) { assert(id); return 0; }
 uint16_t burin_ui_max_width(void) { return app_max_width; }
 static unsigned commands_enabled, palettes, hidden_palette;
 // The field model holds at most 15 UTF-8 bytes and keeps its value on rejection.

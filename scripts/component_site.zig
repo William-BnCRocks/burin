@@ -13,8 +13,8 @@ pub fn main(init: std.process.Init) !void {
     const portable = std.mem.eql(u8, args[2], "./");
     if (!portable and !std.mem.eql(u8, args[2], "/")) return error.InvalidBasePath;
     try ui.validateStatic(app);
-    var options: ui.web.DocumentOptions = .{ .navigation = true };
-    if (app.commands.len != 0) {
+    var options: ui.web.DocumentOptions = .{ .navigation = true, .session = ui.Session(@import("application")).dynamic };
+    if (app.commands.len != 0 or options.session) {
         const wasm = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], alloc, .unlimited);
         defer alloc.free(wasm);
         var digest: [32]u8 = undefined;

@@ -135,6 +135,8 @@ pub const interactions = @import("component_interactions.zig");
 pub const command_draw = @import("component_command_draw.zig");
 pub const Command = interactions.Command;
 pub const CommandState = interactions.State;
+pub const Session = @import("component_session.zig").Session;
+pub const Rows = @import("component_rows.zig").Rows;
 pub const commands = @import("component_commands.zig");
 pub const overlays = @import("component_overlays.zig");
 pub const App = struct {
@@ -963,6 +965,32 @@ pub const State = struct {
     }
     pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
         const hit = self.visible(app, id) orelse return error.UnknownControl;
+        return self.editField(hit, id, text);
+    }
+
+    /// Synchronize a mounted form, including controls inside closed disclosures
+    /// or responsive groups. Unchanged defaults remain unedited. This never
+    /// activates a control, opens its ancestors or moves focus.
+    pub fn restoreControl(self: *State, app: App, id: u32, restored: union(enum) { field: Text, disclosure: bool }) !void {
+        const hit = self.locate(app, id, null) orelse return error.UnknownControl;
+        const focus = self.focus;
+        defer self.focus = focus;
+        switch (restored) {
+            .disclosure => |open| {
+                if (hit.node != .disclosure) return error.NotEditable;
+                if (self.isOpen(hit.node.disclosure) != open) try self.store(id, if (open) "open" else "");
+            },
+            .field => |text| {
+                switch (hit.node) {
+                    .textarea, .input, .select, .checkbox => {},
+                    else => return error.NotEditable,
+                }
+                if (!std.mem.eql(u8, self.fieldValue(hit.node), text)) try self.editField(hit, id, text);
+            },
+        }
+    }
+
+    fn editField(self: *State, hit: Control, id: u32, text: Text) !void {
         switch (hit.node) {
             .textarea, .input, .select, .checkbox => {},
             else => return error.NotEditable,
@@ -990,9 +1018,10 @@ pub const State = struct {
         }
         return error.TooManyFields;
     }
+    /// First missing required control in a form, in declaration order.
     /// Like browser constraint validation, this ignores viewport ranges.
     /// `validate` rejects forms where that could block on an unseen control.
-    fn required(self: *const State, nodes: []const Node) ?u32 {
+    pub fn required(self: *const State, nodes: []const Node) ?u32 {
         for (nodes) |raw| {
             const n = raw.viewportContent(null).?;
             switch (n) {
