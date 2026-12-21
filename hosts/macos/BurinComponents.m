@@ -34,6 +34,31 @@ static NSTextAlignment Alignment(BurinElement e) {
     return e.align == 1 ? NSTextAlignmentCenter : e.align == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
 }
 
+static void SetTitle(NSButton *button, BurinElement e, NSString *text) {
+    NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+    paragraph.alignment = Alignment(e);
+    paragraph.firstLineHeadIndent = paragraph.headIndent = e.padding;
+    paragraph.tailIndent = -e.padding;
+    button.attributedTitle = [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: button.font, NSForegroundColorAttributeName: Color(e.foreground),
+        NSParagraphStyleAttributeName: paragraph,
+    }];
+}
+
+static CGFloat TitleWidth(NSButton *button, BurinElement e, NSString *text) {
+    return [text sizeWithAttributes:@{NSFontAttributeName: button.font}].width + 2 * e.padding;
+}
+
+static void BurinRefreshTitle(BurinStackChild *child, const BurinElement *element) {
+    NSButton *button = (NSButton *)child.views.firstObject;
+    NSString *text = String(element->text);
+    SetTitle(button, *element, text);
+    [button setAccessibilityLabel:text];
+    button.layer.backgroundColor = Color(element->background).CGColor;
+    child.titleHeight.constant = button.intrinsicContentSize.height + 2 * element->padding;
+    if (child.titleWidth) child.titleWidth.constant = TitleWidth(button, *element, text);
+}
+
 static void BurinApplyStyle(NSView *view, BurinElement e) {
     view.wantsLayer = YES;
     view.layer.backgroundColor = Color(e.background).CGColor;
@@ -136,7 +161,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSStackView *_page;
     CGFloat _viewportWidth;
     CGFloat _refusedWidth;
-    BOOL _viewportPending;
+    BOOL _viewportPending, _keyLoopPending;
     NSMutableSet<NSNumber *> *_composed;
     uint32_t _focusTarget;
     NSRange _focusSelection;
@@ -253,18 +278,25 @@ static NSString *SecureValue(NSSecureTextField *field) {
 
 - (void)layout {
     NSPoint origin = _scroll.contentView.bounds.origin;
-    if (![self adoptViewportWidth]) {
-        [super layout];
-        return;
-    }
-    [self reprojectKeepingHiddenFocus:YES];
+    BOOL changed = [self adoptViewportWidth];
+    if (changed) [self reprojectKeepingHiddenFocus:YES];
     [super layout];
+    if (!changed && !_keyLoopPending) return;
     // AppKit can reset the clip origin when it lays out the replacement document.
     [_scroll layoutSubtreeIfNeeded];
     if (!NSEqualPoints(origin, _scroll.contentView.bounds.origin)) {
         [_scroll.contentView scrollToPoint:origin];
         [_scroll reflectScrolledClipView:_scroll.contentView];
     }
+    if (_keyLoopPending && self.window) {
+        _keyLoopPending = NO;
+        [self.window recalculateKeyViewLoop];
+    }
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.window && _keyLoopPending) self.needsLayout = YES;
 }
 
 - (BOOL)composing {
@@ -303,6 +335,10 @@ static NSString *SecureValue(NSSecureTextField *field) {
     for (NSSecureTextField *field in _secureFields)
         if (_focusTarget && field.tag == _focusTarget) target = field;
     if (!target && !keepHidden) _focusTarget = 0;
+    if (target && target == self.window.firstResponder) {
+        _focusTarget = 0;
+        return;
+    }
     if (!target || ![self.window makeFirstResponder:target]) return;
     NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
         (NSTextView *)((NSSecureTextField *)target).currentEditor;
@@ -552,73 +588,11 @@ static NSString *SecureValue(NSSecureTextField *field) {
     [_commands refresh];
 }
 
-- (void)renderProjection {
-    uint32_t count = 0;
-    const BurinElement *items = burin_ui_elements(&count);
-    if (!items || !count) {
-        [self feedback:@"Unable to display content."];
-        _showingDisplayError = YES;
-        return;
-    }
-    if (_showingDisplayError) [self feedback:nil];
-    BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
-    BOOL sameShell = [_snapshot matchesShell:next];
-    if (sameShell && [_snapshot matchesPage:next]) return;
-    NSUInteger pageIndex = NSNotFound;
-    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
-        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
-    BOOL pageOnly = pageIndex != NSNotFound;
-    // Structural indices and explicit scroll IDs are scoped to the current page.
-    NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
-        ? [BurinFlow offsetsIn:_scroll] : nil;
-    _snapshot = next;
-    // Refused drafts belong to the page that showed them.
-    NSString *path = nil;
-    for (uint32_t i = 0; i < count && !path; ++i)
-        if (items[i].role == BURIN_PAGE) path = String(items[i].value);
-    if (path != _pagePath && ![path isEqual:_pagePath]) {
-        [_dormant removeAllObjects];
-        _focusTarget = 0;
-    }
-    _pagePath = path;
-    // Another projection can fit a width the previous one overflowed.
-    [self retryRefusedWidth];
-    NSMutableArray *parents = [NSMutableArray array];
-    // Clear outgoing delegates before detaching controls can end editing.
-    for (NSSecureTextField *field in [_secureFields copy]) {
-        if (pageOnly && ![field isDescendantOf:_page]) continue;
-        field.delegate = nil;
-        [_secureFields removeObject:field];
-        [_rejectedSecure removeObject:field];
-    }
-    for (BurinEditor *field in [_fields copy]) {
-        if (pageOnly && ![field isDescendantOf:_page]) continue;
-        field.delegate = nil;
-        [_fields removeObject:field];
-        [_rejectedFields removeObject:field];
-    }
-    // Weak entries can outlive a resize until the next autorelease pool drains.
-    for (NSView *group in _scroll.groups.allObjects) {
-        if (!pageOnly || [group isDescendantOf:_page]) [_scroll.groups removeObject:group];
-    }
-    if (pageOnly) {
-        [_root removeArrangedSubview:_page];
-        [_page removeFromSuperview];
-        [parents addObject:_root];
-    } else {
-        _root = nil;
-        _scroll.documentView = nil;
-        _fields = [NSMutableArray array];
-        _secureFields = [NSMutableArray array];
-        _rejectedSecure = [NSMutableSet set];
-        _rejectedFields = [NSMutableSet set];
-    }
-    _page = nil;
-    uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
-    uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+- (void)build:(NSRange)range items:(const BurinElement *)items snapshot:(BurinSnapshot *)next
+      parents:(NSMutableArray *)parents index:(NSUInteger)pageIndex offsets:(NSDictionary *)offsets {
     const BurinLayout *layouts = burin_ui_layouts();
     CGFloat limit = burin_ui_max_width();
-    for (uint32_t i = start; i < end; ++i) {
+    for (uint32_t i = (uint32_t)range.location; i < NSMaxRange(range); ++i) {
         BurinElement e = items[i];
         BurinLayout layout = layouts[i];
         id container = parents.lastObject;
@@ -653,7 +627,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
                     if (limit) stack.alignment = NSLayoutAttributeCenterX;
                     self.layer.backgroundColor = Color(e.background).CGColor;
                     stack.layer.backgroundColor = NULL;
-                } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
+                } else if (pageIndex != NSNotFound && e.role == BURIN_PAGE && parent == _root) {
                     Insert(parent, stack, pageIndex, cap);
                 } else Add(parent, stack, cap);
                 if (e.role == BURIN_PAGE && parent == _root) _page = stack;
@@ -735,14 +709,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 NSButton *button = [NSButton buttonWithTitle:text target:self action:@selector(activate:)];
                 button.bordered = NO;
                 button.font = Font(&items[i]);
-                NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
-                paragraph.alignment = Alignment(e);
-                paragraph.firstLineHeadIndent = paragraph.headIndent = e.padding;
-                paragraph.tailIndent = -e.padding;
-                button.attributedTitle = [[NSAttributedString alloc] initWithString:text attributes:@{
-                    NSFontAttributeName: button.font, NSForegroundColorAttributeName: Color(e.foreground),
-                    NSParagraphStyleAttributeName: paragraph,
-                }];
+                SetTitle(button, e, text);
                 button.tag = e.id;
                 [button setAccessibilityLabel:text];
                 if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
@@ -761,10 +728,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
                 if (limit) [button setContentCompressionResistancePriority:NSLayoutPriorityDragThatCannotResizeWindow - 1
                                                             forOrientation:NSLayoutConstraintOrientationHorizontal];
                 NSSize size = button.intrinsicContentSize;
-                [button.heightAnchor constraintGreaterThanOrEqualToConstant:size.height + 2*e.padding].active = YES;
+                NSLayoutConstraint *height = [button.heightAnchor constraintGreaterThanOrEqualToConstant:
+                    size.height + 2 * e.padding];
+                height.identifier = @"BurinTitleHeight";
+                height.active = YES;
                 if (parent.orientation == NSUserInterfaceLayoutOrientationHorizontal) {
                     NSLayoutConstraint *width = [button.widthAnchor constraintGreaterThanOrEqualToConstant:
-                        [text sizeWithAttributes:@{NSFontAttributeName: button.font}].width + 2 * e.padding];
+                        TitleWidth(button, e, text)];
+                    width.identifier = @"BurinTitleWidth";
                     width.priority = NSLayoutPriorityDefaultHigh;
                     width.active = YES;
                 }
@@ -779,6 +750,93 @@ static NSString *SecureValue(NSSecureTextField *field) {
             }
         }
     }
+}
+
+- (BOOL)reusePage:(BurinSnapshot *)next items:(const BurinElement *)items {
+    if (_commands || burin_ui_command_get(0, 0) || _refusedWidth || _viewportPending ||
+        _composed.count || _rejectedFields.count || _dormant.count || _scroll.sizingPass ||
+        _secureFields.count || [self composing] || _page.superview != _root) return NO;
+    NSResponder *first = self.window.firstResponder;
+    NSView *focus = [first isKindOfClass:NSView.class] ? (NSView *)first : nil;
+    BOOL reused = BurinReuseStack(_snapshot, next, items, _page, self, _fields, focus,
+                                  ^(NSRange range, BurinStack *parent) {
+        [self build:range items:items snapshot:next parents:[NSMutableArray arrayWithObject:parent]
+              index:NSNotFound offsets:nil];
+    });
+    if (!reused) return NO;
+    _snapshot = next;
+    _keyLoopPending = YES;
+    self.needsLayout = YES;
+    return YES;
+}
+
+- (void)renderProjection {
+    uint32_t count = 0;
+    const BurinElement *items = burin_ui_elements(&count);
+    if (!items || !count) {
+        [self feedback:@"Unable to display content."];
+        _showingDisplayError = YES;
+        return;
+    }
+    if (_showingDisplayError) [self feedback:nil];
+    BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
+    BOOL sameShell = [_snapshot matchesShell:next];
+    if (sameShell && [_snapshot matchesPage:next]) return;
+    NSUInteger pageIndex = NSNotFound;
+    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
+        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
+    BOOL pageOnly = pageIndex != NSNotFound;
+    if (pageOnly && [_snapshot.pagePath isEqual:next.pagePath] && [self reusePage:next items:items]) return;
+    // Structural indices and explicit scroll IDs are scoped to the current page.
+    NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
+        ? [BurinFlow offsetsIn:_scroll] : nil;
+    _snapshot = next;
+    // Refused drafts belong to the page that showed them.
+    NSString *path = nil;
+    for (uint32_t i = 0; i < count && !path; ++i)
+        if (items[i].role == BURIN_PAGE) path = String(items[i].value);
+    if (path != _pagePath && ![path isEqual:_pagePath]) {
+        [_dormant removeAllObjects];
+        _focusTarget = 0;
+    }
+    _pagePath = path;
+    // Another projection can fit a width the previous one overflowed.
+    [self retryRefusedWidth];
+    NSMutableArray *parents = [NSMutableArray array];
+    // Clear outgoing delegates before detaching controls can end editing.
+    for (NSSecureTextField *field in [_secureFields copy]) {
+        if (pageOnly && ![field isDescendantOf:_page]) continue;
+        field.delegate = nil;
+        [_secureFields removeObject:field];
+        [_rejectedSecure removeObject:field];
+    }
+    for (BurinEditor *field in [_fields copy]) {
+        if (pageOnly && ![field isDescendantOf:_page]) continue;
+        field.delegate = nil;
+        [_fields removeObject:field];
+        [_rejectedFields removeObject:field];
+    }
+    // Weak entries can outlive a resize until the next autorelease pool drains.
+    for (NSView *group in _scroll.groups.allObjects) {
+        if (!pageOnly || [group isDescendantOf:_page]) [_scroll.groups removeObject:group];
+    }
+    if (pageOnly) {
+        [_root removeArrangedSubview:_page];
+        [_page removeFromSuperview];
+        [parents addObject:_root];
+    } else {
+        _root = nil;
+        _scroll.documentView = nil;
+        _fields = [NSMutableArray array];
+        _secureFields = [NSMutableArray array];
+        _rejectedSecure = [NSMutableSet set];
+        _rejectedFields = [NSMutableSet set];
+    }
+    _page = nil;
+    uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
+    uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+    [self build:NSMakeRange(start, end - start) items:items snapshot:next parents:parents
+          index:pageIndex offsets:offsets];
     if (pageOnly) return;
     _root.translatesAutoresizingMaskIntoConstraints = NO;
     _scroll.documentView = _root;
