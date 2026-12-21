@@ -20,7 +20,17 @@ pub const Tokens = struct {
 };
 pub const Link = struct { id: u32, label: Text, path: Text, external: bool = false, active: bool = false, style: Style = .{} };
 pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false };
-pub const Button = struct { id: u32, label: Text, name: Text, value: Text, validate: bool = true, include_value: bool = true, variant: enum { primary, secondary, danger } = .primary };
+pub const Button = struct {
+    id: u32,
+    label: Text,
+    name: Text,
+    value: Text,
+    validate: bool = true,
+    include_value: bool = true,
+    variant: enum { primary, secondary, danger } = .primary,
+    /// Always use ordinary host form handling, bypassing Interaction.update.
+    delegate: bool = false,
+};
 pub const Method = enum { post, get };
 pub const Hidden = struct { name: Text, value: Text };
 pub const Fragment = struct { id: Text, children: []const Node };

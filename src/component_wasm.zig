@@ -116,14 +116,13 @@ fn delegate(id: u32, focus: u32) callconv(.c) i32 {
     return finish(id, focus, true);
 }
 
-fn rejectPartial(_: ui.App, _: *const ui.State) error{IncompleteDrafts}!void {
-    return error.IncompleteDrafts;
-}
-
 fn dispatch(target: anytype, drafts: *ui.State, id: u32, comptime partial: bool) !bool {
-    if (try target.dispatchChecked(drafts, id, if (partial) rejectPartial else project)) return true;
+    // Even an unrelated omitted field can change update's routing decision.
+    if (!partial and try target.dispatchChecked(drafts, id, project)) return true;
     // A miss also returns false. Only a visible submit can delegate.
-    if (try drafts.activate(target.current(), id) != .submit) return error.UnknownControl;
+    const action = try drafts.activate(target.current(), id);
+    if (action != .submit) return error.UnknownControl;
+    if (partial and !action.submit.button.delegate) return error.IncompleteDrafts;
     return false;
 }
 
@@ -149,7 +148,11 @@ test "partial drafts permit only an explicit delegation from a valid submit" {
             .{ .form = .{ .action = "/", .children = &.{
                 .{ .input = .{ .id = 1, .name = "title", .label = "Title", .required = true } },
                 .{ .submit = .{ .id = 2, .name = "action", .value = "save", .label = "Save" } },
-                .{ .submit = .{ .id = 3, .name = "action", .value = "send", .label = "Send" } },
+                .{ .submit = .{ .id = 3, .name = "action", .value = "send", .label = "Send", .delegate = true } },
+                .{ .submit = .{ .id = 4, .name = "action", .value = "choose", .label = "Choose" } },
+            } } },
+            .{ .form = .{ .action = "/", .children = &.{
+                .{ .checkbox = .{ .id = 5, .name = "local", .label = "Save locally" } },
             } } },
         } },
     } };
@@ -158,8 +161,10 @@ test "partial drafts permit only an explicit delegation from a valid submit" {
         pub const Interaction = struct {
             pub const Model = struct {};
             pub const View = struct {};
-            pub fn update(_: *Model, id: u32, _: *const ui.State, _: ui.App) !?u32 {
-                if (id == 3) return null;
+            var calls: usize = 0;
+            pub fn update(_: *Model, id: u32, edits: *const ui.State, _: ui.App) !?u32 {
+                calls += 1;
+                if (id == 4 and edits.value(5).len == 0) return null;
                 return 0;
             }
             pub fn view(_: *const Model, _: *View) !ui.App {
@@ -170,12 +175,23 @@ test "partial drafts permit only an explicit delegation from a valid submit" {
     var target: ui.Session(Fixture) = .{};
     var drafts: ui.State = .{};
     const t = std.testing;
+    Fixture.Interaction.calls = 0;
+    try t.expectError(error.Required, target.dispatch(&drafts, 3));
     try t.expectError(error.Required, dispatch(&target, &drafts, 3, true));
     try drafts.edit(forms, 1, "Draft");
     try t.expectError(error.UnknownControl, dispatch(&target, &drafts, 99, true));
     try t.expectError(error.UnknownControl, dispatch(&target, &drafts, 1, true));
     try t.expectError(error.IncompleteDrafts, dispatch(&target, &drafts, 2, true));
+    try t.expectError(error.IncompleteDrafts, dispatch(&target, &drafts, 4, true));
     try t.expect(!try dispatch(&target, &drafts, 3, true));
+    try t.expect(!try target.dispatch(&drafts, 3));
+    try t.expectEqual(0, Fixture.Interaction.calls);
     try t.expectEqual(0, target.active);
     try t.expectEqualStrings("Draft", drafts.value(1));
+
+    try t.expect(!try target.dispatch(&drafts, 4));
+    _ = try drafts.activate(forms, 5);
+    try t.expect(try target.dispatch(&drafts, 4));
+    try t.expectEqual(2, Fixture.Interaction.calls);
+    try t.expectEqual(1, target.active);
 }

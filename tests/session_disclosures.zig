@@ -25,7 +25,7 @@ fn declaration(comptime expanded: bool, comptime second: bool) ui.App {
                 .{ .input = .{ .id = 8, .name = "record", .label = "Record", .value = if (second) "Second" else "First" } },
                 .{ .submit = .{ .id = 9, .label = "Refresh", .name = "action", .value = "refresh" } },
                 .{ .submit = .{ .id = 10, .label = "Switch record", .name = "action", .value = "switch" } },
-                .{ .submit = .{ .id = 14, .label = "Send", .name = "action", .value = "send" } },
+                .{ .submit = .{ .id = 14, .label = "Send", .name = "action", .value = "send", .delegate = true } },
             } } },
         } ++ launcher) },
         .{ .path = "/help.html", .title = "Help", .children = &.{

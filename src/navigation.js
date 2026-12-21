@@ -54,14 +54,16 @@
     function render(url, beforeMount) {
         if (!url.pathname.startsWith(root.pathname)) return false;
         const path = encoder.encode("/" + url.pathname.slice(root.pathname.length) + url.search);
-        if (path.length > app.route_cap()) return false;
         const synced = !session || synchronize(0) >= 0;
+        if (path.length > app.route_cap()) return synced ? false : null;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
-        // Older modules use zero exclusively for native fallback.
-        if (!size && app.view_ok?.() !== 1) return false;
-        // Leaving for a view rendered here would drop drafts the session
-        // could not take, so stay. Null tells this apart from fallback.
+        if (!size && app.view_ok?.() !== 1) {
+            // A failed projection of a known page would lose the live model.
+            // Older modules only distinguish failure from an empty view.
+            const native = app.view_native?.() ?? synced;
+            return session && !native ? null : false;
+        }
         if (!synced) return null;
         // The Zig app owns this markup and must escape untrusted text.
         const html = decoder.decode(bytes(app.body_ptr(), size));
@@ -574,24 +576,25 @@
     }
     commandPage?.(location);
     const posting = new Map();
-    function formKey(form) {
+    function formKey(form, button) {
         if (session && form.dataset.burinForm && scope.contains(form)) {
-            const submits = [];
-            for (const button of form.querySelectorAll('button[type="submit"][data-burin-id]')) {
-                const id = button.dataset.burinId;
-                submits.push([id, owner(id)]);
-            }
-            if (submits.length) return JSON.stringify([form.method, form.action, submits.sort()]);
+            const id = button?.dataset.burinId;
+            return id ? JSON.stringify([form.method, form.action, id, owner(id)]) : form;
         }
         if (form.dataset.burinForm) return "component:" + form.dataset.burinForm;
         if (!main.contains(form)) return form;
         const position = Array.prototype.indexOf.call(main.querySelectorAll("form"), form);
         return JSON.stringify([location.pathname, form.action, form.id, position]);
     }
+    function formPosting(form) {
+        for (const current of posting.values()) if (current === form) return true;
+        return false;
+    }
     function markPosting(key, form) {
-        posting.get(key)?.removeAttribute("aria-busy");
-        if (form === undefined) return posting.delete(key);
-        posting.set(key, form);
+        const previous = posting.get(key);
+        if (form === undefined) posting.delete(key);
+        else posting.set(key, form);
+        if (previous && !formPosting(previous)) previous.removeAttribute("aria-busy");
         form?.setAttribute("aria-busy", "true");
     }
     function refreshPosting() {
@@ -599,8 +602,11 @@
         // Keep the guard even while the record is absent from the workspace.
         for (const key of posting.keys()) markPosting(key, null);
         for (const form of scope.querySelectorAll("form[data-burin-form]")) {
-            const key = formKey(form);
-            if (posting.has(key)) markPosting(key, form);
+            if (posting.has(form)) markPosting(form, form);
+            for (const button of form.querySelectorAll('button[type="submit"][data-burin-id]:not([formaction],[formmethod])')) {
+                const key = formKey(form, button);
+                if (posting.has(key)) markPosting(key, form);
+            }
         }
     }
     function postOutcome(source, start) {
@@ -1014,8 +1020,8 @@
             !["get", "post"].includes(form.method)) return;
         const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
         if (!local(url)) return;
-        const key = formKey(form);
-        if (posting.has(key)) return event.preventDefault();
+        const key = formKey(form, button);
+        if (posting.has(key) || (session && formPosting(form))) return event.preventDefault();
         if (session && scope.contains(form) && button instanceof HTMLButtonElement &&
             button.type === "submit" && button.dataset.burinId && form.dataset.burinForm) {
             let result;
@@ -1077,7 +1083,6 @@
             }
             main.after(notice);
         } catch {
-            if (postOutcome(source, start) === "ignore") return;
             // A network error cannot tell us whether the server applied a write.
             notice.textContent = "Could not confirm submission. Check before retrying.";
             const currentForm = posting.get(key);

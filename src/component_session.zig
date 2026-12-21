@@ -82,6 +82,7 @@ pub fn Session(comptime Application: type) type {
 
             const form = hit.form orelse return error.MissingForm;
             if (hit.node.submit.validate and state.required(form.children) != null) return error.Required;
+            if (hit.node.submit.delegate) return false;
 
             const previous = &self.frames[self.active];
             const next = &self.frames[self.active ^ 1];

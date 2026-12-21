@@ -12,63 +12,161 @@ const context = {
     owner: id => owners.get(id),
     scope: { contains: form => forms.includes(form), querySelectorAll: () => forms },
 };
-const { posting, formKey, markPosting, refreshPosting, postOutcome } = runInNewContext(
-    helpers + "({ posting, formKey, markPosting, refreshPosting, postOutcome })", context);
+const { posting, formKey, formPosting, markPosting, refreshPosting, postOutcome } = runInNewContext(
+    helpers + "({ posting, formKey, formPosting, markPosting, refreshPosting, postOutcome })", context);
+
+class Button {
+    constructor(burinId, value) {
+        this.dataset = { burinId };
+        this.type = "submit";
+        this.value = value;
+    }
+    matches() { return false; }
+}
+
+class Form {
+    constructor(position, ids, draft) {
+        this.dataset = { burinForm: "1-" + position };
+        this.method = "post";
+        this.action = "/save";
+        this.buttons = ids.map(id => new Button(id, draft));
+        this.attributes = new Map();
+    }
+    querySelectorAll() { return this.buttons; }
+    setAttribute(name, value) { this.attributes.set(name, value); }
+    removeAttribute(name) { this.attributes.delete(name); }
+    get busy() { return this.attributes.get("aria-busy") === "true"; }
+    get enctype() { return "application/x-www-form-urlencoded"; }
+    matches(selector) { return selector === "form[data-burin-nav]"; }
+    getAttribute(name) { return this[name]; }
+    get isConnected() { return forms.includes(this); }
+    after(node) { alerts.push([this, node.textContent]); }
+}
 
 function record(position, ids, draft) {
-    const attributes = new Map();
-    return {
-        dataset: { burinForm: "1-" + position }, method: "post", action: "/save", draft,
-        querySelectorAll: () => ids.map(burinId => ({ dataset: { burinId }, value: draft })),
-        setAttribute: (name, value) => attributes.set(name, value),
-        removeAttribute: name => attributes.delete(name),
-        get busy() { return attributes.get("aria-busy") === "true"; },
-    };
+    return new Form(position, ids, draft);
 }
 
 const a = record(1, ["1", "3"], "old"), b = record(2, ["2"], "");
 forms = [a, b];
-const key = formKey(a);
+const key = formKey(a, a.buttons[1]);
+const otherKey = formKey(b, b.buttons[0]);
 markPosting(key, a);
-assert(a.busy);
-assert(!posting.has(formKey(b)));
-const moved = record(2, ["3", "1"], "edited"), other = record(1, ["2"], "");
+assert(a.busy && formPosting(a));
+assert(!posting.has(formKey(a, a.buttons[0])));
+assert(!posting.has(otherKey));
+markPosting(otherKey, b);
+
+const moved = record(2, ["3"], "edited"), other = record(1, ["2"], "");
 forms = [other, moved];
 refreshPosting();
-assert(!a.busy && moved.busy && !other.busy);
-assert(posting.has(formKey(moved)));
-assert(!posting.has(formKey(other)));
-markPosting(formKey(other), other);
-assert(other.busy && moved.busy);
+assert(!a.busy && !b.busy && moved.busy && other.busy);
+assert.equal(posting.get(key), moved);
+
+const expanded = record(2, ["3", "1"], "edited");
+forms = [other, expanded];
+refreshPosting();
+assert(!moved.busy && expanded.busy && formPosting(expanded));
+assert(!posting.has(formKey(expanded, expanded.buttons[1])));
+owners.set("1", "11");
+refreshPosting();
+assert(expanded.busy);
+
+const sibling = record(2, ["1"], "");
+forms = [other, sibling];
+refreshPosting();
+assert(!expanded.busy && !formPosting(sibling));
+assert.equal(posting.get(key), null);
+forms = [other, moved];
+refreshPosting();
+assert(moved.busy && posting.get(key) === moved);
 
 owners.set("3", "31");
 refreshPosting();
-assert(!moved.busy && other.busy);
-const reused = formKey(moved);
+assert(!moved.busy && !formPosting(moved) && other.busy);
+const reused = formKey(moved, moved.buttons[0]);
 assert(!posting.has(reused));
 markPosting(reused, moved);
 markPosting(key);
 assert(moved.busy && other.busy);
 moved.action = "/archive";
 refreshPosting();
-assert(!moved.busy && !posting.has(formKey(moved)));
+assert(!moved.busy && !posting.has(formKey(moved, moved.buttons[0])));
 moved.action = "/save";
+moved.method = "get";
+refreshPosting();
+assert(!moved.busy);
+moved.method = "post";
 refreshPosting();
 assert(moved.busy);
 markPosting(reused);
 assert(!moved.busy && other.busy);
-markPosting(formKey(other));
+markPosting(otherKey);
 assert(!other.busy && posting.size === 0);
 
 assert.equal(postOutcome(0, 1), "visit");
 context.revision++;
 assert.equal(postOutcome(0, 1), "confirm");
-context.navigation++;
-assert.equal(postOutcome(0, 1), "ignore");
-context.navigation++; // Going back to the same entry does not revive a stale response.
-assert.equal(postOutcome(0, 1), "ignore");
 context.session = false;
-assert.equal(formKey(moved), "component:1-2");
+assert.equal(formKey(moved, moved.buttons[0]), "component:1-2");
+context.session = true;
+
+// Capture the real submit listener. The synthetic fetch yields at await, so
+// navigation and remounts below happen while the write is still pending.
+const startSubmit = source.indexOf('    document.addEventListener("submit"');
+const endSubmit = source.indexOf("    early.abort();", startSubmit);
+assert(startSubmit !== -1 && endSubmit > startSubmit);
+const alerts = [], requests = [], visits = [];
+let submit, response;
+Object.assign(context, {
+    URL, URLSearchParams, AbortController, setTimeout, clearTimeout,
+    HTMLFormElement: Form, HTMLButtonElement: Button,
+    synchronize: () => 0,
+    FormData: class { *[Symbol.iterator]() {} },
+    document: { baseURI: "https://example.test/", addEventListener: (_, fn) => { submit = fn; } },
+    local: () => true, visit: url => visits.push(url.href),
+    notice: { remove() { this.textContent = ""; } }, main: { after: Form.prototype.after },
+    fetch: async (_, options) => { requests.push(options.method); return response; },
+});
+runInNewContext(source.slice(startSubmit, endSubmit), context);
+
+for (const scenario of ["back", "remount", "removed", "late success"]) {
+    const original = record(1, ["1", "2"], "");
+    forms = [original];
+    alerts.length = requests.length = visits.length = 0;
+    response = { ok: scenario !== "back", redirected: scenario === "late success", url: "https://example.test/done" };
+    let prevented = 0;
+    const sendForm = target => submit({ target, submitter: target.buttons[0], preventDefault() { prevented++; } });
+    const pending = sendForm(original);
+    assert(original.busy);
+    if (scenario === "remount") {
+        context.revision++;
+        // Another action removed the sibling submitter while the write was pending.
+        forms = [record(2, ["1"], "edited")];
+    } else {
+        context.navigation += 2; // Leave and return via Back.
+        if (scenario === "removed") forms = [];
+    }
+    refreshPosting();
+    const current = forms[0];
+    if (current) {
+        assert(current.busy);
+        await sendForm(current);
+    }
+    await pending;
+    assert.equal(prevented, current ? 2 : 1);
+    assert.deepEqual(requests, ["POST"]);
+    assert.deepEqual(visits, []);
+    assert(!original.busy && !current?.busy && posting.size === 0);
+    if (scenario === "late success") {
+        assert.equal(context.notice.textContent, "");
+        assert.equal(alerts.length, 0);
+    } else {
+        assert.equal(alerts.length, 1, scenario);
+        assert.equal(alerts[0][0], current ?? context.main);
+        assert.equal(alerts[0][1], "Could not confirm submission. Check before retrying.");
+    }
+}
 
 // Drive the adapter with the real Zig disclosure fixture. A field from a
 // separate form may prevent a local commit, but only Zig can delegate a POST.

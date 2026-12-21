@@ -44,6 +44,12 @@ local behavior, export an `Interaction` namespace next to it. The initial
   nonzero ID. In the example, task 3 owns editor 30 and buttons 31 through
   34 however the rows are sorted. The formula belongs to the example.
 
+Set `.delegate = true` on a `.submit` button to always use ordinary host
+form handling and skip `update`. The default is `false`. If another form's
+edits exceed the browser session's draft capacity, only a visible, valid
+submit with this flag can proceed. The session skips `update` and rejects
+all other submits until it can import the complete drafts.
+
 `retainsDraft(model, id)` lets a filtered editor keep its edits while its
 record exists. Password inputs are the exception. An accepted update that
 removes a password input from the app tree discards its draft even when
