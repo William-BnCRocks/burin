@@ -27,7 +27,10 @@ const audited_roots = [_]Root{
 };
 
 /// Build output. The Git hooks reject these names if they are ever tracked.
-const generated_dirs = [_][]const u8{ ".zig-cache", "zig-out", "zig-pkg", "__pycache__" };
+const generated_dirs = [_][]const u8{ ".zig-cache", "zig-out", "zig-pkg" };
+/// Python writes bytecode beside the scripts it runs. Only that bytecode is
+/// skipped, and the Git hooks reject it if tracked; other files are audited.
+const python_cache_dir = "__pycache__";
 const unaudited_top_level = [_][]const u8{ ".git", "out" };
 
 const runner_paths = [_][]const u8{ "build.zig", ".github/workflows/ci.yml" };
@@ -562,16 +565,70 @@ fn isAuditedRoot(roots: []const Root, name: []const u8) bool {
     return false;
 }
 
+fn isPathByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte >= 0x80 or std.mem.findScalar(u8, "_-./+@", byte) != null;
+}
+
+/// Finds `path` as a whole path, optionally written with a leading `./`.
+fn containsPath(text: []const u8, path: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, path)) |at| : (from = at + 1) {
+        const end = at + path.len;
+        if (end < text.len and isPathByte(text[end])) continue;
+        const start = if (std.mem.endsWith(u8, text[0..at], "./")) at - 2 else at;
+        if (start == 0 or !isPathByte(text[start - 1])) return true;
+    }
+    return false;
+}
+
+/// Drops a `#` comment, which YAML and shell start at a line or word boundary
+/// outside quotes.
+fn stripHashComment(line: []const u8) []const u8 {
+    var quote: ?u8 = null;
+    for (line, 0..) |byte, i| {
+        if (quote) |open| {
+            if (byte == open) quote = null;
+        } else switch (byte) {
+            // An unpaired quote is an apostrophe, not the start of a string.
+            '\'', '"' => if (std.mem.findScalarPos(u8, line, i + 1, byte) != null) {
+                quote = byte;
+            },
+            '#' => if (i == 0 or std.ascii.isWhitespace(line[i - 1])) return line[0..i],
+            else => {},
+        }
+    }
+    return line;
+}
+
+fn runnerMentions(runner: []const u8, text: [:0]const u8, path: []const u8) bool {
+    if (std.mem.endsWith(u8, runner, ".zig")) {
+        var tokenizer = std.zig.Tokenizer.init(text);
+        while (true) {
+            const token = tokenizer.next();
+            switch (token.tag) {
+                .eof => return false,
+                .string_literal, .multiline_string_literal_line => {
+                    if (containsPath(text[token.loc.start..token.loc.end], path)) return true;
+                },
+                else => {},
+            }
+        }
+    }
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (containsPath(stripHashComment(line), path)) return true;
+    return false;
+}
+
 /// Names the build or CI file that runs `path` directly. Files reached through
 /// an import or another script have no direct runner.
 fn directRunner(alloc: std.mem.Allocator, repo: Io.Dir, io: Io, path: []const u8) !?[]const u8 {
     for (runner_paths) |runner| {
-        const text = repo.readFileAlloc(io, runner, alloc, .limited(MAX_FILE_BYTES)) catch |err| switch (err) {
+        const text = repo.readFileAllocOptions(io, runner, alloc, .limited(MAX_FILE_BYTES), .of(u8), 0) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
         defer alloc.free(text);
-        if (std.mem.find(u8, text, path) != null) return runner;
+        if (runnerMentions(runner, text, path)) return runner;
     }
     return null;
 }
@@ -586,7 +643,8 @@ fn collectTopLevel(
 ) !void {
     var iter = repo.iterate();
     while (try iter.next(io)) |entry| {
-        if (isAnyOf(entry.name, &unaudited_top_level) or isAnyOf(entry.name, &generated_dirs)) continue;
+        if (isAnyOf(entry.name, &unaudited_top_level)) continue;
+        if (entry.kind == .directory and isAnyOf(entry.name, &generated_dirs)) continue;
         const name = try alloc.dupe(u8, entry.name);
         switch (entry.kind) {
             .file => try top_files.append(alloc, name),
@@ -688,6 +746,7 @@ fn collectFiles(
         };
         defer dir.close(io);
 
+        const in_python_cache = std.mem.eql(u8, std.fs.path.basenamePosix(cur.rel_path), python_cache_dir);
         var iter = dir.iterate();
         while (try iter.next(io)) |entry| {
             if (out_entries.items.len >= MAX_SCAN_ENTRIES) {
@@ -695,6 +754,7 @@ fn collectFiles(
                 break;
             }
             if (entry.kind == .directory and isAnyOf(entry.name, &generated_dirs)) continue;
+            if (in_python_cache and entry.kind == .file and std.mem.endsWith(u8, entry.name, ".pyc")) continue;
             const child_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cur.rel_path, entry.name });
             switch (entry.kind) {
                 .directory => {
@@ -852,7 +912,7 @@ test "a planted repository reports every scan boundary" {
     const roots = [_]Root{ .{ .path = "src", .mapped = true }, .{ .path = "tests" } };
     for ([_][]const u8{ "src", "tests/.zig-cache", "surprise" }) |dir| try tmp.dir.createDirPath(io, dir);
     for ([_][2][]const u8{
-        .{ "build.zig", "tests/probe.c" },
+        .{ "build.zig", "const probe = \"tests/probe.c\";" },
         .{ "src/kernel.zig", "const a = 1;" },
         .{ "tests/probe.c", "int probe;" },
         .{ "tests/stray.py", "print()" },
@@ -881,6 +941,79 @@ test "a planted repository reports every scan boundary" {
         try std.testing.expectEqualStrings(want[0], got.path);
         try std.testing.expectEqualStrings(want[1], got.rule);
     }
+}
+
+test "Python caches hide bytecode only" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "src/__pycache__", "src/zig-out" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "src/kernel.zig", "src/__pycache__/tool.cpython-313.pyc", "src/__pycache__/probe.c", "src/zig-out/skipped.c" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = allow.list_path, .data = ".{ .entries = .{} }" });
+
+    const roots = [_]Root{.{ .path = "src", .mapped = true }};
+    var entries: std.ArrayList(FileEntry) = .empty;
+    var violations: std.ArrayList(BoundaryViolation) = .empty;
+    try collectFiles(alloc, io, tmp.dir, &roots, &entries, &violations);
+    try checkAllowList(alloc, io, tmp.dir, entries.items, &.{}, &violations);
+    try std.testing.expectEqual(2, entries.items.len);
+    try std.testing.expectEqual(2, violations.items.len);
+    for (violations.items) |violation| try std.testing.expectEqualStrings("src/__pycache__/probe.c", violation.path);
+    try std.testing.expect(std.mem.startsWith(u8, violations.items[0].rule, "unmapped file"));
+    try std.testing.expectEqualStrings(allow.rule_unlisted, violations.items[1].rule);
+}
+
+test "runners must name the whole path outside comments" {
+    const yaml =
+        \\# python tests/commented.py
+        \\- name: Don't run # tests/apostrophe.py
+        \\- run: python tests/demo_index.py # then tests/trailing.py
+        \\- run: sh ./tests/dotted.sh && echo "#1" "tests/quoted.py"
+        \\- run: zig build -Dapp=examples/tests/x.zig
+        \\
+    ;
+    const zig =
+        \\// tests/commented.py
+        \\const a = b.path("tests/demo_index.py"); // tests/trailing.py
+        \\const c = .{ "./tests/dotted.sh", "https://example.com", "tests/quoted.py" };
+        \\const d = "examples/tests/x.zig";
+        \\
+    ;
+    for ([_]struct { []const u8, [:0]const u8 }{ .{ "ci.yml", yaml }, .{ "build.zig", zig } }) |runner| {
+        for ([_][]const u8{ "tests/demo_index.py", "tests/dotted.sh", "tests/quoted.py", "examples/tests/x.zig" }) |path| {
+            try std.testing.expect(runnerMentions(runner[0], runner[1], path));
+        }
+        for ([_][]const u8{ "tests/demo_index.p", "tests/x.zig", "ests/demo_index.py", "tests/commented.py", "tests/trailing.py", "tests/apostrophe.py" }) |path| {
+            try std.testing.expect(!runnerMentions(runner[0], runner[1], path));
+        }
+    }
+}
+
+test "top-level generated names are skipped for directories only" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "zig-out");
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-pkg", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git", .data = "gitdir: elsewhere" });
+    try tmp.dir.writeFile(io, .{ .sub_path = allow.list_path, .data = ".{ .entries = .{} }" });
+
+    var top_files: std.ArrayList([]const u8) = .empty;
+    var violations: std.ArrayList(BoundaryViolation) = .empty;
+    try collectTopLevel(alloc, io, tmp.dir, &.{}, &top_files, &violations);
+    try checkAllowList(alloc, io, tmp.dir, &.{}, top_files.items, &violations);
+    try std.testing.expectEqual(2, top_files.items.len);
+    try std.testing.expectEqual(1, violations.items.len);
+    try std.testing.expectEqualStrings("zig-pkg", violations.items[0].path);
+    try std.testing.expectEqualStrings(allow.rule_unlisted, violations.items[0].rule);
 }
 
 test "countLines splits Zig non-test and test blocks accurately" {

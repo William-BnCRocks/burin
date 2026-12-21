@@ -236,7 +236,8 @@ expect fail "missing zig blocks staged Zig" env ZIG_BIN="$tmp/no-zig" git commit
 git reset -q --hard
 
 for artifact in zig-pkg/dep.zig examples/consumer_smoke/zig-out/bad.txt \
-  "examples/nested pkg/zig-pkg/dep/x.zig" tests/app/.zig-cache/o/x; do
+  "examples/nested pkg/zig-pkg/dep/x.zig" tests/app/.zig-cache/o/x \
+  src/__pycache__/probe.c __pycache__/x.pyc; do
   mkdir -p "$(dirname "$artifact")"
   printf 'x\n' >"$artifact"
   git add -A
@@ -287,7 +288,8 @@ expect pass "every tracked file of a clean repository" tracked
 expect pass "staged-only run with an empty index diff" git hook run pre-commit
 git config core.quotePath true
 git config status.showUntrackedFiles no
-for artifact in "examples/a b/zig-out/x.bin" "examples/ü pkg/zig-pkg/dep/x.zig" ".config dir/.zig-cache/o/x" zig-out/y; do
+for artifact in "examples/a b/zig-out/x.bin" "examples/ü pkg/zig-pkg/dep/x.zig" ".config dir/.zig-cache/o/x" zig-out/y \
+  src/__pycache__/probe.c; do
   mkdir -p "$(dirname "$artifact")"
   printf 'x\n' >"$artifact"
   git add -A
@@ -610,6 +612,10 @@ builds 0
 side_branch nested-pkg "examples/nested pkg/zig-pkg/dep/x.txt" "x"
 expect fail "tracked nested package cache" trusted_push nested-pkg nested-pkg
 says "tracked cache/package artifact in $(git rev-parse nested-pkg): examples/nested pkg/zig-pkg/dep/x.txt"
+builds 0
+side_branch python-cache src/__pycache__/probe.c "x"
+expect fail "tracked Python cache" trusted_push python-cache python-cache
+says "tracked cache/package artifact in $(git rev-parse python-cache): src/__pycache__/probe.c"
 builds 0
 side_branch lookalike docs/my-zig-out/a.txt "x"
 expect pass "pushed names that only resemble caches" trusted_push lookalike lookalike

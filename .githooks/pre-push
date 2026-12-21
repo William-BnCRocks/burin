@@ -70,7 +70,7 @@ while IFS= read -r commit; do
         ;;
     esac
     case "$path" in
-      .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
+      .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*|__pycache__/*|*/__pycache__/*)
         echo "pre-push: tracked cache/package artifact in $commit: $path" >&2
         failed=1
         continue
