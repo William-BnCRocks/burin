@@ -12,6 +12,7 @@ Run these commands from the repository root with Zig 0.17.1. For a named step in
 | One document at desktop and mobile widths | [Script-free site studies](../tests/site_studies.md) | `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` |
 | Multiple Etch viewers with independent delivery | [Peer snapshots and replay](../src/etch_fanout.zig) | `zig build test-etch -Dsluice=false` |
 | One Zig UI as static HTML, Wasm navigation and native controls | [navigation.md](navigation.md) and [navigation.zig](navigation.zig) | `zig build navigation -Dsluice=false` |
+| Edit, reorder and filter tasks offline from one Zig model | [Task list guide](tasks.md) and [tasks.zig](tasks.zig) | `zig build preview-bundle verify-wasm -Dcomponent-app=examples/tasks.zig -Dsluice=false` |
 | A command palette, popover and timed notice | [commands.md](commands.md) and [commands.zig](commands.zig) | See the guide |
 | Rows, columns and scrolling panes | [tracks.md](tracks.md) and [tracks.zig](tracks.zig) | See the guide |
 | HTML forms with no JavaScript | [native_forms.md](native_forms.md) and [native_forms.zig](native_forms.zig) | `zig build native-forms -j2` |
