@@ -665,78 +665,63 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the headless Burin demo");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
-    run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
     const showcase_step = b.step("showcase", "Render all 3 animated Burin visual showcases to demo/");
     const run_showcase = b.addRunArtifact(showcase);
     showcase_step.dependOn(&run_showcase.step);
-    run_showcase.step.dependOn(b.getInstallStep());
 
     const console_step = b.step("console", "Render the animated Telemetry Console showcase to demo/");
     const run_console = b.addRunArtifact(console);
     console_step.dependOn(&run_console.step);
-    run_console.step.dependOn(b.getInstallStep());
 
     const deck_step = b.step("deck", "Render the animated Command Deck showcase to demo/");
     const run_deck = b.addRunArtifact(deck);
     deck_step.dependOn(&run_deck.step);
-    run_deck.step.dependOn(b.getInstallStep());
 
     const graph_step = b.step("graph", "Render the animated Node Graph + Syntax Studio showcase to demo/");
     const run_graph = b.addRunArtifact(graph);
     graph_step.dependOn(&run_graph.step);
-    run_graph.step.dependOn(b.getInstallStep());
 
     const dock_step = b.step("dock", "Render the animated Docking Split-Pane + Particle Studio showcase to demo/");
     const run_dock = b.addRunArtifact(dock_exe);
     dock_step.dependOn(&run_dock.step);
-    run_dock.step.dependOn(b.getInstallStep());
 
     const grid_step = b.step("grid", "Render the animated Sortable DataGrid + Spring Toast Studio showcase to demo/");
     const run_grid = b.addRunArtifact(grid_exe);
     grid_step.dependOn(&run_grid.step);
-    run_grid.step.dependOn(b.getInstallStep());
 
     const flame_step = b.step("flame", "Render the animated Flamegraph Waterfall + Anchor Popover Studio showcase to demo/");
     const run_flame = b.addRunArtifact(flame_exe);
     flame_step.dependOn(&run_flame.step);
-    run_flame.step.dependOn(b.getInstallStep());
 
     const diff_step = b.step("diff", "Render the animated Code Diff LCS + Spatial Minimap Studio showcase to demo/");
     const run_diff = b.addRunArtifact(diff_exe);
     diff_step.dependOn(&run_diff.step);
-    run_diff.step.dependOn(b.getInstallStep());
 
     const synth_step = b.step("synth", "Render Modular Synthesizer + Lissajous Oscilloscope showcase");
     const run_synth = b.addRunArtifact(synth_exe);
     synth_step.dependOn(&run_synth.step);
-    run_synth.step.dependOn(b.getInstallStep());
 
     const orbital_step = b.step("orbital", "Render 3D Orbital Telemetry + Aerospace HUD showcase");
     const run_orbital = b.addRunArtifact(orbital_exe);
     orbital_step.dependOn(&run_orbital.step);
-    run_orbital.step.dependOn(b.getInstallStep());
 
     const cosmic_step = b.step("spring-net", "Render Powers-of-10 Cosmic Cloth Zoom (84 to 1B+ nodes)");
     const run_cosmic = b.addRunArtifact(cosmic_exe);
     cosmic_step.dependOn(&run_cosmic.step);
-    run_cosmic.step.dependOn(b.getInstallStep());
 
     const physics_step = b.step("physics", "Render 2D Spring-Cloth + Gravity Physics Lab showcase");
     const run_physics = b.addRunArtifact(physics_exe);
     physics_step.dependOn(&run_physics.step);
-    run_physics.step.dependOn(b.getInstallStep());
 
     const font_step = b.step("font", "Render the animated TrueType Bezier Font + Drag & Drop Studio showcase to demo/");
     const run_font = b.addRunArtifact(font_exe);
     font_step.dependOn(&run_font.step);
-    run_font.step.dependOn(b.getInstallStep());
 
     const replay_step = b.step("replay", "Record and replay a binary wire stream and verify 0-pixel-diff parity");
     const run_replay = b.addRunArtifact(replay);
     replay_step.dependOn(&run_replay.step);
-    run_replay.step.dependOn(b.getInstallStep());
 
     const etch_v2_demo = b.addExecutable(.{
         .name = "burin-etch-v2-demo",
@@ -869,12 +854,10 @@ pub fn build(b: *std.Build) void {
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
     etch_step.dependOn(&run_etch.step);
-    run_etch.step.dependOn(b.getInstallStep());
 
     const bench_step = b.step("bench", "Run deterministic performance benchmarks");
     const run_bench = b.addRunArtifact(bench);
     bench_step.dependOn(&run_bench.step);
-    run_bench.step.dependOn(b.getInstallStep());
 
     const shader_parity_step = b.step("shader-parity", "Verify single-source shaders and run CPU WGSL pixel parity demo");
     const run_shader_parity = b.addRunArtifact(shader_parity_exe);
@@ -1020,6 +1003,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
+    test_step.dependOn(tests_ui);
     if (!is_freestanding) {
         test_step.dependOn(&run_image_abi.step);
         test_step.dependOn(&run_win32_c_self_test.step);
@@ -1738,6 +1722,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
+    audit_step.dependOn(tests_ui);
     audit_step.dependOn(&install_html_preview.step);
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
