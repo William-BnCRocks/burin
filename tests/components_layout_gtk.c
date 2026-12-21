@@ -134,8 +134,8 @@ static BurinElement filled[] = {
     { .role = BURIN_LINK, .text = "Forgotten password", .id = 2 },
     {0},
     { .role = BURIN_ROW, .gap = 4 },
-    { .role = BURIN_LINK, .text = "Maps", .id = 2 },
-    { .role = BURIN_LINK, .text = "Errata", .id = 2 },
+    { .role = BURIN_LINK, .text = "Maps", .id = 42 },
+    { .role = BURIN_LINK, .text = "Errata", .id = 43 },
     {0}, {0}
 };
 const BurinElement *burin_ui_elements(uint32_t *count) {

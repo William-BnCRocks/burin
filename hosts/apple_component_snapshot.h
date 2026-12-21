@@ -62,8 +62,14 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 }
 @end
 
+// Positions in the semantic record paired with each layout below.
+enum { BurinRoleIndex = 1, BurinIDIndex, BurinTextIndex, BurinValueIndex,
+       BurinForegroundIndex, BurinBackgroundIndex };
+
 @interface BurinSnapshot : NSObject
 @property(nonatomic, readonly) NSRange pageRange;
+@property(nonatomic, readonly) NSArray *page;
+@property(nonatomic, readonly) NSDictionary<NSNumber *, NSString *> *pageValues;
 @property(nonatomic, readonly, copy) NSString *pagePath;
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count;
 - (BurinChoiceSnapshot *)choice:(uint32_t)identity;
@@ -74,7 +80,8 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 @end
 
 @implementation BurinSnapshot {
-    NSArray *_shell, *_page;
+    NSArray *_shell;
+    uint16_t _limit;
     NSMutableDictionary<NSNumber *, BurinChoiceSnapshot *> *_choices;
     NSMutableDictionary<NSNumber *, NSNumber *> *_disclosures;
     NSMutableDictionary<NSNumber *, NSString *> *_shellValues, *_pageValues;
@@ -82,6 +89,7 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count {
     if (!(self = [super init])) return nil;
+    _limit = burin_ui_max_width();
     _shellValues = [NSMutableDictionary dictionary];
     _pageValues = [NSMutableDictionary dictionary];
     NSMutableArray *shell = [NSMutableArray array];
@@ -118,7 +126,8 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
         }
         [target addObject:@[@(state), @(e.role), @(e.id), choice ?: (id)String(e.text), value,
             @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight), String(burin_ui_font_family(&items[i])),
-            @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align)]];
+            @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align),
+            @(e.role == BURIN_TEXTAREA && burin_ui_password(e.id))]];
         [target addObject:[NSData dataWithBytes:&layouts[i] length:sizeof(BurinLayout)]];
         switch (e.role) {
             case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
@@ -144,6 +153,8 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
     return self;
 }
 
+- (NSDictionary<NSNumber *, NSString *> *)pageValues { return _pageValues; }
+
 - (BurinChoiceSnapshot *)choice:(uint32_t)identity {
     return _choices[@(identity)];
 }
@@ -162,7 +173,7 @@ static NSString *ChoiceString(const char *bytes, size_t length) {
 }
 
 - (BOOL)matchesShell:(BurinSnapshot *)other {
-    return [_shell isEqual:other->_shell] && [_shellValues isEqual:other->_shellValues];
+    return _limit == other->_limit && [_shell isEqual:other->_shell] && [_shellValues isEqual:other->_shellValues];
 }
 
 - (BOOL)matchesPage:(BurinSnapshot *)other {
@@ -628,3 +639,306 @@ static CGSize Measure(BurinView *slot, CGFloat width, BOOL place) {
     [self measureWidth:size.width height:size.height place:YES];
 }
 @end
+
+// A stack child spans one projection subtree and one or two native views.
+// Build both descriptions and validate the entire mounted tree before edits.
+#if TARGET_OS_IOS
+typedef UITextView BurinText;
+typedef UIButton BurinAction;
+#else
+typedef NSTextView BurinText;
+typedef NSButton BurinAction;
+#endif
+
+@interface BurinStackChild : NSObject
+@property(nonatomic) NSRange range;
+@property(nonatomic) uint32_t role, key;
+@property(nonatomic, strong) NSArray *record;
+@property(nonatomic, strong) NSData *layout;
+@property(nonatomic, strong) NSString *value;
+@property(nonatomic, strong) NSMutableArray<BurinStackChild *> *children;
+@property(nonatomic, strong) NSArray<BurinView *> *views;
+@property(nonatomic, strong) BurinText *editor;
+@property(nonatomic, weak) BurinStackChild *peer;
+@property(nonatomic) BOOL ambiguous, changed;
+#if !TARGET_OS_IOS
+@property(nonatomic, strong) NSLayoutConstraint *titleHeight, *titleWidth;
+#endif
+@end
+
+@implementation BurinStackChild
+@end
+
+static BurinStackChild *BurinDescribePage(BurinSnapshot *snapshot, NSMutableDictionary *positions) {
+    NSMutableArray<BurinStackChild *> *parents = [NSMutableArray array];
+    BurinStackChild *page = nil;
+    NSArray *records = snapshot.page;
+    uint16_t limit = burin_ui_max_width();
+    for (NSUInteger i = 0; i < records.count; i += 2) {
+        NSArray *record = records[i];
+        uint32_t role = [record[BurinRoleIndex] unsignedIntValue];
+        NSUInteger index = snapshot.pageRange.location + i / 2;
+        BurinStackChild *parent = parents.lastObject;
+        if (role == BURIN_END) {
+            if (!parent) return nil;
+            parent.range = NSMakeRange(parent.range.location, index + 1 - parent.range.location);
+            [parents removeLastObject];
+            if (parents.count && !parents.lastObject.key) parents.lastObject.key = parent.key;
+            continue;
+        }
+        BurinStackChild *node = [BurinStackChild new];
+        node.role = role;
+        node.range = NSMakeRange(index, 1);
+        node.record = record;
+        node.layout = records[i + 1];
+        BurinLayout layout;
+        [node.layout getBytes:&layout length:sizeof(layout)];
+        if (BurinUsesFlow((BurinElement){ .role = role }, layout, limit, NO)) return nil;
+        if (parent) [parent.children addObject:node];
+        else if (role == BURIN_PAGE && !page) page = node;
+        else return nil;
+        switch (role) {
+            case BURIN_PAGE: case BURIN_COLUMN: case BURIN_CARD: case BURIN_ROW: case BURIN_FORM:
+                node.children = [NSMutableArray array];
+                [parents addObject:node];
+                break;
+            case BURIN_TEXTAREA: case BURIN_SUBMIT: case BURIN_LINK: {
+                NSNumber *identity = record[BurinIDIndex];
+                node.key = identity.unsignedIntValue;
+                if (!node.key || positions[identity] || [record.lastObject boolValue] ||
+                    [snapshot choice:node.key] || [snapshot disclosureState:node.key]) return nil;
+                positions[identity] = @(index);
+                if (role == BURIN_TEXTAREA) node.value = snapshot.pageValues[identity];
+                if (!parent.key) parent.key = node.key;
+                break;
+            }
+            case BURIN_TEXT: case BURIN_TITLE: case BURIN_CAPTION: case BURIN_HEADING:
+                break;
+            default: return nil;
+        }
+    }
+    return parents.count ? nil : page;
+}
+
+static BOOL BurinBindStack(BurinStackChild *node, BurinStack *stack, id owner, NSMutableSet *editors) {
+    NSArray<BurinView *> *views = stack.arrangedSubviews;
+    NSUInteger cursor = 0;
+    for (BurinStackChild *child in node.children) {
+        NSUInteger length = child.role == BURIN_TEXTAREA ? 2 : 1;
+        if (cursor + length > views.count) return NO;
+        child.views = [views subarrayWithRange:NSMakeRange(cursor, length)];
+        cursor += length;
+        for (BurinView *view in child.views) if (view.superview != stack || view.hidden) return NO;
+        BurinView *view = child.views.lastObject;
+        if (child.children) {
+            if (![view isKindOfClass:[BurinStack class]] ||
+                !BurinBindStack(child, (BurinStack *)view, owner, editors)) return NO;
+        } else if (child.role == BURIN_TEXTAREA) {
+#if TARGET_OS_IOS
+            BurinText *field = (BurinText *)view;
+            if (![field isKindOfClass:UITextView.class] || ![field.text isEqual:child.value]) return NO;
+#else
+            if (![view isKindOfClass:NSScrollView.class]) return NO;
+            BurinText *field = (BurinText *)((NSScrollView *)view).documentView;
+            if (![field isKindOfClass:NSTextView.class] || ![field.string isEqual:child.value]) return NO;
+#endif
+            if (field.tag != child.key || field.delegate != owner || !field.editable) return NO;
+            [editors addObject:field];
+            child.editor = field;
+        } else if (child.key) {
+            BurinAction *button = (BurinAction *)view;
+            if (![button isKindOfClass:[BurinAction class]] || button.tag != child.key || !button.enabled) return NO;
+#if TARGET_OS_IOS
+            if (![[button actionsForTarget:owner forControlEvent:UIControlEventTouchUpInside]
+                    containsObject:@"activate:"]) return NO;
+#else
+            if (button.target != owner || button.action != NSSelectorFromString(@"activate:")) return NO;
+#endif
+        }
+    }
+    return cursor == views.count;
+}
+
+// A changed destination or submit value is a new action even with the same ID.
+// Only the title and its foreground/background colors may vary in place.
+static BOOL BurinTitleChange(BurinStackChild *old, BurinStackChild *fresh) {
+    if (fresh.role != BURIN_LINK && fresh.role != BURIN_SUBMIT) return NO;
+    for (NSUInteger i = 0; i < old.record.count; ++i)
+        if (i != BurinTextIndex && i != BurinForegroundIndex && i != BurinBackgroundIndex &&
+            ![old.record[i] isEqual:fresh.record[i]]) return NO;
+#if !TARGET_OS_IOS
+    NSView *button = old.views.firstObject;
+    for (NSLayoutConstraint *constraint in button.constraints) {
+        if ([constraint.identifier isEqual:@"BurinTitleHeight"]) fresh.titleHeight = constraint;
+        if ([constraint.identifier isEqual:@"BurinTitleWidth"]) fresh.titleWidth = constraint;
+    }
+    NSStackView *stack = (NSStackView *)button.superview;
+    if (!fresh.titleHeight.active ||
+        (stack.orientation == NSUserInterfaceLayoutOrientationHorizontal && !fresh.titleWidth.active)) return NO;
+#endif
+    return YES;
+}
+
+static void BurinRefreshTitle(BurinStackChild *child, const BurinElement *element);
+
+static void BurinVisitControls(BurinStackChild *node, void (^visit)(NSNumber *)) {
+    if (!node.key) return;
+    if (!node.children) visit(node.record[BurinIDIndex]);
+    else for (BurinStackChild *child in node.children) BurinVisitControls(child, visit);
+}
+
+// Index each control under its immediate branch. A split or merge invalidates
+// every affected pair, even if the first control stayed in the same branch.
+static void BurinPairBranches(BurinStackChild *old, BurinStackChild *fresh) {
+    NSMutableDictionary<NSNumber *, BurinStackChild *> *owners = [NSMutableDictionary dictionary];
+    for (BurinStackChild *child in old.children) {
+        BurinVisitControls(child, ^(NSNumber *identity) {
+            owners[identity] = child;
+        });
+    }
+    for (BurinStackChild *child in fresh.children) {
+        BurinVisitControls(child, ^(NSNumber *identity) {
+            BurinStackChild *owner = owners[identity];
+            if (!owner) return;
+            if (owner.peer && owner.peer != child) owner.ambiguous = YES;
+            if (child.peer && child.peer != owner) child.ambiguous = YES;
+            owner.peer = child;
+            child.peer = owner;
+        });
+    }
+}
+
+static BOOL BurinMatchStack(BurinStackChild *old, BurinStackChild *fresh, NSMutableSet *outgoing) {
+    if (![old.layout isEqual:fresh.layout] ||
+        (old.value && ![old.value isEqual:fresh.value])) return NO;
+    if (![old.record isEqual:fresh.record]) {
+        if (!BurinTitleChange(old, fresh)) return NO;
+        fresh.changed = YES;
+    }
+    fresh.views = old.views;
+    if (old.editor) [outgoing removeObject:old.editor];
+    if (!old.children) return YES;
+    BurinPairBranches(old, fresh);
+    NSCountedSet *roles = [NSCountedSet set];
+    NSMutableDictionary *groups = [NSMutableDictionary dictionary];
+    for (BurinStackChild *child in old.children) {
+        if (child.children) {
+            [roles addObject:@(child.role)];
+            groups[@(child.role)] = child;
+        }
+    }
+    for (BurinStackChild *child in fresh.children)
+        if (child.children) [roles addObject:@(child.role)];
+    fresh.changed = old.children.count != fresh.children.count;
+    NSUInteger i = 0;
+    for (BurinStackChild *child in fresh.children) {
+        BurinStackChild *candidate = child.peer;
+        if (candidate) {
+            if (child.ambiguous || candidate.ambiguous || candidate.peer != child) candidate = nil;
+        } else if (child.children && [roles countForObject:@(child.role)] == 2) {
+            BurinStackChild *group = groups[@(child.role)];
+            if (!group.peer) candidate = group;
+        } else if (!child.key && i < old.children.count && !old.children[i].key) {
+            candidate = old.children[i];
+        }
+        if (candidate) BurinMatchStack(candidate, child, outgoing);
+        if (!child.views || child.changed || i >= old.children.count || candidate != old.children[i])
+            fresh.changed = YES;
+        ++i;
+    }
+    return YES;
+}
+
+#if !TARGET_OS_IOS
+static NSComparisonResult BurinSubviewOrder(NSView *a, NSView *b, void *context) {
+    NSMapTable *indices = (__bridge NSMapTable *)context;
+    return [[indices objectForKey:a] compare:[indices objectForKey:b]];
+}
+#endif
+
+typedef void (^BurinMountRange)(NSRange range, BurinStack *parent);
+
+static void BurinApplyStack(BurinStackChild *node, BurinStack *stack, BurinView *focus,
+                            const BurinElement *items, BurinMountRange mount) {
+    if (!node.changed) return;
+    NSMutableArray<BurinView *> *order = [NSMutableArray array];
+    NSMutableSet *inserted = [NSMutableSet set];
+    NSMutableSet *removed = [NSMutableSet setWithArray:stack.arrangedSubviews];
+    for (BurinStackChild *child in node.children) {
+        if (child.views) {
+            [order addObjectsFromArray:child.views];
+            for (BurinView *view in child.views) [removed removeObject:view];
+            if (child.children) BurinApplyStack(child, (BurinStack *)child.views.firstObject, focus, items, mount);
+            else if (child.changed) BurinRefreshTitle(child, &items[child.range.location]);
+        } else {
+            NSUInteger start = stack.arrangedSubviews.count;
+            mount(child.range, stack);
+            NSArray *views = stack.arrangedSubviews;
+            for (NSUInteger i = start; i < views.count; ++i) {
+                [inserted addObject:views[i]];
+                [order addObject:views[i]];
+            }
+        }
+    }
+    if (removed.count) for (BurinView *view in [stack.arrangedSubviews copy]) {
+        if (![removed containsObject:view]) continue;
+        [stack removeArrangedSubview:view];
+        [view removeFromSuperview];
+    }
+    NSArray *current = [stack.arrangedSubviews copy];
+    if ([current isEqualToArray:order]) return;
+    // Moving arranged membership leaves the responder and its constraints
+    // attached. Keep the responder's branch arranged throughout the move.
+    BurinView *anchor = focus;
+    while (anchor && anchor.superview != stack) anchor = anchor.superview;
+    NSUInteger cursor = 0;
+    BOOL reordered = NO;
+    for (BurinView *view in order) {
+        if ([inserted containsObject:view]) continue;
+        if (current[cursor++] != view) reordered = YES;
+    }
+    NSUInteger first = 0, end = order.count;
+    if (reordered) {
+        while (first < end && current[first] == order[first]) ++first;
+        while (end > first && current[end - 1] == order[end - 1]) --end;
+    }
+    for (NSUInteger i = first; i < end; ++i)
+        if (current[i] != anchor && (reordered || [inserted containsObject:current[i]]))
+            [stack removeArrangedSubview:current[i]];
+    for (NSUInteger i = first; i < end; ++i)
+        if (order[i] != anchor && (reordered || [inserted containsObject:order[i]]))
+            [stack insertArrangedSubview:order[i] atIndex:i];
+#if TARGET_OS_IOS
+    for (UIView *view in order) [stack bringSubviewToFront:view];
+#else
+    __attribute__((objc_precise_lifetime)) NSMapTable *indices = [NSMapTable strongToStrongObjectsMapTable];
+    NSUInteger child = 0, index = 0;
+    NSSet *arranged = [NSSet setWithArray:order];
+    for (NSView *view in stack.subviews) {
+        NSView *atIndex = [arranged containsObject:view] ? order[child++] : view;
+        [indices setObject:@(index++) forKey:atIndex];
+    }
+    [stack sortSubviewsUsingFunction:BurinSubviewOrder context:(__bridge void *)indices];
+#endif
+}
+
+static BOOL BurinReuseStack(BurinSnapshot *snapshot, BurinSnapshot *next, const BurinElement *items,
+                            BurinStack *page, id owner, NSMutableArray *fields, BurinView *focus,
+                            BurinMountRange mount) {
+    NSMutableDictionary *positions = [NSMutableDictionary dictionary];
+    BurinStackChild *old = BurinDescribePage(snapshot, [NSMutableDictionary dictionary]);
+    BurinStackChild *fresh = BurinDescribePage(next, positions);
+    NSMutableSet<BurinText *> *outgoing = [NSMutableSet set];
+    if (!old || !fresh || !BurinBindStack(old, page, owner, outgoing) ||
+        outgoing.count != fields.count || ![outgoing isEqualToSet:[NSSet setWithArray:fields]] ||
+        !BurinMatchStack(old, fresh, outgoing)) return NO;
+    for (BurinText *field in outgoing) {
+        field.delegate = nil;
+        [fields removeObject:field];
+    }
+    BurinApplyStack(fresh, page, focus, items, mount);
+    [fields sortUsingComparator:^NSComparisonResult(BurinText *a, BurinText *b) {
+        return [positions[@(a.tag)] compare:positions[@(b.tag)]];
+    }];
+    return YES;
+}

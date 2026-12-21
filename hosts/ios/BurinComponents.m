@@ -33,6 +33,27 @@ static NSTextAlignment Alignment(BurinElement e) {
     return e.align == 1 ? NSTextAlignmentCenter : e.align == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
 }
 
+static UIButtonConfiguration *ButtonConfiguration(const BurinElement *element, NSString *text) {
+    BurinElement e = *element;
+    UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    config.background.cornerRadius = e.radius;
+    config.baseForegroundColor = Color(e.foreground);
+    config.attributedTitle = [[NSAttributedString alloc] initWithString:text
+        attributes:@{NSFontAttributeName: Font(element)}];
+    CGFloat p = e.padding;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(p, p, p, p);
+    return config;
+}
+
+static void BurinRefreshTitle(BurinStackChild *child, const BurinElement *element) {
+    UIButton *button = (UIButton *)child.views.firstObject;
+    NSString *text = String(element->text);
+    button.configuration = ButtonConfiguration(element, text);
+    button.accessibilityLabel = text;
+    button.backgroundColor = Color(element->background);
+}
+
 static void BurinApplyStyle(UIView *view, BurinElement e) {
     view.backgroundColor = Color(e.background);
     view.layer.borderColor = Color(e.border).CGColor;
@@ -241,6 +262,10 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     if (!target) {
         if (!keepHidden) _focusTarget = 0;
         if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
+        return;
+    }
+    if (target.isFirstResponder) {
+        _focusTarget = 0;
         return;
     }
     if (![target becomeFirstResponder]) return;
@@ -479,66 +504,11 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
     [_commands refresh];
 }
 
-- (void)renderProjection {
-    uint32_t count = 0;
-    const BurinElement *items = burin_ui_elements(&count);
-    if (!items || !count) {
-        [self feedback:@"Unable to display content."];
-        _showingDisplayError = YES;
-        return;
-    }
-    if (_showingDisplayError) [self feedback:nil];
-    BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
-    BOOL sameShell = [_snapshot matchesShell:next];
-    if (sameShell && [_snapshot matchesPage:next]) return;
-    NSUInteger pageIndex = NSNotFound;
-    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
-        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
-    BOOL pageOnly = pageIndex != NSNotFound;
-    // Structural indices and explicit scroll IDs are scoped to the current page.
-    NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
-        ? [BurinFlow offsetsIn:_scroll] : nil;
-    _snapshot = next;
-    // Refused drafts belong to the page that showed them.
-    NSString *path = nil;
-    for (uint32_t i = 0; i < count && !path; ++i)
-        if (items[i].role == BURIN_PAGE) path = String(items[i].value);
-    if (path != _pagePath && ![path isEqual:_pagePath]) {
-        [_dormant removeAllObjects];
-        _focusTarget = 0;
-    }
-    _pagePath = path;
-    // Another projection can fit a width the previous one overflowed.
-    [self retryRefusedWidth];
-    NSMutableArray *parents = [NSMutableArray array];
-    // Clear outgoing delegates before detaching controls can end editing.
-    for (UITextView *field in [_fields copy]) {
-        if (pageOnly && ![field isDescendantOfView:_page]) continue;
-        field.delegate = nil;
-        [_fields removeObject:field];
-        [_rejectedFields removeObject:field];
-    }
-    // Weak entries can outlive a resize until the next autorelease pool drains.
-    for (UIView *group in _scroll.groups.allObjects) {
-        if (!pageOnly || [group isDescendantOfView:_page]) [_scroll.groups removeObject:group];
-    }
-    if (pageOnly) {
-        [_root removeArrangedSubview:_page];
-        [_page removeFromSuperview];
-        [parents addObject:_root];
-    } else {
-        UIStackView *previous = _root;
-        _root = nil;
-        [previous removeFromSuperview];
-        _fields = [NSMutableArray array];
-        _rejectedFields = [NSMutableSet set];
-    }
-    _page = nil;
-    uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
-    uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+- (void)build:(NSRange)range items:(const BurinElement *)items snapshot:(BurinSnapshot *)next
+      parents:(NSMutableArray *)parents index:(NSUInteger)pageIndex offsets:(NSDictionary *)offsets {
     const BurinLayout *layouts = burin_ui_layouts();
     uint16_t limit = burin_ui_max_width();
-    for (uint32_t i = start; i < end; ++i) {
+    for (uint32_t i = (uint32_t)range.location; i < NSMaxRange(range); ++i) {
         BurinElement e = items[i];
         BurinLayout layout = layouts[i];
         id container = parents.lastObject;
@@ -571,7 +541,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
                     if (burin_ui_max_width()) stack.alignment = UIStackViewAlignmentCenter;
                     self.backgroundColor = Color(e.background);
                     stack.backgroundColor = UIColor.clearColor;
-                } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
+                } else if (pageIndex != NSNotFound && e.role == BURIN_PAGE && parent == _root) {
                     [parent insertArrangedSubview:stack atIndex:pageIndex];
                 } else [parent addArrangedSubview:stack];
                 if (e.role == BURIN_PAGE && parent == _root) _page = stack;
@@ -636,14 +606,7 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
                     [parent addArrangedSubview:box];
                     break;
                 }
-                UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
-                config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-                config.background.cornerRadius = e.radius;
-                config.baseForegroundColor = Color(e.foreground);
-                config.attributedTitle = [[NSAttributedString alloc] initWithString:text
-                    attributes:@{NSFontAttributeName: Font(&items[i])}];
-                CGFloat p = e.padding;
-                config.contentInsets = NSDirectionalEdgeInsetsMake(p, p, p, p);
+                UIButtonConfiguration *config = ButtonConfiguration(&items[i], text);
                 UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
                 // An attributed configuration title is not always the accessible name.
                 button.accessibilityLabel = text;
@@ -672,6 +635,84 @@ static UILabel *Label(const BurinElement *element, NSString *text) {
             }
         }
     }
+}
+
+- (BOOL)reusePage:(BurinSnapshot *)next items:(const BurinElement *)items {
+    if (_commands || burin_ui_command_get(0, 0) || _refusedWidth || _viewportPending ||
+        _composed.count || _rejectedFields.count || _dormant.count || _scroll.sizingPass ||
+        [self composing] || _page.superview != _root) return NO;
+    UIView *focus = CommandResponder(self);
+    BOOL reused = BurinReuseStack(_snapshot, next, items, _page, self, _fields, focus,
+                                  ^(NSRange range, BurinStack *parent) {
+        [self build:range items:items snapshot:next parents:[NSMutableArray arrayWithObject:parent]
+              index:NSNotFound offsets:nil];
+    });
+    if (!reused) return NO;
+    _snapshot = next;
+    return YES;
+}
+
+- (void)renderProjection {
+    uint32_t count = 0;
+    const BurinElement *items = burin_ui_elements(&count);
+    if (!items || !count) {
+        [self feedback:@"Unable to display content."];
+        _showingDisplayError = YES;
+        return;
+    }
+    if (_showingDisplayError) [self feedback:nil];
+    BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
+    BOOL sameShell = [_snapshot matchesShell:next];
+    if (sameShell && [_snapshot matchesPage:next]) return;
+    NSUInteger pageIndex = NSNotFound;
+    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
+        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
+    BOOL pageOnly = pageIndex != NSNotFound;
+    if (pageOnly && [_snapshot.pagePath isEqual:next.pagePath] && [self reusePage:next items:items]) return;
+    // Structural indices and explicit scroll IDs are scoped to the current page.
+    NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
+        ? [BurinFlow offsetsIn:_scroll] : nil;
+    _snapshot = next;
+    // Refused drafts belong to the page that showed them.
+    NSString *path = nil;
+    for (uint32_t i = 0; i < count && !path; ++i)
+        if (items[i].role == BURIN_PAGE) path = String(items[i].value);
+    if (path != _pagePath && ![path isEqual:_pagePath]) {
+        [_dormant removeAllObjects];
+        _focusTarget = 0;
+    }
+    _pagePath = path;
+    // Another projection can fit a width the previous one overflowed.
+    [self retryRefusedWidth];
+    NSMutableArray *parents = [NSMutableArray array];
+    // Clear outgoing delegates before detaching controls can end editing.
+    for (UITextView *field in [_fields copy]) {
+        if (pageOnly && ![field isDescendantOfView:_page]) continue;
+        field.delegate = nil;
+        [_fields removeObject:field];
+        [_rejectedFields removeObject:field];
+    }
+    // Weak entries can outlive a resize until the next autorelease pool drains.
+    for (UIView *group in _scroll.groups.allObjects) {
+        if (!pageOnly || [group isDescendantOfView:_page]) [_scroll.groups removeObject:group];
+    }
+    if (pageOnly) {
+        [_root removeArrangedSubview:_page];
+        [_page removeFromSuperview];
+        [parents addObject:_root];
+    } else {
+        UIStackView *previous = _root;
+        _root = nil;
+        [previous removeFromSuperview];
+        _fields = [NSMutableArray array];
+        _rejectedFields = [NSMutableSet set];
+    }
+    _page = nil;
+    uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
+    uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+    [self build:NSMakeRange(start, end - start) items:items snapshot:next parents:parents
+          index:pageIndex offsets:offsets];
+    uint16_t limit = burin_ui_max_width();
     if (limit && _root.alignment == UIStackViewAlignmentCenter)
         for (UIView *view in pageOnly ? (_page ? @[_page] : @[]) : _root.arrangedSubviews) Cap(_root, view, limit);
     if (pageOnly) return;

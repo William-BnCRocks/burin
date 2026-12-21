@@ -121,6 +121,9 @@ jobs:
           cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
             zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/component-test"
+          cc -Wall -Wextra -Werror -Iinclude tests/components_gtk_reuse.c \
+            $(pkg-config --cflags --libs gtk+-3.0) -lm -o "$RUNNER_TEMP/reuse-gtk"
+          GTK_OVERLAY_SCROLLING=0 G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/reuse-gtk"
           zig build components -Dcomponent-app=examples/visibility.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/visibility"
           cc -Iinclude -Wall -Wextra -Werror tests/components_visibility_gtk.c \
             "$RUNNER_TEMP/visibility/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/visibility-test"
@@ -240,7 +243,11 @@ jobs:
             ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           fi
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android30-clang" \
+            -std=c11 -fPIC -shared -Wl,-z,defs -Iinclude hosts/android/burin_components_jni.c \
+            tests/android_reuse/fixture.c -o "$RUNNER_TEMP/reuse-jni.so"
           javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java \
+            tests/AndroidReuseSmoke.java \
             tests/ComponentSmoke.java tests/AndroidChoicesSmoke.java tests/AndroidChoiceCommandsSmoke.java \
             tests/FontSmoke.java tests/ComponentsVisibility.java \
             tests/AndroidDraftNavigationSmoke.java tests/AndroidNavigationSmoke.java
@@ -317,6 +324,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\widget-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -std=c11 -Os -Iinclude tests/components_windows_reuse.c -luser32 -lgdi32 -lole32 -loleacc -loleaut32 -luuid -o reuse-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\reuse-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows_layout.c hosts/windows/burin_components.c -luser32 -lgdi32 -o layout-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\layout-test.exe
@@ -374,6 +385,19 @@ jobs:
           version: 0.17.1
       - name: Exercise typed choices in AppKit
         run: bash tests/components_apple_choices.sh --mac-only
+      - name: Check widget identity in AppKit and UIKit
+        timeout-minutes: 10
+        run: |
+          if [[ '${{ runner.environment }}' != github-hosted ]]; then
+            bash tests/components_apple_reuse.sh --mac-only
+            exit 0
+          fi
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json, sys
+          print(next(d["udid"] for r, devices in json.load(sys.stdin)["devices"].items()
+                     if ".iOS-" in r for d in devices if d["name"].startswith("iPhone") and d["state"] == "Shutdown"))')
+          trap 'xcrun simctl shutdown "$device" || true' EXIT
+          xcrun simctl bootstatus "$device" -b
+          bash tests/components_apple_reuse.sh "$device"
       - name: Exercise AppKit command focus and keyboard routing
         run: |
           zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2

@@ -45,6 +45,7 @@ import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -388,21 +389,30 @@ public final class BurinComponents extends ScrollView {
         View view;
         EditText editor;
         Spinner spinner;
+        String[] options;
+        final boolean masked;
         boolean refused;
+        // The control ID, or the first one inside a container. Zero when absent.
+        int key;
         int next;
 
-        Slot(int role, int id, String label, String value, int[] style,
+        Slot(int role, int id, String label, String value, int[] style, boolean masked,
                 String fontFamily, Typeface registeredFont) {
             this.role = role;
             this.id = id;
             this.label = label;
+            this.masked = masked;
             this.value = role == TEXTAREA ? null : value;
             this.style = style;
             this.fontFamily = fontFamily;
             this.registeredFont = registeredFont;
         }
 
-        boolean compatible(int[] incoming) {
+        boolean compatible(int[] incoming, boolean masked) {
+            return this.masked == masked && sameStyle(incoming);
+        }
+
+        boolean sameStyle(int[] incoming) {
             // Track and size changes only need a new measure pass.
             for (int i = 0; i <= SCROLL; i++)
                 if (style[i] != incoming[i]) return false;
@@ -431,6 +441,36 @@ public final class BurinComponents extends ScrollView {
             }
         }
     }
+
+    // One projected element. The whole projection is copied and checked before
+    // any view changes, so a malformed tree never leaves a partial mount.
+    private static final class Element {
+        final int role, id;
+        final String label, value, family;
+        final int[] style;
+        final String[] options;
+        int parent = -1, key;
+
+        Element(int role, int id, String label, String value, int[] style,
+                String family, String[] options) {
+            this.role = role;
+            this.id = id;
+            this.label = label;
+            this.value = value;
+            this.style = style;
+            this.family = family;
+            this.options = options;
+        }
+    }
+
+    private final ArrayList<Element> records = new ArrayList<>();
+    // (parent record, key) to the sibling record holding it. Key zero marks
+    // a parent with a repeated key, whose children match by position only.
+    private final HashMap<Long, Integer> keys = new HashMap<>();
+    private int current;
+    private boolean malformed;
+    // The focus resize() restores. Reordering never detaches its subtree.
+    private View anchor;
 
     public BurinComponents(Context context, Effects effects) {
         this(context, effects, null);
@@ -878,9 +918,17 @@ public final class BurinComponents extends ScrollView {
         rendering = true;
         boolean ok;
         try {
-            ok = render() && parents.isEmpty() && getChildCount() == 1;
+            records.clear();
+            malformed = false;
+            ok = render() && !malformed && preflight();
+            if (ok) {
+                for (current = 0; current < records.size(); current++) place(records.get(current));
+                ok = parents.isEmpty() && getChildCount() == 1;
+            }
             maxContentWidth = maxWidth();
         } finally {
+            records.clear();
+            keys.clear();
             offsets.clear();
             rendering = false;
         }
@@ -983,9 +1031,13 @@ public final class BurinComponents extends ScrollView {
     }
 
     private boolean mounted(View view) {
-        while (view != null && view != this)
+        return inside(view, this);
+    }
+
+    private static boolean inside(View view, View ancestor) {
+        while (view != null && view != ancestor)
             view = view.getParent() instanceof View ? (View)view.getParent() : null;
-        return view == this;
+        return view != null;
     }
 
     private void harvest(View view) {
@@ -1011,10 +1063,12 @@ public final class BurinComponents extends ScrollView {
         int end = focused == null ? -1 : focused.getSelectionEnd();
         harvest(this);
         resizing = true;
+        anchor = focus;
         try {
             rebuild();
         } finally {
             resizing = false;
+            anchor = null;
         }
         java.util.Iterator<Slot> it = retained.values().iterator();
         while (it.hasNext()) {
@@ -1253,24 +1307,39 @@ public final class BurinComponents extends ScrollView {
         return role == SUBMIT && id != 0 && s[CHOICE] == 0 && s[STATE] >= 0;
     }
 
-    // A refused edit stays in its editor until the user changes it.
-    private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
+    // A refused edit stays in its editor until the user changes it. Any other
+    // editor takes a new model value in place unless the IME is composing.
+    private boolean same(Slot old, int role, int id, String label, String value, int[] s,
+            String[] options, boolean masked) {
         if (old.role != role || old.id != id) return false;
         if (disclosure(role, id, s)) return disclosure(old.role, old.id, old.style);
-        return old.compatible(s)
+        return old.compatible(s, masked)
                 && old.style[CHOICE] == s[CHOICE] && old.style[OPTIONS] == s[OPTIONS]
+                && Arrays.equals(old.options, options)
                 && (role != SUBMIT || s[CHOICE] != 0 || old.style[STATE] == s[STATE])
                 && (old.label.equals(label) || (role == SUBMIT && id != 0 && s[CHOICE] == 0))
                 && (old.editor == null ? value.equals(old.value)
-                        : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
+                        : rejected.contains(old.editor) || value.contentEquals(old.editor.getText())
+                                || BaseInputConnection.getComposingSpanStart(old.editor.getText()) < 0);
     }
 
-    private void reuse(Slot old, String label, String value, int[] s, String family, Typeface registered) {
+    private void reuse(Slot old, Element r, String family, Typeface registered) {
+        String label = r.label, value = r.value;
+        int[] s = r.style;
+        old.key = r.key;
         View view = old.view;
+        EditText editor = old.editor;
+        if (editor != null && !rejected.contains(editor) && !value.contentEquals(editor.getText())) {
+            // Rendering keeps the watcher from echoing the model's own value.
+            int start = editor.getSelectionStart(), end = editor.getSelectionEnd();
+            editor.setText(value);
+            int length = editor.length();
+            if (start >= 0 && end >= 0) editor.setSelection(Math.min(start, length), Math.min(end, length));
+        }
         boolean summary = disclosure(old.role, old.id, s);
         boolean toggled = summary && old.style[STATE] != s[STATE];
         if (summary) old.value = value;
-        if (summary && !old.compatible(s)) {
+        if (summary && !old.sameStyle(s)) {
             old.fontFamily = family;
             old.registeredFont = registered;
             style(view, s, family, registered);
@@ -1333,13 +1402,7 @@ public final class BurinComponents extends ScrollView {
     private void attachSelect(Slot slot) {
         Context context = getContext();
         int[] s = slot.style;
-        // Copy while the projection is current. The adapter can outlive it.
-        String[] labels = new String[s[OPTIONS]];
-        for (int i = 0; i < labels.length; i++) {
-            byte[] label = optionLabel(slot.id, i);
-            if (label == null) throw new IllegalStateException("Missing choice option");
-            labels[i] = new String(label, UTF_8);
-        }
+        String[] labels = slot.options;
         LinearLayout group = new LinearLayout(context);
         group.setOrientation(LinearLayout.VERTICAL);
         style(group, s, null, null);
@@ -1386,19 +1449,148 @@ public final class BurinComponents extends ScrollView {
     }
 
     // JNI supplies fresh arrays for every element. No native references escape.
+    // Copy option labels while the projection is current. Adapters outlive it.
     private void append(int role, int id, byte[] text, byte[] value, int[] s, byte[] fontFamily) {
+        String family = isTextRole(role) && fontFamily != null && fontFamily.length > 0
+                ? normalizeFamily(new String(fontFamily, UTF_8)) : null;
+        String[] options = null;
+        if ((role == LINK || role == SUBMIT) && s[CHOICE] == SELECT) {
+            options = new String[Math.max(0, s[OPTIONS])];
+            for (int i = 0; i < options.length; i++) {
+                byte[] label = optionLabel(id, i);
+                if (label == null) {
+                    malformed = true;
+                    return;
+                }
+                options[i] = new String(label, UTF_8);
+            }
+        }
+        records.add(new Element(role, id, new String(text, UTF_8), new String(value, UTF_8),
+                s, family, options));
+    }
+
+    private static boolean container(int role) {
+        switch (role) {
+            case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static long sibling(int parent, int key) {
+        return ((long)parent << 32) | (key & 0xffffffffL);
+    }
+
+    // Requires one balanced root. Keys every control by its ID and every
+    // container by the first control ID inside it.
+    private boolean preflight() {
+        int n = records.size(), depth = 0;
+        int[] open = new int[n];
+        for (int i = 0; i < n; i++) {
+            Element r = records.get(i);
+            if (i > 0 && depth == 0) return false;
+            r.parent = depth == 0 ? -1 : open[depth - 1];
+            if (r.role == END) {
+                if (depth == 0) return false;
+                depth--;
+            } else if (container(r.role)) {
+                open[depth++] = i;
+            } else if (r.id != 0) {
+                r.key = r.id;
+                // An outer container is keyed whenever an inner one is.
+                for (int d = depth - 1; d >= 0 && records.get(open[d]).key == 0; d--)
+                    records.get(open[d]).key = r.id;
+            }
+        }
+        if (n == 0 || depth != 0) return false;
+        for (int i = 0; i < n; i++) {
+            Element r = records.get(i);
+            if (r.key != 0 && r.role != END && keys.put(sibling(r.parent, r.key), i) != null)
+                keys.put(sibling(r.parent, 0), -1);
+        }
+        return true;
+    }
+
+    private boolean partner(View view, Element r) {
+        Object tag = view.getTag();
+        return tag instanceof Slot && ((Slot)tag).key == r.key && ((Slot)tag).role == r.role;
+    }
+
+    // A later sibling record owns this view's key.
+    private boolean claimed(View view) {
+        Object tag = view.getTag();
+        int parent = records.get(current).parent;
+        if (!(tag instanceof Slot) || ((Slot)tag).key == 0
+                || keys.containsKey(sibling(parent, 0))) return false;
+        Slot slot = (Slot)tag;
+        Integer later = keys.get(sibling(parent, slot.key));
+        return later != null && later > current && records.get(later).role == slot.role;
+    }
+
+    private boolean holdsFocus(View view) {
+        return view.hasFocus() || inside(anchor, view) || inside(collapsedFocus, view)
+                || inside(restoreFocus, view);
+    }
+
+    private static void move(ViewGroup container, int from, int to) {
+        View child = container.getChildAt(from);
+        ViewGroup.LayoutParams params = child.getLayoutParams();
+        container.removeViewAt(from);
+        container.addView(child, to, params);
+    }
+
+    // Brings the child at j to index. Views no later record claims leave as in
+    // a clean rebuild. The focused subtree is never detached, so its input
+    // connection, composition and selection survive. Others move around it.
+    private void bring(ViewGroup container, int index, int j) {
+        for (int k = j - 1; k >= index; k--) {
+            View child = container.getChildAt(k);
+            if (!claimed(child) && !holdsFocus(child)) {
+                container.removeViewAt(k);
+                j--;
+            }
+        }
+        if (j == index) return;
+        if (!holdsFocus(container.getChildAt(j))) {
+            move(container, j, index);
+            return;
+        }
+        for (int k = index; k < j; k++) move(container, index, container.getChildCount() - 1);
+    }
+
+    // Moves and removals must not leave a gap before the first child.
+    private void space(Slot parent) {
+        if (!(parent.box instanceof LinearLayout)) return;
+        LinearLayout box = (LinearLayout)parent.box;
+        boolean row = box.getOrientation() == LinearLayout.HORIZONTAL;
+        int gap = dp(parent.style[GAP]);
+        for (int i = 0; i < box.getChildCount(); i++) {
+            View child = box.getChildAt(i);
+            if (!(child.getLayoutParams() instanceof LinearLayout.LayoutParams)) continue;
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams)child.getLayoutParams();
+            int margin = i == 0 ? 0 : gap;
+            if ((row ? params.getMarginStart() : params.topMargin) == margin) continue;
+            if (row) params.setMarginStart(margin);
+            else params.topMargin = margin;
+            child.setLayoutParams(params);
+        }
+    }
+
+    private void place(Element r) {
+        int role = r.role, id = r.id;
         if (role == END) {
             Slot parent = parents.pop();
             int extra = parent.box.getChildCount() - parent.next;
             if (extra > 0) parent.box.removeViews(parent.next, extra);
+            space(parent);
             return;
         }
         Context context = getContext();
-        String label = new String(text, UTF_8);
-        String data = new String(value, UTF_8);
-        String family = isTextRole(role) && fontFamily != null && fontFamily.length > 0
-                ? normalizeFamily(new String(fontFamily, UTF_8)) : null;
+        String label = r.label, data = r.value, family = r.family;
+        int[] s = r.style;
         Typeface registered = registeredFont(family);
+        boolean masked = role == TEXTAREA && password(id);
         if (role == PAGE) {
             // Dormant editors belong to the page that hid them. Forget them
             // before another page's controls, including the panel, can be restored.
@@ -1409,35 +1601,53 @@ public final class BurinComponents extends ScrollView {
         ViewGroup container = parent == null ? this : parent.box;
         int index = parent == null ? 0 : parent.next++;
         View previous = container.getChildAt(index);
+        // A keyed sibling that moved keeps its views, including through
+        // inserts, removals and filters before it.
+        boolean keyed = parent != null && r.key != 0 && !keys.containsKey(sibling(r.parent, 0));
+        if (keyed && previous != null && !partner(previous, r)) {
+            for (int j = index + 1; j < container.getChildCount(); j++) {
+                if (!partner(container.getChildAt(j), r)) continue;
+                bring(container, index, j);
+                previous = container.getChildAt(index);
+                break;
+            }
+        }
         if (previous != null) {
             Slot old = previous.getTag() instanceof Slot ? (Slot)previous.getTag() : null;
-            boolean match = old != null && same(old, role, id, label, data, s);
+            boolean mine = keyed && partner(previous, r);
+            // A view a later sibling owns stays for it. Insert before it.
+            boolean taken = !mine && parent != null && claimed(previous);
+            boolean match = !taken && old != null && same(old, role, id, label, data, s, r.options, masked);
             // Siblings that left the viewport go; the next identical subtree
             // stays mounted with its focus and input connection.
             boolean summary = disclosure(role, id, s);
             boolean keep = match && (summary || Arrays.equals(old.style, s));
-            for (int j = index + 1; resizing && parent != null && !keep && j < container.getChildCount(); j++) {
-                Object tag = container.getChildAt(j).getTag();
+            for (int j = index + 1; resizing && parent != null && !keep && !mine
+                    && j < container.getChildCount(); j++) {
+                View later = container.getChildAt(j);
+                Object tag = later.getTag();
                 if (tag instanceof Slot && (summary || Arrays.equals(((Slot)tag).style, s))
-                        && same((Slot)tag, role, id, label, data, s)) {
-                    container.removeViews(index, j - index);
-                    reuse((Slot)tag, label, data, s, family, registered);
+                        && !claimed(later) && same((Slot)tag, role, id, label, data, s, r.options, masked)) {
+                    bring(container, index, j);
+                    reuse((Slot)tag, r, family, registered);
                     return;
                 }
             }
             if (match) {
-                reuse(old, label, data, s, family, registered);
+                reuse(old, r, family, registered);
                 return;
             }
             // While resizing, a returning subtree is inserted before the
-            // previous child, which can still match a later record.
-            if (!resizing || parent == null) container.removeViewAt(index);
+            // previous child, which can still match a later record. A keyed
+            // view that cannot take this record is replaced.
+            if (!taken && (mine || !resizing || parent == null)) container.removeViewAt(index);
         }
         Slot kept = role == TEXTAREA && resizing ? retained.remove(id) : null;
-        if (kept != null && kept.label.equals(label) && kept.compatible(s)
+        if (kept != null && kept.label.equals(label) && kept.compatible(s, masked)
                 && (kept.refused || data.contentEquals(kept.editor.getText()))) {
             if (kept.view.getParent() != null) ((ViewGroup)kept.view.getParent()).removeView(kept.view);
             System.arraycopy(s, 0, kept.style, 0, s.length);
+            kept.key = r.key;
             kept.updateFont(family, registered);
             if (kept.refused) {
                 rejected.add(kept.editor);
@@ -1446,7 +1656,9 @@ public final class BurinComponents extends ScrollView {
             attach(kept.view, kept);
             return;
         }
-        Slot slot = new Slot(role, id, label, data, s, family, registered);
+        Slot slot = new Slot(role, id, label, data, s, masked, family, registered);
+        slot.key = r.key;
+        slot.options = r.options;
         switch (role) {
             case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
                 if (s[ARRANGED] != 0) {
@@ -1485,7 +1697,7 @@ public final class BurinComponents extends ScrollView {
             case TEXTAREA:
                 EditText field = new EditText(context);
                 field.setId(View.generateViewId());
-                if (password(id)) {
+                if (slot.masked) {
                     field.setSingleLine(true);
                     field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                     field.setSaveEnabled(false);

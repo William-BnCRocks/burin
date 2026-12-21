@@ -37,6 +37,9 @@ typedef struct {
     COLORREF base, bg, fg, edge;
     WNDPROC control_proc;
     BOOL composing, dirty;
+    // Every native window of the item already uses font, so a projection
+    // need not send WM_SETFONT and disturb its caret, scroll or composition.
+    BOOL kept;
     uint32_t choice, selected, options;
     int option_width;
     int disclosure_state;
@@ -438,7 +441,10 @@ static HWND widget(View *v, Item *it, LPCWSTR kind, LPCWSTR text, DWORD style) {
     HWND h = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
         0, 0, 0, 0, v->window, (HMENU)(UINT_PTR)(100 + 2*(it-v->items) + !!it->label),
         GetModuleHandleW(NULL), NULL);
-    if (h) SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it);
+    if (h) {
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it);
+        it->kept = FALSE;
+    }
     return h;
 }
 
@@ -456,73 +462,138 @@ static BOOL matches_value(HWND h, const WCHAR *value) {
     return matches;
 }
 
+static BOOL same_page(View *v, View *previous) {
+    return !previous->page || (v->page && !wcscmp(previous->page, v->page));
+}
+
+// The previous item whose control may carry this one, without changing either.
 // Fields retain their native selection and undo state across navigation.
 // Action controls are reused only within the same page.
-static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value, const WCHAR *caption) {
-    if (!value && (!it->s.id || (previous->page && (!v->page || wcscmp(previous->page, v->page)))))
-        return FALSE;
+static Item *reusable(View *v, View *previous, Item *it, const WCHAR *value) {
+    if (!value && (!it->s.id || !same_page(v, previous))) return NULL;
     for (unsigned i = 0; i < previous->count; ++i) {
         Item *old = &previous->items[i];
         if (old->s.role != it->s.role || old->s.id != it->s.id ||
             old->choice != it->choice || old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
-        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return FALSE;
+        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return NULL;
         // Password mode is part of a field's identity. Navigation clears
         // passwords, so a refused secure draft never follows a page change.
         BOOL secret = value && burin_ui_password(it->s.id);
-        if (value && !(GetWindowLongW(h, GWL_STYLE) & ES_PASSWORD) != !secret) return FALSE;
-        if (secret && old->dirty && previous->page && (!v->page || wcscmp(previous->page, v->page)))
-            return FALSE;
-        // A resize can arrive while the editor still owns a rejected or composing draft.
-        if (value && !old->dirty && !old->composing && !matches_value(h, value)) return FALSE;
-        it->dirty = old->dirty;
-        it->composing = old->composing;
-        // The new page may have a different number of preceding siblings.
-        if (!SetWindowLongPtrW(h, GWLP_ID, 100 + !!it->label + 2*(it-v->items))) return FALSE;
-        if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
-        it->control = h;
-        it->control_proc = old->control_proc;
-        it->disclosure = old->disclosure;
-        old->disclosure = NULL;
-        if (it->disclosure) {
-            update_disclosure(it->disclosure, it->disclosure_state);
-            if (it->disclosure_state < 0) it->disclosure = NULL;
-        }
-        it->font = old->font;
-        // WM_SETTEXT synchronously re-enters control_proc through the new item.
-        if (caption && wcscmp(old->text, it->text)) {
-            SetWindowTextW(h, caption);
-            if (it->choice == BURIN_CHECKBOX) {
-                if (wcschr(it->text, L'&')) checkbox_name(h, it->text);
-                else if (wcschr(old->text, L'&')) checkbox_name(h, NULL);
-            }
-        }
-        old->control = NULL;
-        old->font = NULL;
-        SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        return TRUE;
+        if (value && !(GetWindowLongW(h, GWL_STYLE) & ES_PASSWORD) != !secret) return NULL;
+        if (secret && old->dirty && !same_page(v, previous)) return NULL;
+        return old;
     }
-    return FALSE;
+    return NULL;
 }
 
-static BOOL populate_select(Item *it, const BurinChoice *choice) {
-    if (choice->count > INT_MAX) return FALSE;
-    HWND h = it->control;
-    SendMessageW(h, CB_RESETCONTENT, 0, 0);
-    it->options = choice->count;
-    for (uint32_t i = 0; i < it->options; ++i) {
+// Text without a control holds no native state. Keep the window of equal
+// text on the same page, so its siblings can be filtered or moved around it.
+static Item *reusable_text(View *v, View *previous, Item *it) {
+    if (!same_page(v, previous)) return NULL;
+    for (unsigned i = 0; i < previous->count; ++i) {
+        Item *old = &previous->items[i];
+        if (old->label && !old->control && old->s.role == it->s.role && old->s.id == it->s.id &&
+            old->s.align == it->s.align && !wcscmp(old->text, it->text)) return old;
+    }
+    return NULL;
+}
+
+// The first window an item takes brings the previous font. It is still
+// current only if nothing that shapes the font changed.
+static void take_font(Item *it, Item *old) {
+    if (it->font || !old->font) return;
+    it->kept = !it->label && !it->control && old->s.font_size == it->s.font_size &&
+        old->s.weight == it->s.weight && !wcscmp(old->font_family, it->font_family);
+    it->font = old->font;
+    old->font = NULL;
+}
+
+// Each window is renumbered for its new slot and pointed at its new item,
+// so a notification from the previous slot no longer resolves. On failure
+// the window stays with the previous item, which retires it, and the caller
+// creates a fresh one. No other state has moved by then.
+static BOOL move_window(View *v, Item *it, HWND h, Item *old, const WCHAR *text) {
+    if (text && !SetWindowTextW(h, text)) return FALSE;
+    if (!SetWindowLongPtrW(h, GWLP_ID, 100 + 2*(it-v->items) + (h != old->label && it->label)) ||
+        !SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
+    take_font(it, old);
+    return TRUE;
+}
+
+static BOOL adopt_label(View *v, Item *it, Item *old) {
+    HWND h = old->label;
+    if (!h || (Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old ||
+        !move_window(v, it, h, old, wcscmp(old->text, it->text) ? it->text : NULL)) return FALSE;
+    it->label = h;
+    old->label = NULL;
+    return TRUE;
+}
+
+static BOOL adopt_control(View *v, Item *it, Item *old, const WCHAR *value, const WCHAR *caption) {
+    HWND h = old->control;
+    // A clean editor shows the model's value. A dirty or composing one keeps
+    // its draft. A resize can arrive while the editor still owns either.
+    const WCHAR *text = value ? (!old->dirty && !old->composing && !matches_value(h, value) ? value : NULL) :
+        caption && wcscmp(old->text, it->text) ? caption : NULL;
+    if (!move_window(v, it, h, old, text)) return FALSE;
+    it->dirty = old->dirty;
+    it->composing = old->composing;
+    it->control = h;
+    it->control_proc = old->control_proc;
+    it->disclosure = old->disclosure;
+    old->disclosure = NULL;
+    old->control = NULL;
+    if (it->disclosure) {
+        update_disclosure(it->disclosure, it->disclosure_state);
+        if (it->disclosure_state < 0) it->disclosure = NULL;
+    }
+    if (it->choice == BURIN_CHECKBOX && text) {
+        if (wcschr(it->text, L'&')) checkbox_name(h, it->text);
+        else if (wcschr(old->text, L'&')) checkbox_name(h, NULL);
+    }
+    return TRUE;
+}
+
+// Whether a retained combo already lists exactly the projected options.
+static BOOL listed(Item *it, const BurinChoice *choice) {
+    if (SendMessageW(it->control, CB_GETCOUNT, 0, 0) != (LRESULT)choice->count) return FALSE;
+    BOOL same = TRUE;
+    for (uint32_t i = 0; same && i < choice->count; ++i) {
         size_t len = 0;
         const char *bytes = burin_ui_option_label(it->s.id, i, &len);
         WCHAR *text = bytes ? choice_text(bytes, len) : NULL;
-        if (!text) return FALSE;
-        // CBS_DROPDOWNLIST copies each string and preserves application order.
-        LRESULT index = SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)text);
+        LRESULT n = text ? SendMessageW(it->control, CB_GETLBTEXTLEN, i, 0) : CB_ERR;
+        WCHAR *live = n >= 0 && (size_t)n == wcslen(text) ? calloc((size_t)n + 1, sizeof *live) : NULL;
+        same = live && SendMessageW(it->control, CB_GETLBTEXT, i, (LPARAM)live) == n && !wcscmp(live, text);
+        free(live);
         free(text);
-        if (index != i) return FALSE;
+    }
+    return same;
+}
+
+// A retained list keeps its native state, such as an open dropdown.
+static BOOL populate_select(Item *it, const BurinChoice *choice, BOOL keep) {
+    if (choice->count > INT_MAX) return FALSE;
+    HWND h = it->control;
+    it->options = choice->count;
+    if (!keep) {
+        SendMessageW(h, CB_RESETCONTENT, 0, 0);
+        for (uint32_t i = 0; i < it->options; ++i) {
+            size_t len = 0;
+            const char *bytes = burin_ui_option_label(it->s.id, i, &len);
+            WCHAR *text = bytes ? choice_text(bytes, len) : NULL;
+            if (!text) return FALSE;
+            // CBS_DROPDOWNLIST copies each string and preserves application order.
+            LRESULT index = SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)text);
+            free(text);
+            if (index != i) return FALSE;
+        }
     }
     it->selected = choice->selected < it->options ? choice->selected : UINT32_MAX;
-    if (it->selected != UINT32_MAX && SendMessageW(h, CB_SETCURSEL, it->selected, 0) == CB_ERR)
-        return FALSE;
+    LRESULT want = it->selected == UINT32_MAX ? CB_ERR : (LRESULT)it->selected;
+    if (SendMessageW(h, CB_GETCURSEL, 0, 0) != want &&
+        SendMessageW(h, CB_SETCURSEL, (WPARAM)want, 0) != want) return FALSE;
     EnableWindow(h, it->options != 0);
     return TRUE;
 }
@@ -583,9 +654,11 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
             it->brush = CreateSolidBrush(it->bg);
             if (!it->brush) return FALSE;
         }
+        Item *old = reusable(v, previous, it, NULL);
         if (it->choice == BURIN_SELECT) {
             DWORD align = s.align == 1 ? SS_CENTER : s.align == 2 ? SS_RIGHT : SS_LEFT;
-            it->label = widget(v, it, L"STATIC", it->text, SS_NOPREFIX | align);
+            if (!old || !adopt_label(v, it, old))
+                it->label = widget(v, it, L"STATIC", it->text, SS_NOPREFIX | align);
             if (!it->label) return FALSE;
             kind = L"COMBOBOX";
             style |= CBS_DROPDOWNLIST | WS_VSCROLL;
@@ -600,7 +673,7 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
             if (!escaped) return FALSE;
         }
         const WCHAR *caption = it->label ? NULL : (escaped ? escaped : it->text);
-        BOOL reused = reuse_control(v, previous, it, NULL, caption);
+        BOOL reused = old && adopt_control(v, it, old, NULL, caption);
         if (!reused) it->control = widget(v, it, kind, caption, style);
         free(escaped);
         if (!reused) {
@@ -609,33 +682,40 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
             if (!it->control_proc) return FALSE;
             if (it->choice == BURIN_CHECKBOX && wcschr(it->text, L'&')) checkbox_name(it->control, it->text);
         }
-        if (it->choice == BURIN_SELECT) return populate_select(it, &choice);
+        if (it->choice == BURIN_SELECT) {
+            BOOL keep = reused && listed(it, &choice);
+            if (keep) it->option_width = old->option_width;
+            else it->kept = FALSE;
+            return populate_select(it, &choice, keep);
+        }
         if (it->choice == BURIN_CHECKBOX)
             SendMessageW(it->control, BM_SETCHECK, choice.checked ? BST_CHECKED : BST_UNCHECKED, 0);
         return TRUE;
     }
+    WCHAR *value = NULL;
+    if (s.role == BURIN_TEXTAREA && !(value = wide(s.value, TRUE))) return FALSE;
+    Item *old = value ? reusable(v, previous, it, value) : reusable_text(v, previous, it);
     it->brush = CreateSolidBrush(it->bg);
     DWORD align = s.align == 1 ? SS_CENTER : s.align == 2 ? SS_RIGHT : SS_LEFT;
-    it->label = widget(v, it, L"STATIC", it->text, SS_NOPREFIX | align);
-    if (!it->label || !it->brush) return FALSE;
-    if (s.role == BURIN_TEXTAREA) {
-        WCHAR *value = wide(s.value, TRUE);
-        if (!value) return FALSE;
-        if (reuse_control(v, previous, it, value, NULL)) {
-            free(value);
-            return TRUE;
-        }
-        DWORD mode = burin_ui_password(s.id) ? ES_PASSWORD | ES_AUTOHSCROLL :
-            WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
-        it->control = widget(v, it, L"EDIT", value, WS_TABSTOP | mode |
-            (s.align == 1 ? ES_CENTER : s.align == 2 ? ES_RIGHT : ES_LEFT));
+    if (!old || !adopt_label(v, it, old))
+        it->label = widget(v, it, L"STATIC", it->text, SS_NOPREFIX | align);
+    if (!it->label || !it->brush || s.role != BURIN_TEXTAREA) {
         free(value);
-        if (!it->control) return FALSE;
-        SendMessageW(it->control, EM_SETLIMITTEXT, 0x7ffffffe, 0);
-        it->control_proc = (WNDPROC)SetWindowLongPtrW(it->control, GWLP_WNDPROC, (LONG_PTR)control_proc);
-        if (!it->control_proc) return FALSE;
+        return it->label && it->brush;
     }
-    return TRUE;
+    if (old && adopt_control(v, it, old, value, NULL)) {
+        free(value);
+        return TRUE;
+    }
+    DWORD mode = burin_ui_password(s.id) ? ES_PASSWORD | ES_AUTOHSCROLL :
+        WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
+    it->control = widget(v, it, L"EDIT", value, WS_TABSTOP | mode |
+        (s.align == 1 ? ES_CENTER : s.align == 2 ? ES_RIGHT : ES_LEFT));
+    free(value);
+    if (!it->control) return FALSE;
+    SendMessageW(it->control, EM_SETLIMITTEXT, 0x7ffffffe, 0);
+    it->control_proc = (WNDPROC)SetWindowLongPtrW(it->control, GWLP_WNDPROC, (LONG_PTR)control_proc);
+    return it->control_proc != NULL;
 }
 
 static HFONT make_font(View *v, const Item *it, LPCWSTR face) {
@@ -691,7 +771,8 @@ static int option_width(HDC dc, Item *it) {
 static void fonts(View *v) {
     int old_dpi = v->dpi;
     v->dpi = GetDpiForWindow(v->window);
-    if (old_dpi && old_dpi != v->dpi) {
+    BOOL rescaled = old_dpi && old_dpi != v->dpi;
+    if (rescaled) {
         v->offset = MulDiv(v->offset, v->dpi, old_dpi);
         for (unsigned i = 0; i < v->count; ++i) {
             v->items[i].offset = MulDiv(v->items[i].offset, v->dpi, old_dpi);
@@ -702,7 +783,9 @@ static void fonts(View *v) {
     BOOL tried_dc = FALSE;
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
-        if (!it->text) continue;
+        BOOL kept = it->kept && !rescaled;
+        it->kept = FALSE;
+        if (!it->text || kept) continue;
         if ((it->font_family[0] || it->choice == BURIN_SELECT) && !tried_dc) {
             dc = GetDC(v->window);
             tried_dc = TRUE;
@@ -1073,6 +1156,21 @@ static void end_composition(View *v) {
     save_edit(it);
 }
 
+// Keep native Tab order, and the label that names each field, in document
+// order. Only windows out of place move, so an unchanged order sends nothing.
+static void restack(View *v) {
+    HWND last = NULL;
+    for (unsigned i = 0; i < v->count; ++i) {
+        HWND pair[] = {v->items[i].label, v->items[i].control};
+        for (unsigned k = 0; k < 2; ++k) {
+            if (!pair[k]) continue;
+            if (last && GetWindow(pair[k], GW_HWNDPREV) != last)
+                SetWindowPos(pair[k], last, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            last = pair[k];
+        }
+    }
+}
+
 // A view whose projection failed stays stale, reported once, and retries
 // on the next layout.
 static BOOL project(View *v, BOOL activation) {
@@ -1112,6 +1210,7 @@ static BOOL project(View *v, BOOL activation) {
     BOOL navigation = v->count && previous.page && (!v->page || wcscmp(v->page, previous.page));
     if (navigation) v->offset = v->wheel = 0;
     clear(&previous);
+    restack(v);
     restore_drafts(v);
     fonts(v);
     v->building = FALSE;

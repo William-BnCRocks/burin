@@ -28,7 +28,9 @@ typedef struct {
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
     // Refit: a shorter edit or selection may let the model accept the width it refused.
-    gboolean syncing, projecting, refit;
+    gboolean syncing, projecting, refit, invalid, restore_sensitive;
+    guint lost_focus;
+    GType lost_focus_type;
     // A width deferred while an editor composes, and its one-shot retry.
     int width, pending;
     guint retry;
@@ -37,6 +39,7 @@ typedef struct {
 
 static void burin_gtk_update(BurinGtkView *view, int width, gboolean force);
 static GtkWidget *control(GtkWidget *widget, guint id);
+static GtkWidget *burin_pane_content(GtkWidget *pane);
 
 static void refresh_commands(BurinGtkView *v);
 static void refresh_toast(BurinGtkView *v);
@@ -117,10 +120,18 @@ static const char *burin_gtk_refusal(const BurinGtkView *view) {
     return NULL;
 }
 
+typedef struct {
+    gboolean secure;
+    char *text;
+} BurinDraft;
+
 // Clear secure text before releasing it.
-static void burin_gtk_forget(gpointer text) {
+static void burin_gtk_forget(gpointer data) {
+    BurinDraft *draft = data;
+    char *text = draft->text;
     for (volatile char *p = text; *p; ++p) *p = 0;
     g_free(text);
+    g_free(draft);
 }
 
 static void burin_gtk_refit(BurinGtkView *view) {
@@ -152,6 +163,9 @@ static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text)
 }
 
 static void burin_gtk_changed(GtkTextBuffer *buffer, GtkWidget *root) {
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    GtkWidget *editor = g_object_get_data(G_OBJECT(buffer), "burin-editor");
+    if (view->projecting || view->invalid || !editor || !gtk_widget_is_ancestor(editor, view->scroll)) return;
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(buffer, &start, &end);
     char *text = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
@@ -160,7 +174,8 @@ static void burin_gtk_changed(GtkTextBuffer *buffer, GtkWidget *root) {
 }
 
 static void burin_gtk_password_changed(GtkEntry *entry, GtkWidget *root) {
-    if (gtk_widget_is_ancestor(GTK_WIDGET(entry), root))
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    if (!view->projecting && !view->invalid && gtk_widget_is_ancestor(GTK_WIDGET(entry), view->scroll))
         burin_gtk_record(G_OBJECT(entry), root, gtk_entry_get_text(entry));
 }
 
@@ -212,7 +227,8 @@ static void burin_disclosure_class_init(BurinDisclosureClass *klass) {
 
 static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
-    if (view->projecting || !gtk_widget_is_ancestor(GTK_WIDGET(button), root))
+    if (view->invalid || view->projecting || !gtk_widget_is_ancestor(GTK_WIDGET(button), view->scroll) ||
+        !gtk_widget_is_visible(GTK_WIDGET(button)) || !gtk_widget_is_sensitive(GTK_WIDGET(button)))
         return;
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "burin-id"));
     // A refused draft blocks every activation except opening the palette,
@@ -293,7 +309,8 @@ static void burin_gtk_sync_choice(GtkWidget *widget, GtkWidget *root, const Buri
 
 static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
-    if (view->projecting || !gtk_widget_is_ancestor(widget, root)) return;
+    if (view->invalid || view->projecting || !gtk_widget_is_ancestor(widget, view->scroll) ||
+        !gtk_widget_is_visible(widget) || !gtk_widget_is_sensitive(widget)) return;
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), "burin-id"));
     BurinChoice choice;
     if (!burin_ui_choice(id, &choice)) return;
@@ -315,7 +332,7 @@ static void burin_gtk_choice_changed(GtkWidget *widget, GtkWidget *root) {
 
 static GtkWidget *burin_gtk_choice(GtkWidget *root, const BurinElement *e, const BurinChoice *choice,
                                    const char *font_family) {
-    char *text = g_strndup(choice->label, choice->label_len);
+    char *text = choice->label_len ? g_strndup(choice->label, choice->label_len) : g_strdup("");
     GtkWidget *outer, *widget;
     if (choice->kind == BURIN_CHECKBOX) {
         outer = widget = gtk_check_button_new_with_label(text);
@@ -338,7 +355,7 @@ static GtkWidget *burin_gtk_choice(GtkWidget *root, const BurinElement *e, const
         }
         gtk_widget_set_sensitive(widget, choice->count != 0);
     }
-    g_free(text);
+    g_object_set_data_full(G_OBJECT(widget), "burin-choice-label", text, g_free);
     burin_gtk_style(widget, e, font_family);
     g_object_set_data(G_OBJECT(widget), "burin-id", GUINT_TO_POINTER(e->id));
     burin_gtk_sync_choice(widget, root, choice);
@@ -359,6 +376,7 @@ static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
     } else {
         buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
         record = G_OBJECT(buffer);
+        g_object_set_data(record, "burin-editor", NULL);
         g_signal_handlers_disconnect_by_func(buffer, burin_gtk_changed, root);
     }
     if (g_object_get_data(record, "burin-rejected")) {
@@ -374,7 +392,9 @@ static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
         } else {
             text = g_strdup(gtk_entry_get_text(GTK_ENTRY(editor)));
         }
-        g_hash_table_replace(view->refused, g_object_get_data(record, "burin-id"), text);
+        BurinDraft *draft = g_new(BurinDraft, 1);
+        *draft = (BurinDraft){ GTK_IS_ENTRY(editor), text };
+        g_hash_table_replace(view->refused, g_object_get_data(record, "burin-id"), draft);
     }
     burin_gtk_settle(root);
 }
@@ -405,26 +425,28 @@ static void burin_gtk_restore(BurinGtkView *view, const char *path) {
         view->page = g_strdup(path);
     }
     GHashTableIter it;
-    gpointer id, text;
+    gpointer id, data;
     g_hash_table_iter_init(&it, view->refused);
-    while (g_hash_table_iter_next(&it, &id, &text)) {
+    while (g_hash_table_iter_next(&it, &id, &data)) {
+        BurinDraft *draft = data;
+        const char *text = draft->text;
         GtkWidget *editor = control(view->scroll, GPOINTER_TO_UINT(id));
         if (!editor) continue;
         g_hash_table_iter_steal(&it);
         // Secure text only returns to a secure field.
-        if (GTK_IS_ENTRY(editor) && burin_ui_password(GPOINTER_TO_UINT(id))) {
+        if (draft->secure && GTK_IS_ENTRY(editor) && burin_ui_password(GPOINTER_TO_UINT(id))) {
             g_signal_handlers_block_by_func(editor, burin_gtk_password_changed, root);
             gtk_entry_set_text(GTK_ENTRY(editor), text);
             g_signal_handlers_unblock_by_func(editor, burin_gtk_password_changed, root);
             burin_gtk_record(G_OBJECT(editor), root, text);
-        } else if (GTK_IS_TEXT_VIEW(editor) && !burin_ui_password(GPOINTER_TO_UINT(id))) {
+        } else if (!draft->secure && GTK_IS_TEXT_VIEW(editor) && !burin_ui_password(GPOINTER_TO_UINT(id))) {
             GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
             g_signal_handlers_block_by_func(buffer, burin_gtk_changed, root);
             gtk_text_buffer_set_text(buffer, text, -1);
             g_signal_handlers_unblock_by_func(buffer, burin_gtk_changed, root);
             burin_gtk_record(G_OBJECT(buffer), root, text);
         }
-        burin_gtk_forget(text);
+        burin_gtk_forget(draft);
     }
 }
 
@@ -560,6 +582,7 @@ static void burin_editor_scroll_class_init(BurinEditorScrollClass *klass) {
 static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const char *font_family) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
     GtkWidget *label = burin_gtk_field_label(e->text, e->align, font_family);
+    g_object_set_data(G_OBJECT(box), "burin-field-label", label);
     if (burin_ui_password(e->id)) {
         GtkWidget *entry = g_object_new(burin_entry_get_type(), NULL);
         gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
@@ -602,6 +625,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
     gtk_text_buffer_set_text(buffer, e->value ? e->value : "", -1);
     g_object_set_data(G_OBJECT(buffer), "burin-id", GUINT_TO_POINTER(e->id));
     g_object_set_data(G_OBJECT(buffer), "burin-length", GSIZE_TO_POINTER(e->value ? strlen(e->value) : 0));
+    g_object_set_data(G_OBJECT(buffer), "burin-editor", editor);
     g_signal_connect_object(buffer, "changed", G_CALLBACK(burin_gtk_changed), root, 0);
     burin_gtk_watch(editor, root);
     g_object_set_data(G_OBJECT(box), "burin-buffer", buffer);
@@ -615,6 +639,7 @@ typedef struct {
     BurinElement element;
     BurinLayout layout;
     char *font_family;
+    gboolean palette;
 } BurinKey;
 
 static void burin_gtk_free_key(gpointer data) {
@@ -628,6 +653,7 @@ static void burin_gtk_free_key(gpointer data) {
 static void burin_gtk_remember(GtkWidget *widget, const BurinElement *e, BurinLayout layout, const char *font_family) {
     BurinKey *record = g_new(BurinKey, 1);
     record->layout = layout;
+    record->palette = e->role == BURIN_SUBMIT && burin_ui_is_palette_button(e->id);
     record->font_family = g_strdup(font_family);
     BurinElement *key = &record->element;
     *key = *e;
@@ -643,7 +669,9 @@ static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, cons
     if (!record) return FALSE;
     const BurinElement *key = &record->element;
     if (key->role != e->role || key->id != e->id ||
-        (!g_object_get_data(G_OBJECT(widget), "burin-choice") && g_strcmp0(key->text, e->text)) ||
+        (e->role == BURIN_SUBMIT && record->palette != burin_ui_is_palette_button(e->id)) ||
+        (!(e->id && (e->role == BURIN_SUBMIT || e->role == BURIN_LINK || e->role == BURIN_TEXTAREA)) &&
+            g_strcmp0(key->text, e->text)) ||
         g_strcmp0(record->font_family, font_family) ||
         key->foreground != e->foreground ||
         key->background != e->background || key->border != e->border ||
@@ -656,6 +684,7 @@ static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, cons
     if (disclosure >= 0) return TRUE;
     if (e->role != BURIN_TEXTAREA)
         return !g_strcmp0(key->value, e->value);
+    if (record->layout.scroll) widget = burin_pane_content(widget);
     GtkEntry *entry = g_object_get_data(G_OBJECT(widget), "burin-password");
     if (entry)
         return burin_ui_password(e->id) && (g_object_get_data(G_OBJECT(entry), "burin-rejected") ||
@@ -1177,28 +1206,57 @@ static void burin_row_class_init(BurinRowClass *klass) {
     widget->draw = burin_row_draw;
 }
 
-// Keep only numeric IDs between projections. Translate once to positions in
-// the new tree, ignoring IDs that aren't unique in both snapshots.
-static void burin_gtk_index_ids(const BurinGtkView *view, BurinProjection *projection) {
+static gboolean burin_gtk_group_role(guint role) {
+    return (role >= BURIN_APP && role <= BURIN_CARD) || role == BURIN_FORM;
+}
+
+// One-based indices leave zero as the empty slot, including for full-width IDs.
+// Only an ID unique in both trees can identify a surviving group.
+static gboolean burin_gtk_index_ids(const BurinGtkView *view, BurinProjection *projection) {
+    enum { slots = 2 * BURIN_GTK_ELEMENTS };
+    typedef struct { guint16 next, prior; } Location;
+    Location index[slots] = {0};
+    gboolean unique = TRUE;
+    for (const BurinElement *e = projection->items; e < projection->end; ++e) {
+        if (!e->id) continue;
+        guint slot = e->id % slots;
+        while (index[slot].next && projection->items[index[slot].next - 1].id != e->id)
+            slot = (slot + 1) % slots;
+        if (index[slot].next) {
+            index[slot].prior = G_MAXUINT16;
+            unique = FALSE;
+        } else {
+            index[slot].next = e - projection->items + 1;
+        }
+    }
     for (guint i = 0; i < view->element_count; ++i) {
         guint id = view->ids[i];
         if (!id) continue;
-        guint before = 0, now = 0, position = 0;
-        for (guint j = 0; j < view->element_count; ++j)
-            before += view->ids[j] == id;
-        if (before != 1) continue;
-        for (const BurinElement *e = projection->items; e < projection->end; ++e) {
-            if (e->id == id) {
-                ++now;
-                position = e - projection->items + 1;
-            }
+        guint slot = id % slots;
+        while (index[slot].next && projection->items[index[slot].next - 1].id != id)
+            slot = (slot + 1) % slots;
+        Location *location = &index[slot];
+        if (!location->next || location->prior == G_MAXUINT16) continue;
+        if (location->prior) {
+            projection->positions[location->prior - 1] = 0;
+        } else {
+            location->prior = i + 1;
+            projection->positions[i] = location->next;
         }
-        if (now == 1) projection->positions[i] = position;
     }
+    return unique;
 }
 
-static gboolean burin_gtk_group_role(guint role) {
-    return (role >= BURIN_APP && role <= BURIN_CARD) || role == BURIN_FORM;
+// Validate the complete stream before moving or retiring any mounted child.
+static gboolean burin_gtk_preflight(const BurinGtkView *view, BurinProjection *projection) {
+    guint depth = 0;
+    for (const BurinElement *e = projection->items; e < projection->end; ++e) {
+        if (e->role > BURIN_SUBMIT || (e != projection->items && (!depth || e->role == BURIN_APP)))
+            return FALSE;
+        if (burin_gtk_group_role(e->role)) ++depth;
+        if (e->role == BURIN_END) --depth;
+    }
+    return !depth && burin_gtk_index_ids(view, projection);
 }
 
 static GList *burin_gtk_sibling(GList *slot, const BurinElement *child,
@@ -1238,6 +1296,51 @@ static GList *burin_gtk_sibling(GList *slot, const BurinElement *child,
         if (!reserved && !fallback) fallback = p;
     }
     return fallback;
+}
+
+static gboolean burin_gtk_same_choice(GtkWidget *widget, guint id, const BurinChoice *choice) {
+    if (!widget) return FALSE;
+    const char *label = g_object_get_data(G_OBJECT(widget), "burin-choice-label");
+    if (!label || strlen(label) != choice->label_len ||
+        (choice->label_len && memcmp(label, choice->label, choice->label_len)))
+        return FALSE;
+    if (choice->kind == BURIN_CHECKBOX) return GTK_IS_CHECK_BUTTON(widget);
+    if (!GTK_IS_COMBO_BOX(widget)) return FALSE;
+    GtkTreeModel *model = gtk_combo_box_get_model(GTK_COMBO_BOX(widget));
+    if ((guint)gtk_tree_model_iter_n_children(model, NULL) != choice->count) return FALSE;
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
+    for (guint i = 0; i < choice->count; ++i) {
+        if (!valid) return FALSE;
+        size_t length;
+        const char *bytes = burin_ui_option_label(id, i, &length);
+        char *option;
+        gtk_tree_model_get(model, &iter, 0, &option, -1);
+        gboolean same = bytes && strlen(option) == length && !memcmp(bytes, option, length);
+        g_free(option);
+        if (!same) return FALSE;
+        valid = gtk_tree_model_iter_next(model, &iter);
+    }
+    return TRUE;
+}
+
+static void burin_gtk_wrap_button(GtkWidget *button) {
+    if (!burin_ui_max_width()) return;
+    GtkLabel *label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(button)));
+    gtk_label_set_line_wrap(label, TRUE);
+    gtk_label_set_line_wrap_mode(label, PANGO_WRAP_WORD_CHAR);
+}
+
+static void burin_gtk_relabel(GtkWidget *old, GtkWidget *target, const char *text) {
+    BurinKey *key = g_object_get_data(G_OBJECT(old), "burin-key");
+    if (!g_strcmp0(key->element.text, text)) return;
+    g_free((gpointer)key->element.text);
+    key->element.text = g_strdup(text);
+    if (GTK_IS_BUTTON(target)) {
+        gtk_button_set_label(GTK_BUTTON(target), text);
+        burin_gtk_wrap_button(target);
+    } else
+        gtk_label_set_text(GTK_LABEL(target), text);
 }
 
 static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const BurinElement **cursor,
@@ -1302,6 +1405,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         }
         GList *children = reuse ? gtk_container_get_children(GTK_CONTAINER(widget)) : NULL;
         GList *slot = children;
+        gboolean reordered = FALSE;
         int index = 0;
         while (*cursor < end && (*cursor)->role != BURIN_END) {
             const BurinElement *first = *cursor;
@@ -1327,15 +1431,27 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
                     G_TYPE_CHECK_INSTANCE_TYPE(widget, burin_row_get_type());
                 gtk_box_pack_start(GTK_BOX(widget), child, grows, TRUE, 0);
             }
-            if (slot && (child != prior || match != slot))
-                gtk_box_reorder_child(GTK_BOX(widget), child, index);
+            if (child != prior || match != slot) {
+                reordered = TRUE;
+                if (slot) gtk_box_reorder_child(GTK_BOX(widget), child, index);
+            }
             if (match == slot && slot)
                 slot = slot->next;
             else if (match)
                 children = g_list_delete_link(children, match);
             index++;
         }
+        if (slot) reordered = TRUE;
         for (; slot; slot = slot->next) gtk_widget_destroy(slot->data);
+        if (row && reordered) {
+            // GTK's geometric tab sort puts a short button before a taller
+            // labelled field. Follow the projected order even across wraps.
+            GList *order = gtk_container_get_children(GTK_CONTAINER(widget));
+            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+            gtk_container_set_focus_chain(GTK_CONTAINER(widget), order);
+            G_GNUC_END_IGNORE_DEPRECATIONS
+            g_list_free(order);
+        }
         g_list_free(children);
         if (*cursor == end || (*cursor)->role != BURIN_END) {
             if (!reuse) g_object_unref(g_object_ref_sink(widget));
@@ -1346,24 +1462,32 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         break;
     }
     case BURIN_TEXTAREA:
-        if (reuse) return old;
+        if (reuse) {
+            GtkWidget *box = layout.scroll ? burin_pane_content(old) : old;
+            burin_gtk_relabel(old, g_object_get_data(G_OBJECT(box), "burin-field-label"), e->text);
+            return old;
+        }
         widget = burin_gtk_field(root, e, font_family);
         break;
     case BURIN_LINK:
     case BURIN_SUBMIT: {
+        GtkWidget *prior_choice = reuse ? g_object_get_data(G_OBJECT(old), "burin-choice") : NULL;
         BurinChoice choice;
         if (e->role == BURIN_SUBMIT && burin_ui_choice(e->id, &choice)) {
+            reuse = burin_gtk_same_choice(prior_choice, e->id, &choice);
             if (reuse) {
-                burin_gtk_sync_choice(g_object_get_data(G_OBJECT(old), "burin-choice"), root, &choice);
+                burin_gtk_sync_choice(prior_choice, root, &choice);
                 return old;
             }
             widget = burin_gtk_choice(root, e, &choice, font_family);
             choice_widget = control(widget, e->id);
             break;
         }
+        if (prior_choice) reuse = FALSE;
         if (reuse) {
             widget = layout.scroll ? burin_pane_content(old) : old;
             if (G_TYPE_CHECK_INSTANCE_TYPE(widget, burin_disclosure_get_type()) == (state >= 0)) {
+                burin_gtk_relabel(old, widget, e->text);
                 if (state >= 0 && ((BurinDisclosure *)widget)->expanded != state) {
                     ((BurinDisclosure *)widget)->expanded = state;
                     atk_object_notify_state_change(gtk_widget_get_accessible(widget), ATK_STATE_EXPANDED, state);
@@ -1376,12 +1500,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
             widget = g_object_new(burin_disclosure_get_type(), "label", e->text, NULL);
             ((BurinDisclosure *)widget)->expanded = state;
         } else widget = gtk_button_new_with_label(e->text);
-        // Within a maximum width, a long label wraps like the text around it.
-        if (burin_ui_max_width()) {
-            GtkLabel *label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(widget)));
-            gtk_label_set_line_wrap(label, TRUE);
-            gtk_label_set_line_wrap_mode(label, PANGO_WRAP_WORD_CHAR);
-        }
+        burin_gtk_wrap_button(widget);
         gtk_widget_set_halign(widget, align);
         g_object_set_data(G_OBJECT(widget), "burin-id", GUINT_TO_POINTER(e->id));
         g_signal_connect_object(widget, "clicked", G_CALLBACK(burin_gtk_clicked), root, 0);
@@ -1410,7 +1529,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
 }
 
 static gboolean burin_gtk_project(BurinGtkView *view) {
-    gboolean clear_message = !view->element_count || burin_gtk_refusal(view);
+    gboolean clear_message = view->invalid || !view->element_count || burin_gtk_refusal(view);
     GtkWidget *old = gtk_bin_get_child(GTK_BIN(view->viewport));
     uint32_t count = 0;
     const BurinElement *cursor = burin_ui_elements(&count);
@@ -1423,7 +1542,7 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
         gboolean same_page = old && !g_strcmp0(path, g_object_get_data(G_OBJECT(old), "burin-page-path"));
         const BurinLayout *layouts = burin_ui_layouts();
         BurinProjection projection = { .items = cursor, .end = end };
-        burin_gtk_index_ids(view, &projection);
+        if (!burin_gtk_preflight(view, &projection)) goto invalid;
         GtkWidget *app = burin_gtk_element(root, old, &cursor, &projection, &layouts);
         if (app && cursor == end) {
             view->element_count = count;
@@ -1442,6 +1561,9 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)), 0);
             }
             burin_gtk_restore(view, path);
+            if (view->invalid && view->restore_sensitive)
+                gtk_widget_set_sensitive(view->viewport, TRUE);
+            view->invalid = FALSE;
             // Only a successful projection retires a display error or the last refused edit.
             const char *refusal = burin_gtk_refusal(view);
             if (clear_message || refusal) burin_gtk_message(view, refusal);
@@ -1451,8 +1573,14 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
         if (app && app != old)
             g_object_unref(g_object_ref_sink(app));
     }
-    if (old) gtk_widget_destroy(old);
-    view->element_count = 0;
+invalid:
+    // The model may already have advanced. Keep the last complete tree inert
+    // until it can be reconciled against a successful projection.
+    // Rewriting the error on every allocation would queue another resize.
+    if (view->invalid) return FALSE;
+    view->invalid = TRUE;
+    view->restore_sensitive = gtk_widget_get_sensitive(view->viewport);
+    gtk_widget_set_sensitive(view->viewport, FALSE);
     burin_gtk_message(view, "Unable to display this page.");
     return FALSE;
 }
@@ -1493,7 +1621,7 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
         // A breakpoint can remount the editor and discard its preedit. Keep
         // the projection and the model at the last applied width until then.
         gboolean composing = view->width && burin_gtk_composing(view);
-        gboolean retry = width != view->width || view->refit;
+        gboolean retry = width != view->width || view->refit || view->invalid;
         view->pending = composing && retry ? width : 0;
         if (composing || !retry) return;
     }
@@ -1502,22 +1630,34 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
     gboolean mount = !view->width;
     view->width = width;
     gboolean changed = burin_ui_set_viewport_width(width);
-    if (force || mount || changed) {
+    if (force || mount || changed || view->invalid) {
         GtkWidget *top = gtk_widget_get_toplevel(view->scroll);
         GtkWidget *focus = GTK_IS_WINDOW(top) ? gtk_window_get_focus(GTK_WINDOW(top)) : NULL;
         // A command can remount a control even when the width is unchanged.
         guint id = focus && gtk_widget_is_ancestor(focus, view->scroll) ?
             GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(focus), "burin-id")) : 0;
         GType type = id ? G_OBJECT_TYPE(focus) : G_TYPE_INVALID;
+        if (view->invalid && !focus && GTK_IS_WINDOW(top)) {
+            id = view->lost_focus;
+            type = view->lost_focus_type;
+        }
         // A projection change can replace the anchor and focus target.
-        if (view->popup && view->mode) {
+        if (!view->invalid && view->popup && view->mode) {
             view->syncing = TRUE;
             gtk_popover_set_relative_to(GTK_POPOVER(view->popup), view->scroll);
             view->syncing = FALSE;
         }
         gboolean same_page = burin_gtk_project(view);
-        GtkWidget *target = same_page ? control(view->scroll, id) : NULL;
-        if (target && G_OBJECT_TYPE(target) == type && target != gtk_window_get_focus(GTK_WINDOW(top)))
+        if (view->invalid) {
+            // Disabling the viewport can clear the window's focus.
+            view->lost_focus = id;
+            view->lost_focus_type = type;
+            view->projecting = FALSE;
+            return;
+        }
+        GtkWidget *target = same_page && id ? control(view->scroll, id) : NULL;
+        if (target && G_OBJECT_TYPE(target) == type && gtk_widget_is_sensitive(target) &&
+            target != gtk_window_get_focus(GTK_WINDOW(top)))
             gtk_widget_grab_focus(target);
         if (!force) refresh_commands(view);
     }
@@ -1617,7 +1757,7 @@ gboolean burin_gtk_test_anchor_visible(GtkWidget *root, GtkWidget *anchor) {
 
 static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text) {
     gsize len = text ? strlen(text) : 0;
-    if (v->projecting || v->syncing || len > G_MAXUINT32) return FALSE;
+    if (v->invalid || v->projecting || v->syncing || len > G_MAXUINT32) return FALSE;
     if (kind == GTK_CMD_CHOOSE || kind == GTK_CMD_KEY || kind == GTK_CMD_CLEAR) {
         guint clicked = v->sequence;
         advance_notices(v);
