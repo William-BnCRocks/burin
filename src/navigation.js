@@ -54,8 +54,10 @@
     function render(url, beforeMount) {
         if (!url.pathname.startsWith(root.pathname)) return false;
         const path = encoder.encode("/" + url.pathname.slice(root.pathname.length) + url.search);
+        // A URL outside the module's input range belongs to the browser.
+        // Check before staging any drafts or attempting a local render.
+        if (path.length > app.route_cap()) return false;
         const synced = !session || synchronize(0) >= 0;
-        if (path.length > app.route_cap()) return synced ? false : null;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
         if (!size && app.view_ok?.() !== 1) {
