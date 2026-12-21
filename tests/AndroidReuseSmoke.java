@@ -3,6 +3,8 @@ package com.burin.ui;
 import android.app.Activity;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -133,6 +135,59 @@ public final class AndroidReuseSmoke extends Activity {
             fail(stage, "disturbed the composing editor");
     }
 
+    private EditText replacement(EditText old, boolean masked, String stage) {
+        EditText field = editor(1);
+        if (field == null || field == old || !field.isAttachedToWindow() || old.isAttachedToWindow()
+                || old.hasFocus() || field.hasFocus() || field.getError() != null
+                || !"sample".contentEquals(field.getText()))
+            fail(stage, "editor replacement");
+        int variation = field.getInputType() & InputType.TYPE_MASK_VARIATION;
+        if (variation != (masked ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_VARIATION_NORMAL)
+                || (field.getTransformationMethod() instanceof PasswordTransformationMethod) != masked
+                || field.isSaveEnabled() == masked)
+            fail(stage, "editor mode");
+        return field;
+    }
+
+    private void verifyModes() {
+        EditText plain = editor(1);
+        plain.setShowSoftInputOnFocus(false);
+        if (!plain.requestFocus()) fail("mask", "focus");
+        plain.setText("initial");
+        InputConnection stale = plain.onCreateInputConnection(new EditorInfo());
+        settle(320);
+        EditText masked = replacement(plain, true, "mask changed value");
+        int count = edits(101);
+        stale.commitText("unused", 1);
+        if (edits(101) != count || !"sample".contentEquals(masked.getText()))
+            fail("mask", "stale input connection");
+
+        click("Filter");
+        click("Show all");
+        if (editor(1) != masked) fail("masked", "lost retained editor");
+        settle(400);
+        plain = replacement(masked, false, "unmask same value");
+
+        click("Filter");
+        if (editor(1) != null) fail("hidden", "editor still mounted");
+        settle(320);
+        click("Show all");
+        masked = replacement(plain, true, "mask hidden editor");
+        click("Filter");
+        settle(400);
+        click("Show all");
+        plain = replacement(masked, false, "unmask hidden editor");
+
+        plain.setText("refused!");
+        if (plain.getError() == null) fail("mask", "expected refusal");
+        settle(320);
+        masked = replacement(plain, true, "mask refused draft");
+        masked.setText("refused!");
+        if (masked.getError() == null) fail("unmask", "expected refusal");
+        settle(400);
+        replacement(masked, false, "unmask refused draft");
+    }
+
     private void verify() {
         settle(400);
         order("initial");
@@ -249,7 +304,8 @@ public final class AndroidReuseSmoke extends Activity {
         if (find(root, "Rows (renamed)") == null || sort() != sort) fail("Retitle", "sibling change");
 
         click("Save");
-        if (submitted == null || !submitted.contains("item2=abc")) fail("Save", String.valueOf(submitted));
+        if (submitted == null || !submitted.contains("item2=abc")) fail("Save", "missing edit");
+        verifyModes();
         Log.i("BurinSmoke", "Android reuse passed " + getIntent().getStringExtra("run"));
         finish();
     }

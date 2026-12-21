@@ -97,11 +97,15 @@ const char *burin_ui_font_family(const BurinElement *element) { (void)element; r
 uint16_t burin_ui_max_width(void) { return 0; }
 float burin_ui_viewport_width(void) { return width; }
 int burin_ui_disclosure_state(uint32_t id) { (void)id; return -1; }
-int burin_ui_password(uint32_t id) { (void)id; return 0; }
+// Only the correctness run saves. Narrow projections supply a fixed synthetic value.
+int burin_ui_password(uint32_t id) {
+    return id == EDITOR + 1 && calls[SAVE] && !wide(width);
+}
 
 int burin_ui_set_viewport_width(float w) {
     if (!(w > 0) || w > 100000) return 0;
     int changed = wide(width) != wide(w);
+    if (changed && calls[SAVE] && !wide(w)) strcpy(drafts[1], "sample");
     width = w;
     return changed;
 }

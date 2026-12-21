@@ -390,23 +390,29 @@ public final class BurinComponents extends ScrollView {
         EditText editor;
         Spinner spinner;
         String[] options;
+        final boolean masked;
         boolean refused;
         // The control ID, or the first one inside a container. Zero when absent.
         int key;
         int next;
 
-        Slot(int role, int id, String label, String value, int[] style,
+        Slot(int role, int id, String label, String value, int[] style, boolean masked,
                 String fontFamily, Typeface registeredFont) {
             this.role = role;
             this.id = id;
             this.label = label;
+            this.masked = masked;
             this.value = role == TEXTAREA ? null : value;
             this.style = style;
             this.fontFamily = fontFamily;
             this.registeredFont = registeredFont;
         }
 
-        boolean compatible(int[] incoming) {
+        boolean compatible(int[] incoming, boolean masked) {
+            return this.masked == masked && sameStyle(incoming);
+        }
+
+        boolean sameStyle(int[] incoming) {
             // Track and size changes only need a new measure pass.
             for (int i = 0; i <= SCROLL; i++)
                 if (style[i] != incoming[i]) return false;
@@ -1304,10 +1310,10 @@ public final class BurinComponents extends ScrollView {
     // A refused edit stays in its editor until the user changes it. Any other
     // editor takes a new model value in place unless the IME is composing.
     private boolean same(Slot old, int role, int id, String label, String value, int[] s,
-            String[] options) {
+            String[] options, boolean masked) {
         if (old.role != role || old.id != id) return false;
         if (disclosure(role, id, s)) return disclosure(old.role, old.id, old.style);
-        return old.compatible(s)
+        return old.compatible(s, masked)
                 && old.style[CHOICE] == s[CHOICE] && old.style[OPTIONS] == s[OPTIONS]
                 && Arrays.equals(old.options, options)
                 && (role != SUBMIT || s[CHOICE] != 0 || old.style[STATE] == s[STATE])
@@ -1333,7 +1339,7 @@ public final class BurinComponents extends ScrollView {
         boolean summary = disclosure(old.role, old.id, s);
         boolean toggled = summary && old.style[STATE] != s[STATE];
         if (summary) old.value = value;
-        if (summary && !old.compatible(s)) {
+        if (summary && !old.sameStyle(s)) {
             old.fontFamily = family;
             old.registeredFont = registered;
             style(view, s, family, registered);
@@ -1584,6 +1590,7 @@ public final class BurinComponents extends ScrollView {
         String label = r.label, data = r.value, family = r.family;
         int[] s = r.style;
         Typeface registered = registeredFont(family);
+        boolean masked = role == TEXTAREA && password(id);
         if (role == PAGE) {
             // Dormant editors belong to the page that hid them. Forget them
             // before another page's controls, including the panel, can be restored.
@@ -1610,7 +1617,7 @@ public final class BurinComponents extends ScrollView {
             boolean mine = keyed && partner(previous, r);
             // A view a later sibling owns stays for it. Insert before it.
             boolean taken = !mine && parent != null && claimed(previous);
-            boolean match = !taken && old != null && same(old, role, id, label, data, s, r.options);
+            boolean match = !taken && old != null && same(old, role, id, label, data, s, r.options, masked);
             // Siblings that left the viewport go; the next identical subtree
             // stays mounted with its focus and input connection.
             boolean summary = disclosure(role, id, s);
@@ -1620,7 +1627,7 @@ public final class BurinComponents extends ScrollView {
                 View later = container.getChildAt(j);
                 Object tag = later.getTag();
                 if (tag instanceof Slot && (summary || Arrays.equals(((Slot)tag).style, s))
-                        && !claimed(later) && same((Slot)tag, role, id, label, data, s, r.options)) {
+                        && !claimed(later) && same((Slot)tag, role, id, label, data, s, r.options, masked)) {
                     bring(container, index, j);
                     reuse((Slot)tag, r, family, registered);
                     return;
@@ -1636,7 +1643,7 @@ public final class BurinComponents extends ScrollView {
             if (!taken && (mine || !resizing || parent == null)) container.removeViewAt(index);
         }
         Slot kept = role == TEXTAREA && resizing ? retained.remove(id) : null;
-        if (kept != null && kept.label.equals(label) && kept.compatible(s)
+        if (kept != null && kept.label.equals(label) && kept.compatible(s, masked)
                 && (kept.refused || data.contentEquals(kept.editor.getText()))) {
             if (kept.view.getParent() != null) ((ViewGroup)kept.view.getParent()).removeView(kept.view);
             System.arraycopy(s, 0, kept.style, 0, s.length);
@@ -1649,7 +1656,7 @@ public final class BurinComponents extends ScrollView {
             attach(kept.view, kept);
             return;
         }
-        Slot slot = new Slot(role, id, label, data, s, family, registered);
+        Slot slot = new Slot(role, id, label, data, s, masked, family, registered);
         slot.key = r.key;
         slot.options = r.options;
         switch (role) {
@@ -1690,7 +1697,7 @@ public final class BurinComponents extends ScrollView {
             case TEXTAREA:
                 EditText field = new EditText(context);
                 field.setId(View.generateViewId());
-                if (password(id)) {
+                if (slot.masked) {
                     field.setSingleLine(true);
                     field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                     field.setSaveEnabled(false);
