@@ -55,6 +55,7 @@ pub const BoundaryViolation = struct {
 pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, rel_path, "src/")) {
         const name = rel_path["src/".len..];
+        if (std.mem.startsWith(u8, name, "mesh/")) return "zig build test-mesh";
         if (std.mem.eql(u8, name, "kernel.zig") or
             std.mem.eql(u8, name, "protocol.zig") or
             std.mem.eql(u8, name, "spring.zig") or
@@ -204,6 +205,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         }
         return null;
     }
+    if (std.mem.eql(u8, rel_path, "hosts/web/burin_mesh.mjs")) return "zig build mesh-parity";
     if (std.mem.startsWith(u8, rel_path, "hosts/web/")) return "zig build test-web";
     if (std.mem.eql(u8, rel_path, "hosts/burin_desktop_image_atlas.h")) return "zig build test-linux-wayland-image + test-win32-image + ci: macos-objc";
     if (std.mem.eql(u8, rel_path, "hosts/windows/burin_disclosure.h")) return "ci: win32-components";
@@ -217,6 +219,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, rel_path, "hosts/ios/")) return "ci: ios-simulator-objc";
     if (std.mem.startsWith(u8, rel_path, "hosts/macos/")) return "ci: macos-objc";
     if (std.mem.startsWith(u8, rel_path, "hosts/android/")) return "ci: android-jni-kotlin";
+    if (std.mem.startsWith(u8, rel_path, "shaders/mesh/")) return "zig build mesh-shaders";
     if (std.mem.startsWith(u8, rel_path, "shaders/")) return "zig build shader-parity";
     if (std.mem.startsWith(u8, rel_path, "blueprints/")) return "zig build test-blueprints";
     return null;
@@ -352,6 +355,23 @@ fn isSluiceBoundaryFile(rel_path: []const u8) bool {
         std.mem.eql(u8, rel_path, "src/repo_audit.zig");
 }
 
+const mesh_dir = "src/mesh/";
+
+/// Core Burin and the optional mesh module must not see each other. Module scoping
+/// blocks imports by name, and this also catches imports by file path.
+fn meshImportRule(rel_path: []const u8, import: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, rel_path, "src/")) return null;
+    if (std.mem.startsWith(u8, rel_path, mesh_dir)) {
+        if (std.mem.eql(u8, import, "std") or std.mem.eql(u8, import, "builtin")) return null;
+        const sibling = std.mem.endsWith(u8, import, ".zig") and std.mem.findAny(u8, import, "/\\") == null;
+        return if (sibling) null else "burin_mesh may import only std, builtin and files in src/mesh";
+    }
+    if (std.mem.eql(u8, import, "burin_mesh")) return "core Burin must not import burin_mesh";
+    var parts = std.mem.splitAny(u8, import, "/\\");
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "mesh")) return "core Burin must not import burin_mesh";
+    return null;
+}
+
 fn isOsBoundaryFile(rel_path: []const u8) bool {
     // The optional Wasm loader owns the platform dynamic-library calls.
     if (std.mem.eql(u8, rel_path, "src/replacement_native_engine.zig")) return true;
@@ -378,19 +398,17 @@ fn lineNumberAt(source: []const u8, offset: usize) usize {
     return line;
 }
 
-fn stripQuotes(lit: []const u8) []const u8 {
-    if (lit.len >= 2 and lit[0] == '"' and lit[lit.len - 1] == '"') {
-        return lit[1 .. lit.len - 1];
-    }
-    return lit;
-}
-
-fn matchImportMod(source_z: [:0]const u8, items: []const std.zig.Token, idx: usize) ?[]const u8 {
+/// Decodes escapes, so `"m\x65sh"` is checked as `mesh`. The caller owns the result.
+fn matchImportMod(alloc: std.mem.Allocator, source_z: [:0]const u8, items: []const std.zig.Token, idx: usize) error{OutOfMemory}!?[]const u8 {
     if (idx + 3 >= items.len) return null;
     if (items[idx].tag != .builtin) return null;
     if (!std.mem.eql(u8, source_z[items[idx].loc.start..items[idx].loc.end], "@import")) return null;
     if (items[idx + 1].tag != .l_paren or items[idx + 2].tag != .string_literal or items[idx + 3].tag != .r_paren) return null;
-    return stripQuotes(source_z[items[idx + 2].loc.start..items[idx + 2].loc.end]);
+    return std.zig.string_literal.parseAlloc(alloc, source_z[items[idx + 2].loc.start..items[idx + 2].loc.end]) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // The compiler rejects this literal, so it imports nothing.
+        error.InvalidLiteral => null,
+    };
 }
 
 fn isRestrictedStdAccess(source_z: [:0]const u8, items: []const std.zig.Token, dot_idx: usize) bool {
@@ -476,7 +494,11 @@ pub fn checkSourceBoundaries(
         }
         const in_test_block = test_base_depth != null;
 
-        if (matchImportMod(source_z, items, i)) |mod_name| {
+        if (try matchImportMod(alloc, source_z, items, i)) |mod_name| {
+            defer alloc.free(mod_name);
+            if (meshImportRule(rel_path, mod_name)) |rule| {
+                try violations.append(alloc, .{ .path = rel_path, .line = lineNumberAt(source, tok.loc.start), .rule = rule });
+            }
             if (!allow_sluice and (std.mem.eql(u8, mod_name, "core_io") or std.mem.eql(u8, mod_name, "realtime"))) {
                 try violations.append(alloc, .{
                     .path = rel_path,
@@ -1176,7 +1198,35 @@ test "Etch preview imports stay in the Wasm host bridge" {
         try std.testing.expectEqualStrings("zig build test-etch etch-preview", mapPathToTarget(path).?);
 }
 
+test "core Burin and burin_mesh cannot import each other" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { path: []const u8, import: []const u8, violations: usize }{
+        .{ .path = "src/root.zig", .import = "burin_mesh", .violations = 1 },
+        .{ .path = "src/root.zig", .import = "mesh/root.zig", .violations = 1 },
+        .{ .path = "src/root.zig", .import = "m\\x65sh/root.zig", .violations = 1 },
+        .{ .path = "src/root.zig", .import = "burin\\u{5f}mesh", .violations = 1 },
+        .{ .path = "src/gpu.zig", .import = "./mesh/../mesh/packet.zig", .violations = 1 },
+        .{ .path = "src/root.zig", .import = "gpu.zig", .violations = 0 },
+        .{ .path = "src/mesh/root.zig", .import = "burin", .violations = 1 },
+        .{ .path = "src/mesh/draw.zig", .import = "../instance.zig", .violations = 1 },
+        .{ .path = "src/mesh/draw.zig", .import = "std", .violations = 0 },
+        .{ .path = "src/mesh/draw.zig", .import = "packet.zig", .violations = 0 },
+        .{ .path = "tests/mesh_core.zig", .import = "burin_mesh", .violations = 0 },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(alloc, "const x = @import(\"{s}\");", .{case.import});
+        defer alloc.free(source);
+        var violations: std.ArrayList(BoundaryViolation) = .empty;
+        defer violations.deinit(alloc);
+        try checkSourceBoundaries(alloc, case.path, source, &violations);
+        try std.testing.expectEqual(case.violations, violations.items.len);
+    }
+}
+
 test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
+    try std.testing.expectEqualStrings("zig build test-mesh", mapPathToTarget("src/mesh/packet.zig").?);
+    try std.testing.expectEqualStrings("zig build mesh-parity", mapPathToTarget("hosts/web/burin_mesh.mjs").?);
+    try std.testing.expectEqualStrings("zig build mesh-shaders", mapPathToTarget("shaders/mesh/mesh.hlsl").?);
     try std.testing.expectEqualStrings("zig build test-etch", mapPathToTarget("src/etch.zig").?);
     try std.testing.expectEqualStrings("zig build test-wasm", mapPathToTarget("src/apps_classic.zig").?);
     try std.testing.expectEqualStrings("zig build bench", mapPathToTarget("src/bench.zig").?);

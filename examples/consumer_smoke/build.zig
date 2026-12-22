@@ -10,6 +10,8 @@ pub fn build(b: *std.Build) void {
         .fmt_paths = &.{ b.path("build.zig"), b.path("src/main.zig"), b.path("src/wasm_smoke.zig") },
     });
 
+    app.root_module.addImport("burin_mesh", app.burin_dep.module("burin_mesh"));
+
     const header_smoke_mod = b.createModule(.{
         .target = app.target,
         .optimize = app.optimize,

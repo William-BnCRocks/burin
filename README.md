@@ -200,6 +200,32 @@ check that the intended actions receive input at their centers.
 | `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |
 | `z_order` | `u32` | Monotonic painter's-order index assigned automatically by `DrawBuilder.push`. |
 
+## Mesh scenes (`burin_mesh`)
+
+`burin_mesh` draws a lit, shadowed, fogged 3D scene under the 2D draw list. It is a separate module that imports only `std` and allocates nothing. The core `burin` module never imports it.
+
+```zig
+exe.root_module.addImport("burin_mesh", burin_dep.module("burin_mesh"));
+```
+
+A v0 packet is a 112-byte `View`, then 80-byte `Object` records, then 128-byte overlay instances. It is little-endian and has no header, so the reader supplies the object count. Compile-time checks pin every size and field offset.
+
+| Part | Purpose |
+| :--- | :--- |
+| `packet` | Record layouts, fixed-capacity object lists, reading, writing and hashing. |
+| `draw` | Groups objects into instanced draws and computes the shader uniforms. |
+| `raster` | CPU reference renderer, and the silhouette and depth comparison. |
+| `shader` | HLSL, GLSL 330 and GLSL ES 300 source. `shaders/mesh` holds the same text as files. |
+| `host` | The table a graphics host reads. `hosts/web/burin_mesh.mjs` is the WebGL2 host. |
+
+```sh
+zig build test-mesh                # Unit tests, core isolation and freestanding builds
+zig build mesh-shaders -- --sync   # Rewrite shaders/mesh after changing src/mesh/shader.zig
+zig build mesh-parity              # Compare WebGL2 with the CPU reference in headless Chrome
+```
+
+Version 0 has no skinning, textures or materials beyond vertex color and tint.
+
 ## Check a screen across display sizes
 
 ```sh
