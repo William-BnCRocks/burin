@@ -170,6 +170,15 @@ depends on an unconfirmed subsequent offer. The benchmark compares
 the labels, record totals and same-tick SVG or GPU hashes across both
 variants. The final confirmation drain is outside the timed loop.
 
+`late`, `lateSwaps` and GPU queries end at submission or draw completion.
+`minCallbackRatio` is the smallest ratio of observed browser callback
+frequency to requested tick rate across the trials in each group. For
+example, 60 Hz callbacks at 120 ticks per second give 0.5. Even a ratio
+of 1 or higher cannot establish physical presentation. The `presentation` entry records `measured: false`, the headed
+flag and renderers. Headless callbacks are not tied to a display. Run
+`python3 -B tests/live_refresh/compare_offline.py` to check this summary
+on synthetic 1440p and 2160p results without a browser.
+
 In these paired results, `prepareMs` covers packet validation and
 candidate preparation. `activationMs` covers activation and encoding the
 acknowledgement. `exchangeMs` is time spent on the scheduled boundary,

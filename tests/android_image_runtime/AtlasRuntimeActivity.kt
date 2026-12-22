@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.opengl.EGL14
+import android.opengl.GLES20
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -57,6 +59,7 @@ class AtlasRuntimeActivity : Activity() {
     private var surfaceHeight = 0
     private var restoreAfter = -1
     private var pending: Pending? = null
+    private var probing = false
 
     private val settleTimeout = Runnable {
         val p = pending ?: return@Runnable
@@ -265,6 +268,11 @@ class AtlasRuntimeActivity : Activity() {
         }
         val p = pending ?: return
         if (!p.ready()) return
+        if (p.stage == "initial" && mode == "gpu") {
+            if (!probing) main.post { identifyDriver(p) }
+            probing = true
+            return
+        }
         pending = null
         main.removeCallbacks(settleTimeout)
         // Acknowledge after this traversal so the reported bounds are the laid-out ones.
@@ -296,7 +304,7 @@ class AtlasRuntimeActivity : Activity() {
     }
 
     private fun ack(stage: String, seq: Int, error: String?, result: JSONObject? = null,
-                    diagnostic: JSONObject? = null) {
+                    diagnostic: JSONObject? = null, gles: JSONObject? = null) {
         val location = IntArray(2)
         view.getLocationOnScreen(location)
         val json = JSONObject()
@@ -317,6 +325,7 @@ class AtlasRuntimeActivity : Activity() {
                 .put("creates", surfaceCreates).put("destroys", surfaceDestroys))
         if (fixture != 0L) json.put("native", JSONObject(AtlasNative.info(fixture)))
         if (result != null) json.put("result", result)
+        if (stage == "initial") json.put("gles", gles ?: JSONObject.NULL)
         val gpu = diagnostic ?: if (stage == "initial") gpuDiagnostic(stage) else null
         if (gpu != null) {
             json.put("gpuDiagnostic", gpu)
@@ -326,6 +335,45 @@ class AtlasRuntimeActivity : Activity() {
             }
         }
         Log.i(TAG, "ACK $json")
+    }
+
+    // Queue behind the real presenter's initialization. Keep the existing settle deadline
+    // active and ignore a late result after teardown, timeout or a change of presenter.
+    private fun identifyDriver(p: Pending) {
+        if (pending !== p) return
+        try {
+            val presenter = read(view, "gpuRenderer")
+            if (presenter == null) {
+                view.postOnAnimation { identifyDriver(p) }
+                return
+            }
+            val worker = read(presenter, "worker") as java.util.concurrent.Executor
+            worker.execute {
+                val identity = try {
+                    check(EGL14.eglGetCurrentContext() != EGL14.EGL_NO_CONTEXT)
+                    JSONObject()
+                        .put("vendor", GLES20.glGetString(GLES20.GL_VENDOR))
+                        .put("renderer", GLES20.glGetString(GLES20.GL_RENDERER))
+                        .put("version", GLES20.glGetString(GLES20.GL_VERSION))
+                } catch (e: Exception) {
+                    JSONObject().put("error", e.toString())
+                }
+                main.post {
+                    if (pending === p) {
+                        if (read(view, "gpuRenderer") !== presenter) identifyDriver(p)
+                        else finishProbe(p, identity)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            finishProbe(p, JSONObject().put("error", e.toString()))
+        }
+    }
+
+    private fun finishProbe(p: Pending, identity: JSONObject) {
+        pending = null
+        main.removeCallbacks(settleTimeout)
+        ack(p.stage, p.seq, null, gles = identity)
     }
 
     // Test-only observer of the host's private presenter, sampled only when initial and finish

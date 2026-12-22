@@ -32,6 +32,7 @@ EMULATOR = {"ro.build.version.sdk": "35", "ro.product.cpu.abi": "x86_64", "ro.ke
 PHONE = {"ro.build.version.sdk": "35", "ro.product.cpu.abi": "arm64-v8a", "ro.kernel.qemu": "",
          "ro.boot.qemu": "", "ro.product.cpu.abilist": "arm64-v8a", "ro.hardware": "tensor",
          "ro.product.model": "Lab Phone", "ro.product.device": "labphone", "ro.build.characteristics": "nosdcard"}
+GLES = {"vendor": "Qualcomm", "renderer": "Adreno (TM) 740", "version": "OpenGL ES 3.2 V@0676.0"}
 # Only tests that provide a synthetic control frame can complete a mode.
 FAKE_ADB = """#!/bin/sh
 echo "$*" >> "$FAKE_DIR/log"
@@ -222,7 +223,7 @@ class Geometry(unittest.TestCase):
 
 
 def control_frame(nonce):
-    ack = dict(nonce=nonce, mode="gpu", seq=0, ok=True, boundAtlas=False, noAtlasControl=True,
+    ack = dict(nonce=nonce, mode="gpu", seq=0, ok=True, boundAtlas=False, noAtlasControl=True, gles=GLES,
                view=dict(width=48, height=64, top=0, left=0),
                native=dict(width=48, height=64, scale=1, gpu=1, lastError=None, created=0,
                            destroyed=0, generations=[], background=[200, 180, 150, 255],
@@ -424,6 +425,25 @@ class Deadlines(unittest.TestCase):
         self.assertEqual([c.kwargs["timeout"] for c in self.dev.run.call_args_list], [0.5, 0.5])
         self.assertEqual(record["stages_executed"], 1)
         self.assertEqual(record["finish"], finish)
+        self.assertEqual(record["gles"], GLES)
+
+    def test_lab_gpu_needs_hardware_gles_before_pixels(self):
+        software = dict(GLES, vendor="Google (NVIDIA)", renderer="Android Emulator OpenGL ES Translator")
+        for gles, error in ((software, "software or emulated"), (None, "unreadable")):
+            with self.subTest(gles=gles):
+                self.now = 0
+                self.dev.reset_mock()
+                ack = dict(self.ack, gles=gles)
+                record = self.run_control([
+                    ("am", 1, 0.25, "Status: ok"),
+                    ("logcat", 0.75, 0.25, "ACK " + json.dumps(ack)),
+                    ("am", 10, 0.25, "Broadcast completed"),
+                    ("logcat", 9.75, 0, "ACK " + json.dumps(dict(ack, seq=101))),
+                ])
+                self.assertEqual((record["result"], record["stages_executed"]), ("fail", 0))
+                self.assertIn(error, record["error"])
+                self.assertEqual(record["gles"], gles)
+                self.dev.run.assert_not_called()
 
 
 class Target(unittest.TestCase):
@@ -450,6 +470,23 @@ class Target(unittest.TestCase):
             with self.subTest(serial=serial, change=change, devpath=devpath):
                 self.assertIsNotNone(check.target_problem(serial, {**PHONE, **change}, True, devpath))
         self.assertIsNotNone(check.target_problem("LAB123", EMULATOR, True, USB))
+
+    def test_gles_identity(self):
+        angle = dict(GLES, vendor="Google Inc. (ARM)", renderer="ANGLE (ARM, Vulkan 1.3.0 (Mali-G715 (0x92020010)))")
+        for gles in (GLES, angle):
+            self.assertIsNone(check.gles_problem(gles, True))
+        # An emulator records any readable driver; software GPU mode is already not hardware evidence.
+        swiftshader = dict(GLES, renderer="ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))")
+        self.assertIsNone(check.gles_problem(swiftshader, False))
+        refused = [None, {}, {"error": "eglInitialize failed"}, dict(GLES, renderer=""), dict(GLES, version=None),
+                   swiftshader, dict(GLES, renderer="llvmpipe (LLVM 15.0.7, 256 bits)"),
+                   dict(GLES, renderer="Android Emulator OpenGL ES Translator (Apple M2)"),
+                   dict(GLES, vendor="Mesa", renderer="virgl (Mali-G78)")]
+        for gles in refused:
+            with self.subTest(gles=gles):
+                self.assertIsNotNone(check.gles_problem(gles, True))
+        for gles in refused[:5]:
+            self.assertIsNotNone(check.gles_problem(gles, False))
 
     def test_scrub_keeps_json_numbers_for_digit_serial(self):
         value = {"tolerance": 2, "timeout": 2.0, "msg": "device '2' gone", "nonce": "a2b2", "list": ["2", 22]}

@@ -210,6 +210,15 @@ rules. Cleanup has a separate budget. Failing regions are labelled `blank`,
 acknowledgement, `presentationError`, a renderer that fell back from GPU, a
 timeout or zero executed stages fails the run.
 
+In GPU mode (including the control), the fixture queues a read of
+`GL_VENDOR`, `GL_RENDERER` and `GL_VERSION` on the presenter's EGL worker
+using its current context. The initial acknowledgement includes these
+strings as `gles` within the existing surface deadline. If
+any of the three is missing or empty, the stage fails before pixels are
+checked. A lab unit also fails if the strings name a software or emulated
+driver (SwiftShader, llvmpipe, the emulator's GLES translator, gfxstream,
+virgl and similar).
+
 `OUT/evidence.json` holds acknowledgements, samples and verdicts.
 `OUT/logs/` has per-mode logcat from the test process (emulator only) and
 per-stage JSONL. `OUT/screens/` (emulator only) keeps the last raw capture of
@@ -226,6 +235,8 @@ each stage, gzip-compressed.
 - Emulator detection by properties is a heuristic. Lab mode refuses anything
   that looks virtual, including GSI builds named `generic`. Whether a unit is a
   dedicated lab unit is up to the operator; properties cannot show it.
+- Matching driver names is a heuristic. The initial probe identifies the
+  presenter at startup. A later surface can create a different presenter.
 - Solid 16 × 16 images are sampled at their centers. Filtering, edges and
   rounded corners are not checked.
 - A freed atlas read after `free` is undefined behaviour. Poisoning makes it
