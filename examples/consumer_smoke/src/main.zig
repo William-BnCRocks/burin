@@ -1,5 +1,6 @@
 const std = @import("std");
 const burin = @import("burin");
+const mesh = @import("burin_mesh");
 
 const HOSTILE_STACK_BYTES: usize = 1024 * 1024;
 const EXPECTED_REJECTED_COUNT: u32 = 8;
@@ -298,4 +299,12 @@ test "server components use ordinary HTML forms without a client runtime" {
         try std.testing.expect(std.mem.find(u8, page.written(), fragment) != null);
     try std.testing.expect(std.mem.find(u8, page.written(), "<script") == null);
     try std.testing.expect(std.mem.find(u8, page.written(), ".wasm") == null);
+}
+
+test "the packaged mesh module has shaders and the core overlay size" {
+    try std.testing.expectEqual(@sizeOf(mesh.Overlay), @sizeOf(burin.instance.Instance));
+    var objects: mesh.Objects(1) = .{};
+    try std.testing.expectEqual(0, objects.slice().len);
+    const table: mesh.host.Table = .init(.glsl_es_300, &.{});
+    for (table.shaders) |source| try std.testing.expect(source.len > 0);
 }

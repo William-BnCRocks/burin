@@ -2,3 +2,5 @@
 *.zon text eol=lf
 *.wgsl text eol=lf
 *.metal text eol=lf
+*.hlsl text eol=lf
+*.glsl text eol=lf

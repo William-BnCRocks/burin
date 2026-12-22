@@ -31,9 +31,16 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // Optional 3D packets. Never add this import to `mod`: core Burin stays 2D.
+    const mesh = b.addModule("burin_mesh", .{
+        .root_source_file = b.path("src/mesh/root.zig"),
+        .target = target,
+    });
+
     const web_files = b.addNamedWriteFiles("burin-web");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.mjs"), "burin_dom.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.d.mts"), "burin_dom.d.mts");
+    _ = web_files.addCopyFile(b.path("hosts/web/burin_mesh.mjs"), "burin_mesh.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.mjs"), "etch_v2_bridge.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.d.mts"), "etch_v2_bridge.d.mts");
 
@@ -1734,7 +1741,11 @@ pub fn build(b: *std.Build) void {
     run_etch_v2_bridge.setCwd(b.path("."));
     test_web_step.dependOn(&run_etch_v2_bridge.step);
 
+    const mesh_steps = addMeshSteps(b, mod, mesh, target);
+
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
+    audit_step.dependOn(mesh_steps.tests);
+    audit_step.dependOn(mesh_steps.shaders);
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
@@ -1858,6 +1869,90 @@ pub fn build(b: *std.Build) void {
     if (enable_web_tests) {
         audit_step.dependOn(test_web_step);
     }
+}
+
+/// Steps for the optional `burin_mesh` module. The browser and package checks
+/// stay out of `audit` because they need Chrome and a second package cache.
+fn addMeshSteps(b: *std.Build, burin: *std.Build.Module, mesh: *std.Build.Module, target: std.Build.ResolvedTarget) struct { tests: *std.Build.Step, shaders: *std.Build.Step } {
+    const test_step = b.step("test-mesh", "Test burin_mesh in Debug and ReleaseFast, and link it for bare-metal targets");
+    for ([_]std.builtin.OptimizeMode{ .debug, .fast }) |mode| {
+        const tests = b.addTest(.{ .name = b.fmt("mesh-{t}", .{mode}), .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mesh/root.zig"),
+            .target = target,
+            .optimize = mode,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+    const core_tests = b.addTest(.{ .name = "mesh-core", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/mesh_core.zig"),
+        .target = target,
+        .imports = &.{ .{ .name = "burin", .module = burin }, .{ .name = "burin_mesh", .module = mesh } },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(core_tests).step);
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
+        const bare = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .freestanding, .abi = .none });
+        test_step.dependOn(&b.addExecutable(.{
+            .name = b.fmt("mesh-{t}-freestanding", .{arch}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/mesh_freestanding.zig"),
+                .target = bare,
+                .imports = &.{.{ .name = "burin_mesh", .module = meshModule(b, bare, .debug) }},
+            }),
+        }).step);
+    }
+
+    const host_mesh = meshModule(b, b.graph.host, .debug);
+    const run_shaders = b.addRunArtifact(b.addExecutable(.{ .name = "mesh-shaders", .root_module = b.createModule(.{
+        .root_source_file = b.path("scripts/mesh_shaders.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "burin_mesh", .module = host_mesh }},
+    }) }));
+    run_shaders.setCwd(b.path("."));
+    run_shaders.addPassthruArgs();
+    run_shaders.has_side_effects = true;
+    const shaders_step = b.step("mesh-shaders", "Check shaders/mesh against its Zig source (-- --sync rewrites it) and compile it on Windows");
+    shaders_step.dependOn(&run_shaders.step);
+    if (b.graph.host.result.os.tag == .windows) {
+        const native = b.addTest(.{ .name = "mesh-native-shaders", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mesh_native_shaders.zig"),
+            .target = b.graph.host,
+            .imports = &.{.{ .name = "burin_mesh", .module = host_mesh }},
+        }) });
+        shaders_step.dependOn(&b.addRunArtifact(native).step);
+    }
+
+    const wasm = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const fixture = b.addExecutable(.{ .name = "mesh-fixture", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/mesh_fixture.zig"),
+        .target = wasm,
+        .optimize = .fast,
+        .imports = &.{.{ .name = "burin_mesh", .module = meshModule(b, wasm, .fast) }},
+    }) });
+    fixture.entry = .disabled;
+    fixture.rdynamic = true;
+    const parity = b.addSystemCommand(&.{"node"});
+    parity.addFileArg(b.path("tests/mesh_parity.mjs"));
+    parity.addArtifactArg(fixture);
+    parity.addFileArg(b.path("hosts/web/burin_mesh.mjs"));
+    parity.has_side_effects = true;
+    const parity_step = b.step("mesh-parity", "Compare WebGL2 mesh silhouettes and depth with the CPU raster in headless Chrome");
+    parity_step.dependOn(&parity.step);
+    parity_step.dependOn(shaders_step);
+
+    const package = b.addRunArtifact(b.addExecutable(.{ .name = "package-smoke", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/package_smoke.zig"),
+        .target = b.graph.host,
+    }) }));
+    package.setCwd(b.path("."));
+    package.addArgs(&.{ b.graph.zig_exe, ".zig-cache/package-smoke", "examples/consumer_smoke" });
+    package.has_side_effects = true;
+    b.step("test-package", "Fetch this repository as a package and build the consumer example against it").dependOn(&package.step);
+
+    return .{ .tests = test_step, .shaders = shaders_step };
+}
+
+fn meshModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("src/mesh/root.zig"), .target = target, .optimize = optimize });
 }
 
 fn addCAbiLibrary(
