@@ -1531,7 +1531,7 @@ pub fn build(b: *std.Build) void {
     const run_audit_map = b.addRunArtifact(repo_audit_exe);
     run_audit_map.setCwd(b.path("."));
     run_audit_map.addArg("--mode=map");
-    const audit_map_step = b.step("audit-map", "Print live file-to-test-target map across src/, hosts/, shaders/, and blueprints/ (informational line counts)");
+    const audit_map_step = b.step("audit-map", "Print live file-to-test-target map for every audited folder (informational line counts)");
     audit_map_step.dependOn(&run_audit_map.step);
 
     // Every first-party Zig/ZON file, including new files and nested packages, without needing git.
@@ -1582,7 +1582,7 @@ pub fn build(b: *std.Build) void {
     const run_audit_boundaries = b.addRunArtifact(repo_audit_exe);
     run_audit_boundaries.setCwd(b.path("."));
     run_audit_boundaries.addArg("--mode=boundaries");
-    const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, freestanding purity, mapping completeness, and zig fmt --check");
+    const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, freestanding purity, mapping completeness, the reviewed non-Zig list, and zig fmt --check");
     audit_boundaries_step.dependOn(&fmt_check.step);
     audit_boundaries_step.dependOn(&freestanding_purity_exe.step);
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
