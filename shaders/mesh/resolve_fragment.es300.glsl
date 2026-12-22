@@ -56,19 +56,21 @@ vec3 resolveScene(ivec2 p) {
     float z = linearDepth(p);
     float scale = 2.0/float(sceneSize().y)*(eye.w > 0.0 ? eye.w : z*forward.w);
     vec2 gradient = vec2(dFdx(z),dFdy(z));
+    float fogEnd = max(horizon.w+0.1,zenith.w);
     float occlusion = 0.0;
-    if (z < min(zenith.w,farPlane-0.1) && length(gradient) < 6.0*scale) {
+    if (z < min(fogEnd,farPlane-0.1) && length(gradient) < 6.0*scale) {
         float radius = clamp(0.36/max(scale,0.0001), 2.0, 16.0);
         vec2 dir = vec2(0.965926,-0.258819);
         UNROLL for (int j=0; j<8; ++j) {
             float r = (j%2 == 0 ? 0.49 : 1.0)*radius;
             ivec2 tap = ivec2(round(dir*r))*DOWN;
-            float dz = z - linearDepth(clamp(p+tap,first,last));
+            tap = clamp(p+tap,first,last) - p;
+            float dz = z - linearDepth(p+tap);
             float rise = dz + dot(gradient,vec2(tap)) - (0.34*scale+0.004);
             occlusion += saturate(rise/max(r*scale,0.01))*(1.0-smoothstep(0.22,0.94,abs(dz)));
             dir = vec2(dir.x+dir.y,dir.y-dir.x)*0.7071;
         }
-        occlusion *= 1.0-smoothstep(horizon.w,zenith.w,z);
+        occlusion *= 1.0-smoothstep(horizon.w,fogEnd,z);
     }
     return filtered*(1.0-0.05*occlusion);
 }

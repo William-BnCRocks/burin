@@ -1891,14 +1891,17 @@ fn addMeshSteps(b: *std.Build, burin: *std.Build.Module, mesh: *std.Build.Module
     test_step.dependOn(&b.addRunArtifact(core_tests).step);
     for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64 }) |arch| {
         const bare = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .freestanding, .abi = .none });
-        test_step.dependOn(&b.addExecutable(.{
+        const linked = b.addExecutable(.{
             .name = b.fmt("mesh-{t}-freestanding", .{arch}),
             .root_module = b.createModule(.{
                 .root_source_file = b.path("tests/mesh_freestanding.zig"),
                 .target = bare,
                 .imports = &.{.{ .name = "burin_mesh", .module = meshModule(b, bare, .debug) }},
             }),
-        }).step);
+        });
+        // Without a consumer the build would stop at -fno-emit-bin; force a real link.
+        _ = linked.getEmittedBin();
+        test_step.dependOn(&linked.step);
     }
 
     const host_mesh = meshModule(b, b.graph.host, .debug);

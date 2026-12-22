@@ -87,8 +87,10 @@ export function createMeshHost(gl, memory, table, { shadowSize = 2048 } = {}) {
    */
   function draw(width, height, framebuffer = null) {
     if (scene?.width !== width || scene.height !== height) {
+      // If this throws, the previous target stays usable.
+      const next = target(gl, width, height, true);
       scene?.dispose();
-      scene = target(gl, width, height, true);
+      scene = next;
     }
     const frame = words(span(FRAME), Float32Array);
     const batches = words(span(BATCHES));
@@ -204,11 +206,14 @@ function target(gl, width, height, withColor = false) {
   const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
   gl.bindTexture(gl.TEXTURE_2D, null);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Mesh framebuffer is incomplete: 0x' + status.toString(16));
   const dispose = () => {
     gl.deleteFramebuffer(framebuffer);
     gl.deleteTexture(depth);
     gl.deleteTexture(color);
   };
+  if (status !== gl.FRAMEBUFFER_COMPLETE) {
+    dispose();
+    throw new Error('Mesh framebuffer is incomplete: 0x' + status.toString(16));
+  }
   return { framebuffer, depth, color, width, height, dispose };
 }

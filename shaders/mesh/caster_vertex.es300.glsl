@@ -27,11 +27,14 @@ layout(location=7) in vec3 tint;
 vec3 place(vec3 position, vec3 axisX, vec3 axisY, vec3 axisZ, vec3 origin) {
     return origin + position.x*axisX + position.y*axisY + position.z*axisZ;
 }
-// The inverse transpose for orthogonal axes with different lengths.
+// The inverse transpose, scaled by the size of the determinant.
 vec3 placeNormal(vec3 normal, vec3 axisX, vec3 axisY, vec3 axisZ) {
-    vec3 length2 = vec3(dot(axisX,axisX), dot(axisY,axisY), dot(axisZ,axisZ));
-    vec3 n = normal/max(length2, vec3(1e-9,1e-9,1e-9));
-    return normalize(n.x*axisX + n.y*axisY + n.z*axisZ);
+    vec3 yz = cross(axisY,axisZ);
+    vec3 n = normal.x*yz + normal.y*cross(axisZ,axisX) + normal.z*cross(axisX,axisY);
+    if (dot(axisX,yz) < 0.0) n = -n;
+    // Axes that flatten the mesh leave some normals without a direction.
+    if (dot(n,n) <= 0.0) n = normal.x*axisX + normal.y*axisY + normal.z*axisZ;
+    return normalize(n);
 }
 vec3 lightPosition(vec3 p) {
     vec4 v = vec4(p,1.0);

@@ -89,7 +89,11 @@ pub fn Target(comptime width: u32, comptime height: u32) type {
 
         fn drawObject(self: *Self, view: *const View, object: *const Object, vertices: []align(1) const Vertex) void {
             const origin = sub(object.origin, view.eye);
-            const radius = 0.5 * (length(object.axis_x) + length(object.axis_z)) + length(object.axis_y);
+            var reach: Vec3 = @splat(0);
+            for (vertices) |*vertex| {
+                for (&reach, vertex.position) |*most, value| most.* = @max(most.*, @abs(value));
+            }
+            const radius = reach[0] * length(object.axis_x) + reach[1] * length(object.axis_y) + reach[2] * length(object.axis_z);
             const deepest = dot(origin, view.forward) + radius;
             const extent = if (self.orthographic) view.ortho_half_height else deepest * view.tan_half_fov;
             if (deepest < near or
@@ -183,7 +187,7 @@ fn clipNear(triangle: *const [3]Vec3, out: *[4]Vec3) []Vec3 {
 fn shade(view: *const View, object: *const Object, vertices: *align(1) const [3]Vertex, relative: *const [3]Vec3, camera: *const [3]Vec3, orthographic: bool) Vec3 {
     var normal = normalize(cross(sub(relative[1], relative[0]), sub(relative[2], relative[0])));
     if (dot(normal, if (orthographic) view.forward else relative[0]) > 0) normal = scale(normal, -1);
-    const sun = @max(0, dot(normal, view.to_sun));
+    const sun = @max(0, dot(normal, sunDirection(view)));
     const hemisphere = normal[1] * 0.5 + 0.5;
     const ambient = mix(.{ 0.235, 0.171, 0.143 }, add(.{ 0.26, 0.30, 0.36 }, scale(view.zenith, 0.19)), hemisphere);
     var rgb = add(ambient, scale(.{ 0.89, 0.76, 0.585 }, sun));
@@ -194,6 +198,12 @@ fn shade(view: *const View, object: *const Object, vertices: *align(1) const [3]
     const nearest = @min(camera[0][2], camera[1][2], camera[2][2]);
     const t = std.math.clamp((nearest - view.fog_start) / @max(0.1, view.fog_end - view.fog_start), 0, 1);
     return mix(rgb, view.horizon, t * t * (3 - 2 * t));
+}
+
+/// Points straight up without a usable direction, as the shadow map does.
+fn sunDirection(view: *const View) Vec3 {
+    const len = length(view.to_sun);
+    return if (len < 0.00001) .{ 0, 1, 0 } else scale(view.to_sun, 1 / len);
 }
 
 /// How a rendered depth buffer compares with the CPU reference.
@@ -346,6 +356,39 @@ test "triangles crossing the near plane are clipped and the far plane hides the 
         try target.render(&testView(half_height), &.{testQuad(-179, 400, .{ 1, 1, 1 })}, &quad);
         try testing.expectApproxEqRel(179, target.distance(20 * 64 + 32).?, 1e-4);
     }
+}
+
+test "culling measures the mesh, not its origin" {
+    var target: TestTarget = undefined;
+    var shifted = quad;
+    for (&shifted) |*vertex| vertex.position[0] -= 10;
+    for ([_]f32{ 0, 2 }) |half_height| {
+        var object = testQuad(-4, 1, .{ 1, 1, 1 });
+        object.origin[0] = 10;
+        try target.render(&testView(half_height), &.{object}, &shifted);
+        try testing.expectApproxEqRel(4, target.distance(20 * 64 + 32).?, 1e-5);
+    }
+}
+
+test "sunlight depends on the sun's direction and not its length" {
+    const center = 20 * 64 + 32;
+    var target: TestTarget = undefined;
+    var view = testView(0);
+    const object = testQuad(-4, 2, .{ 0.3, 0.3, 0.3 });
+    try target.render(&view, &.{object}, &quad);
+    const lit = target.color[center];
+    for ([_]f32{ 0.25, 2 }) |len| {
+        view.to_sun = .{ 0, 0, len };
+        try target.render(&view, &.{object}, &quad);
+        try testing.expectEqual(lit, target.color[center]);
+    }
+    view.to_sun = .{ 0, 1, 0 };
+    try target.render(&view, &.{object}, &quad);
+    const overhead = target.color[center];
+    try testing.expect(overhead[0] < lit[0]);
+    view.to_sun = .{ 0, 0, 0 };
+    try target.render(&view, &.{object}, &quad);
+    try testing.expectEqual(overhead, target.color[center]);
 }
 
 test "the image follows the view's aspect ratio" {

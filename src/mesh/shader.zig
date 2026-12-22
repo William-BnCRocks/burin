@@ -141,11 +141,14 @@ const geometry =
     \\float3 place(float3 position, float3 axisX, float3 axisY, float3 axisZ, float3 origin) {
     \\    return origin + position.x*axisX + position.y*axisY + position.z*axisZ;
     \\}
-    \\// The inverse transpose for orthogonal axes with different lengths.
+    \\// The inverse transpose, scaled by the size of the determinant.
     \\float3 placeNormal(float3 normal, float3 axisX, float3 axisY, float3 axisZ) {
-    \\    float3 length2 = float3(dot(axisX,axisX), dot(axisY,axisY), dot(axisZ,axisZ));
-    \\    float3 n = normal/max(length2, float3(1e-9,1e-9,1e-9));
-    \\    return normalize(n.x*axisX + n.y*axisY + n.z*axisZ);
+    \\    float3 yz = cross(axisY,axisZ);
+    \\    float3 n = normal.x*yz + normal.y*cross(axisZ,axisX) + normal.z*cross(axisX,axisY);
+    \\    if (dot(axisX,yz) < 0.0) n = -n;
+    \\    // Axes that flatten the mesh leave some normals without a direction.
+    \\    if (dot(n,n) <= 0.0) n = normal.x*axisX + normal.y*axisY + normal.z*axisZ;
+    \\    return normalize(n);
     \\}
     \\float3 lightPosition(float3 p) {
     \\    float4 v = float4(p,1.0);
@@ -262,19 +265,21 @@ const resolve =
     \\    float z = linearDepth(p);
     \\    float scale = 2.0/float(sceneSize().y)*(eye.w > 0.0 ? eye.w : z*forward.w);
     \\    float2 gradient = float2(ddx(z),ddy(z));
+    \\    float fogEnd = max(horizon.w+0.1,zenith.w);
     \\    float occlusion = 0.0;
-    \\    if (z < min(zenith.w,farPlane-0.1) && length(gradient) < 6.0*scale) {
+    \\    if (z < min(fogEnd,farPlane-0.1) && length(gradient) < 6.0*scale) {
     \\        float radius = clamp(0.36/max(scale,0.0001), 2.0, 16.0);
     \\        float2 dir = float2(0.965926,-0.258819);
     \\        UNROLL for (int j=0; j<8; ++j) {
     \\            float r = (j%2 == 0 ? 0.49 : 1.0)*radius;
     \\            int2 tap = int2(round(dir*r))*DOWN;
-    \\            float dz = z - linearDepth(clamp(p+tap,first,last));
+    \\            tap = clamp(p+tap,first,last) - p;
+    \\            float dz = z - linearDepth(p+tap);
     \\            float rise = dz + dot(gradient,float2(tap)) - (0.34*scale+0.004);
     \\            occlusion += saturate(rise/max(r*scale,0.01))*(1.0-smoothstep(0.22,0.94,abs(dz)));
     \\            dir = float2(dir.x+dir.y,dir.y-dir.x)*0.7071;
     \\        }
-    \\        occlusion *= 1.0-smoothstep(horizon.w,zenith.w,z);
+    \\        occlusion *= 1.0-smoothstep(horizon.w,fogEnd,z);
     \\    }
     \\    return filtered*(1.0-0.05*occlusion);
     \\}

@@ -156,8 +156,16 @@ pub const Packet = struct {
         return .{ std.mem.asBytes(self.view), std.mem.sliceAsBytes(self.objects), std.mem.sliceAsBytes(self.overlays) };
     }
 
-    pub fn write(self: Packet, out: []u8) error{NoSpaceLeft}![]u8 {
-        if (out.len < self.size()) return error.NoSpaceLeft;
+    /// Leaves `out` unchanged on error. The bytes written may not overlap the
+    /// packet's own storage, which a packet from `read` borrows.
+    pub fn write(self: Packet, out: []u8) error{ NoSpaceLeft, Overlap }![]u8 {
+        const total = self.size();
+        if (out.len < total) return error.NoSpaceLeft;
+        const start = @intFromPtr(out.ptr);
+        for (self.sections()) |bytes| {
+            const from = @intFromPtr(bytes.ptr);
+            if (bytes.len > 0 and from < start + total and start < from + bytes.len) return error.Overlap;
+        }
         var end: usize = 0;
         for (self.sections()) |bytes| {
             @memcpy(out[end..][0..bytes.len], bytes);
@@ -269,6 +277,20 @@ test "write and read reject wrong lengths" {
     try testing.expectError(error.InvalidLength, Packet.read(&storage, std.math.maxInt(usize)));
     try testing.expectError(error.InvalidLength, Packet.read(&storage, 0));
     try testing.expectEqual(1, (try Packet.read(&storage, 1)).objects.len);
+}
+
+test "write refuses to overwrite the packet it reads" {
+    const source: Packet = .{ .view = &test_view, .objects = &.{test_object}, .overlays = &.{.{ .words = @splat(7) }} };
+    const len = comptime Packet.sizeFor(1, 1);
+    var storage: [2 * len]u8 align(4) = @splat(0);
+    _ = try source.write(&storage);
+    const before = storage;
+    const borrowed: Packet = try .read(storage[0..len], 1);
+    for ([_]usize{ 0, 4, @sizeOf(View), len - 4 }) |offset| {
+        try testing.expectError(error.Overlap, borrowed.write(storage[offset..]));
+        try testing.expectEqualSlices(u8, &before, &storage);
+    }
+    try testing.expectEqualSlices(u8, before[0..len], try borrowed.write(storage[len..]));
 }
 
 test "validation rejects spans outside the mesh and values that are not finite" {

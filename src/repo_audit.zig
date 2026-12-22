@@ -398,19 +398,17 @@ fn lineNumberAt(source: []const u8, offset: usize) usize {
     return line;
 }
 
-fn stripQuotes(lit: []const u8) []const u8 {
-    if (lit.len >= 2 and lit[0] == '"' and lit[lit.len - 1] == '"') {
-        return lit[1 .. lit.len - 1];
-    }
-    return lit;
-}
-
-fn matchImportMod(source_z: [:0]const u8, items: []const std.zig.Token, idx: usize) ?[]const u8 {
+/// Decodes escapes, so `"m\x65sh"` is checked as `mesh`. The caller owns the result.
+fn matchImportMod(alloc: std.mem.Allocator, source_z: [:0]const u8, items: []const std.zig.Token, idx: usize) error{OutOfMemory}!?[]const u8 {
     if (idx + 3 >= items.len) return null;
     if (items[idx].tag != .builtin) return null;
     if (!std.mem.eql(u8, source_z[items[idx].loc.start..items[idx].loc.end], "@import")) return null;
     if (items[idx + 1].tag != .l_paren or items[idx + 2].tag != .string_literal or items[idx + 3].tag != .r_paren) return null;
-    return stripQuotes(source_z[items[idx + 2].loc.start..items[idx + 2].loc.end]);
+    return std.zig.string_literal.parseAlloc(alloc, source_z[items[idx + 2].loc.start..items[idx + 2].loc.end]) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // The compiler rejects this literal, so it imports nothing.
+        error.InvalidLiteral => null,
+    };
 }
 
 fn isRestrictedStdAccess(source_z: [:0]const u8, items: []const std.zig.Token, dot_idx: usize) bool {
@@ -496,7 +494,8 @@ pub fn checkSourceBoundaries(
         }
         const in_test_block = test_base_depth != null;
 
-        if (matchImportMod(source_z, items, i)) |mod_name| {
+        if (try matchImportMod(alloc, source_z, items, i)) |mod_name| {
+            defer alloc.free(mod_name);
             if (meshImportRule(rel_path, mod_name)) |rule| {
                 try violations.append(alloc, .{ .path = rel_path, .line = lineNumberAt(source, tok.loc.start), .rule = rule });
             }
@@ -1204,6 +1203,8 @@ test "core Burin and burin_mesh cannot import each other" {
     const cases = [_]struct { path: []const u8, import: []const u8, violations: usize }{
         .{ .path = "src/root.zig", .import = "burin_mesh", .violations = 1 },
         .{ .path = "src/root.zig", .import = "mesh/root.zig", .violations = 1 },
+        .{ .path = "src/root.zig", .import = "m\\x65sh/root.zig", .violations = 1 },
+        .{ .path = "src/root.zig", .import = "burin\\u{5f}mesh", .violations = 1 },
         .{ .path = "src/gpu.zig", .import = "./mesh/../mesh/packet.zig", .violations = 1 },
         .{ .path = "src/root.zig", .import = "gpu.zig", .violations = 0 },
         .{ .path = "src/mesh/root.zig", .import = "burin", .violations = 1 },

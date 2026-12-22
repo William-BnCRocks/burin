@@ -54,7 +54,19 @@ async function run() {
     depths.push(depth);
     scenes.push({ name, objects, colors, control, ...compare(depth), image: canvas.toDataURL('image/png') });
   }
+  if (count) checkFailedResize(gl, host, width, height, depths.at(-1));
   return { renderer, width, height, scenes };
+}
+// A resize that cannot be allocated must leave the previous target working.
+function checkFailedResize(gl, host, width, height, expected) {
+  let failed = false;
+  try { host.draw(gl.getParameter(gl.MAX_TEXTURE_SIZE) + 1, height); } catch { failed = true; }
+  if (!failed) throw new Error('A resize past MAX_TEXTURE_SIZE did not fail');
+  while (gl.getError());
+  host.draw(width, height);
+  const depth = host.readDepth();
+  const error = gl.getError();
+  if (error || depth.some((z, i) => z !== expected[i])) throw new Error('A failed resize broke the previous target, WebGL error ' + error);
 }
 const result = await run().catch(error => ({ error: String(error?.stack ?? error) }));
 await fetch('./result', { method: 'POST', body: JSON.stringify(result) });
@@ -96,11 +108,17 @@ async function measure() {
       });
       server.listen(0, '127.0.0.1', () => {
         const extra = process.env.CHROME_ARGS?.split(' ').filter(Boolean) ?? [];
-        browser = spawn(chrome, ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run',
-          '--disable-extensions', '--disable-background-networking', '--enable-unsafe-swiftshader', ...extra,
-          `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
+        // Some launch failures throw here instead of raising an error event.
+        try {
+          browser = spawn(chrome, ['--headless=new', `--user-data-dir=${profile}`, '--no-first-run',
+            '--disable-extensions', '--disable-background-networking', '--enable-unsafe-swiftshader', ...extra,
+            `http://127.0.0.1:${server.address().port}/`], { stdio: 'ignore' });
+        } catch (error) {
+          reject(error);
+          return;
+        }
         browser.on('error', reject);
-        browser.on('exit', code => reject(new Error(`Chrome exited early with code ${code}`)));
+        browser.on('exit', (code, signal) => reject(new Error(`Chrome exited early with ${signal ?? `code ${code}`}`)));
       });
       timer = setTimeout(() => reject(new Error(`No result after ${timeoutMs / 1000} s`)), timeoutMs);
     });
@@ -108,7 +126,8 @@ async function measure() {
     clearTimeout(timer);
     server.close();
     server.closeAllConnections();
-    if (browser?.exitCode === null) {
+    // A browser that never started has no pid, and one ended by a signal has no exit code.
+    if (browser?.pid && browser.exitCode === null && browser.signalCode === null) {
       const exited = new Promise(resolve => browser.once('exit', resolve));
       browser.kill();
       await exited;
