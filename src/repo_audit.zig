@@ -585,8 +585,14 @@ fn containsPath(text: []const u8, path: []const u8) bool {
 /// outside quotes.
 fn stripHashComment(line: []const u8) []const u8 {
     var quote: ?u8 = null;
+    var escaped = false;
     for (line, 0..) |byte, i| {
-        if (quote) |open| {
+        if (escaped) {
+            escaped = false;
+        } else if (byte == '\\' and quote != '\'') {
+            // A backslash is literal only inside single quotes.
+            escaped = true;
+        } else if (quote) |open| {
             if (byte == open) quote = null;
         } else switch (byte) {
             // An unpaired quote is an apostrophe, not the start of a string.
@@ -603,15 +609,22 @@ fn stripHashComment(line: []const u8) []const u8 {
 fn runnerMentions(runner: []const u8, text: [:0]const u8, path: []const u8) bool {
     if (std.mem.endsWith(u8, runner, ".zig")) {
         var tokenizer = std.zig.Tokenizer.init(text);
+        var import: enum { none, builtin, argument } = .none;
         while (true) {
             const token = tokenizer.next();
+            const lexeme = text[token.loc.start..token.loc.end];
             switch (token.tag) {
                 .eof => return false,
                 .string_literal, .multiline_string_literal_line => {
-                    if (containsPath(text[token.loc.start..token.loc.end], path)) return true;
+                    if (import != .argument and containsPath(lexeme, path)) return true;
                 },
                 else => {},
             }
+            import = switch (token.tag) {
+                .builtin => if (std.mem.eql(u8, lexeme, "@import")) .builtin else .none,
+                .l_paren => if (import == .builtin) .argument else .none,
+                else => .none,
+            };
         }
     }
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -727,11 +740,7 @@ fn collectFiles(
 
     var cursor: usize = 0;
     var scan_truncated = false;
-    while (cursor < queue.items.len) : (cursor += 1) {
-        if (out_entries.items.len >= MAX_SCAN_ENTRIES) {
-            scan_truncated = true;
-            break;
-        }
+    scan: while (cursor < queue.items.len) : (cursor += 1) {
         const cur = queue.items[cursor];
         var dir = repo.openDir(io, cur.rel_path, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
@@ -749,10 +758,6 @@ fn collectFiles(
         const in_python_cache = std.mem.eql(u8, std.fs.path.basenamePosix(cur.rel_path), python_cache_dir);
         var iter = dir.iterate();
         while (try iter.next(io)) |entry| {
-            if (out_entries.items.len >= MAX_SCAN_ENTRIES) {
-                scan_truncated = true;
-                break;
-            }
             if (entry.kind == .directory and isAnyOf(entry.name, &generated_dirs)) continue;
             if (in_python_cache and entry.kind == .file and std.mem.endsWith(u8, entry.name, ".pyc")) continue;
             const child_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cur.rel_path, entry.name });
@@ -773,6 +778,10 @@ fn collectFiles(
                     }
                 },
                 .file => {
+                    if (out_entries.items.len >= MAX_SCAN_ENTRIES) {
+                        scan_truncated = true;
+                        break :scan;
+                    }
                     const bytes = try dir.readFileAlloc(io, entry.name, alloc, .limited(MAX_FILE_BYTES));
                     defer alloc.free(bytes);
                     const mapped = roots[cur.root_idx].mapped;
@@ -968,6 +977,36 @@ test "Python caches hide bytecode only" {
     try std.testing.expectEqualStrings(allow.rule_unlisted, violations.items[1].rule);
 }
 
+test "only a file past the scan cap truncates the scan" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "src/__pycache__", "src/empty", "src/zig-out" }) |dir| try tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "src/kernel.zig", "src/__pycache__/tool.cpython-313.pyc" }) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+    }
+
+    const roots = [_]Root{.{ .path = "src", .mapped = true }};
+    const seen: FileEntry = .{ .path = "seen", .target = null, .counts = countLines("seen", "") };
+    for ([_]usize{ 0, 1 }) |truncations| {
+        // The second pass adds one file more than the cap allows.
+        if (truncations == 1) try tmp.dir.writeFile(io, .{ .sub_path = "src/empty/root.zig", .data = "" });
+        var entries: std.ArrayList(FileEntry) = .empty;
+        var violations: std.ArrayList(BoundaryViolation) = .empty;
+        try entries.appendNTimes(alloc, seen, MAX_SCAN_ENTRIES - 1);
+        try collectFiles(alloc, io, tmp.dir, &roots, &entries, &violations);
+        try std.testing.expectEqual(MAX_SCAN_ENTRIES, entries.items.len);
+        var found: usize = 0;
+        for (violations.items) |violation| {
+            if (std.mem.endsWith(u8, violation.rule, "MAX_SCAN_ENTRIES")) found += 1;
+        }
+        try std.testing.expectEqual(truncations, found);
+    }
+}
+
 test "runners must name the whole path outside comments" {
     const yaml =
         \\# python tests/commented.py
@@ -975,6 +1014,8 @@ test "runners must name the whole path outside comments" {
         \\- run: python tests/demo_index.py # then tests/trailing.py
         \\- run: sh ./tests/dotted.sh && echo "#1" "tests/quoted.py"
         \\- run: zig build -Dapp=examples/tests/x.zig
+        \\    echo "a \" # b"; python3 tests/escaped.py
+        \\    echo 'a \' # tests/single.py 'b'
         \\
     ;
     const zig =
@@ -982,13 +1023,15 @@ test "runners must name the whole path outside comments" {
         \\const a = b.path("tests/demo_index.py"); // tests/trailing.py
         \\const c = .{ "./tests/dotted.sh", "https://example.com", "tests/quoted.py" };
         \\const d = "examples/tests/x.zig";
+        \\const e = @import("tests/single.py");
+        \\const f = @embedFile("tests/escaped.py");
         \\
     ;
     for ([_]struct { []const u8, [:0]const u8 }{ .{ "ci.yml", yaml }, .{ "build.zig", zig } }) |runner| {
-        for ([_][]const u8{ "tests/demo_index.py", "tests/dotted.sh", "tests/quoted.py", "examples/tests/x.zig" }) |path| {
+        for ([_][]const u8{ "tests/demo_index.py", "tests/dotted.sh", "tests/quoted.py", "tests/escaped.py", "examples/tests/x.zig" }) |path| {
             try std.testing.expect(runnerMentions(runner[0], runner[1], path));
         }
-        for ([_][]const u8{ "tests/demo_index.p", "tests/x.zig", "ests/demo_index.py", "tests/commented.py", "tests/trailing.py", "tests/apostrophe.py" }) |path| {
+        for ([_][]const u8{ "tests/demo_index.p", "tests/x.zig", "ests/demo_index.py", "tests/commented.py", "tests/trailing.py", "tests/apostrophe.py", "tests/single.py" }) |path| {
             try std.testing.expect(!runnerMentions(runner[0], runner[1], path));
         }
     }
