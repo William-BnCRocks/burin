@@ -698,6 +698,7 @@ fn collectTopLevel(
     }
 }
 
+/// Returns the parsed entries, or none when the list cannot be read.
 fn checkAllowList(
     alloc: std.mem.Allocator,
     io: Io,
@@ -705,13 +706,16 @@ fn checkAllowList(
     entries: []const FileEntry,
     top_files: []const []const u8,
     violations: *std.ArrayList(BoundaryViolation),
-) !void {
+) ![]const allow.Entry {
     const source = repo.readFileAllocOptions(io, allow.list_path, alloc, .limited(MAX_FILE_BYTES), .of(u8), 0) catch |err| switch (err) {
-        error.FileNotFound => return violations.append(alloc, .{
-            .path = allow.list_path,
-            .line = 1,
-            .rule = "required non-Zig allowance list is missing",
-        }),
+        error.FileNotFound => {
+            try violations.append(alloc, .{
+                .path = allow.list_path,
+                .line = 1,
+                .rule = "required non-Zig allowance list is missing",
+            });
+            return &.{};
+        },
         else => return err,
     };
     var diagnostics: std.zon.parse.Diagnostics = undefined;
@@ -724,7 +728,8 @@ fn checkAllowList(
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             diagnostics.log(allow.list_path);
-            return violations.append(alloc, .{ .path = allow.list_path, .line = 1, .rule = "allowance list is not valid ZON" });
+            try violations.append(alloc, .{ .path = allow.list_path, .line = 1, .rule = "allowance list is not valid ZON" });
+            return &.{};
         },
     };
 
@@ -740,6 +745,7 @@ fn checkAllowList(
     var findings: std.ArrayList(allow.Finding) = .empty;
     try allow.check(alloc, list.entries, files, &findings);
     for (findings.items) |finding| try violations.append(alloc, .{ .path = finding.path, .line = 1, .rule = finding.rule });
+    return list.entries;
 }
 
 fn collectFiles(
@@ -887,7 +893,7 @@ pub fn main(init: std.process.Init) !void {
     defer repo.close(io);
     try collectTopLevel(alloc, io, repo, &audited_roots, &top_files, &violations);
     try collectFiles(alloc, io, repo, &audited_roots, &entries, &violations);
-    try checkAllowList(alloc, io, repo, entries.items, top_files.items, &violations);
+    const allowed = try checkAllowList(alloc, io, repo, entries.items, top_files.items, &violations);
 
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
@@ -928,6 +934,7 @@ pub fn main(init: std.process.Init) !void {
             try err_out.flush();
             std.process.exit(1);
         }
+        try allow.writeSummary(allowed, out);
         try out.print("audit-boundaries: PASS ({d} files checked, 0 violations)\n", .{entries.items.len + top_files.items.len});
         try out.flush();
     }
@@ -948,9 +955,10 @@ test "a planted repository reports every scan boundary" {
         .{ "src/kernel.zig", "const a = 1;" },
         .{ "tests/probe.c", "int probe;" },
         .{ "tests/stray.py", "print()" },
+        .{ "tests/stray.mjs", "1" },
         .{ "tests/.zig-cache/skipped.py", "print()" },
         .{ "root.js", "1" },
-        .{ allow.list_path, ".{ .entries = .{ .{ .path = \"tests/probe.c\", .reason = \"C ABI probe\" } } }" },
+        .{ allow.list_path, ".{ .entries = .{ .{ .path = \"tests/probe.c\", .reason = \"C ABI probe\" }, .{ .path = \"tests/removed.py\", .category = .legacy_remove, .reason = \"Driver\" } } }" },
     }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
 
     var entries: std.ArrayList(FileEntry) = .empty;
@@ -958,14 +966,16 @@ test "a planted repository reports every scan boundary" {
     var violations: std.ArrayList(BoundaryViolation) = .empty;
     try collectTopLevel(alloc, io, tmp.dir, &roots, &top_files, &violations);
     try collectFiles(alloc, io, tmp.dir, &roots, &entries, &violations);
-    try checkAllowList(alloc, io, tmp.dir, entries.items, top_files.items, &violations);
+    _ = try checkAllowList(alloc, io, tmp.dir, entries.items, top_files.items, &violations);
 
-    try std.testing.expectEqual(3, entries.items.len);
+    try std.testing.expectEqual(4, entries.items.len);
     try std.testing.expectEqualStrings("build.zig", entries.items[1].target.?);
     try std.testing.expect(entries.items[2].target == null);
     const expected = [_][2][]const u8{
         .{ "surprise", "unknown top-level folder: add it to audited_roots in src/repo_audit.zig" },
+        .{ "tests/removed.py", allow.rule_stale },
         .{ "root.js", allow.rule_unlisted },
+        .{ "tests/stray.mjs", allow.rule_unlisted },
         .{ "tests/stray.py", allow.rule_unlisted },
     };
     try std.testing.expectEqual(expected.len, violations.items.len);
@@ -992,7 +1002,7 @@ test "Python caches hide bytecode only" {
     var entries: std.ArrayList(FileEntry) = .empty;
     var violations: std.ArrayList(BoundaryViolation) = .empty;
     try collectFiles(alloc, io, tmp.dir, &roots, &entries, &violations);
-    try checkAllowList(alloc, io, tmp.dir, entries.items, &.{}, &violations);
+    _ = try checkAllowList(alloc, io, tmp.dir, entries.items, &.{}, &violations);
     try std.testing.expectEqual(2, entries.items.len);
     try std.testing.expectEqual(2, violations.items.len);
     for (violations.items) |violation| try std.testing.expectEqualStrings("src/__pycache__/probe.c", violation.path);
@@ -1075,7 +1085,7 @@ test "top-level generated names are skipped for directories only" {
     var top_files: std.ArrayList([]const u8) = .empty;
     var violations: std.ArrayList(BoundaryViolation) = .empty;
     try collectTopLevel(alloc, io, tmp.dir, &.{}, &top_files, &violations);
-    try checkAllowList(alloc, io, tmp.dir, &.{}, top_files.items, &violations);
+    _ = try checkAllowList(alloc, io, tmp.dir, &.{}, top_files.items, &violations);
     try std.testing.expectEqual(2, top_files.items.len);
     try std.testing.expectEqual(1, violations.items.len);
     try std.testing.expectEqualStrings("zig-pkg", violations.items[0].path);
