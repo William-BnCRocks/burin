@@ -241,6 +241,9 @@ pub const EtchPumpServer = struct {
                     // Flush responses for all surviving clients (even if sender failed mid-chunk).
                     self.flushAllClients(&out_buf);
                 },
+                // The pump keeps a half-closed peer open; Etch has no use for a client that
+                // cannot send, so free its hub slot now instead of at the idle timeout.
+                .peer_eof => |p| self.pump.closeConn(p.conn_id),
                 .closed => |cl| {
                     if (self.unbindConn(cl.conn_id)) |cid| {
                         self.hub.disconnect(cid);
@@ -1086,6 +1089,25 @@ test "etch plain-tcp server and client enforce loopback-only bind and connect po
         defer lo_listener.close(io);
         try std.testing.expect(EtchPumpServer.isLoopbackListener(&lo_listener));
         _ = try pump_srv.stepPoll(io, &lo_listener, 0, 2_000);
+
+        // A peer that hangs up frees its hub slot long before the 1 s idle timeout.
+        var peer = try core_io.os_driver.TcpStream.connect(io, lo_listener.bound_addr);
+        var peer_open = true;
+        defer if (peer_open) peer.close(io);
+        for (0..50) |_| {
+            if (pump_srv.hub.client_count == 1) break;
+            _ = try pump_srv.stepPoll(io, &lo_listener, 20, 3_000);
+        }
+        try std.testing.expectEqual(@as(u32, 1), pump_srv.hub.client_count);
+        peer.close(io);
+        peer_open = false;
+        for (0..50) |_| {
+            if (pump_srv.hub.client_count == 0) break;
+            _ = try pump_srv.stepPoll(io, &lo_listener, 20, 4_000);
+        }
+        try std.testing.expectEqual(@as(u32, 0), pump_srv.hub.client_count);
+        try std.testing.expectEqual(@as(u32, 0), pump_srv.pump.activeCount());
+        pump_srv.assertInvariants();
     }
 }
 

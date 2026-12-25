@@ -1066,7 +1066,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   island1.drawInstances(120, 80, new Uint8Array(128));
   assert.equal(c1.stats().drawCalls, 1);
 
-  // Release context asynchronously, then resume() — must NOT crash while context is still lost
+  // Release context asynchronously, then resume(); must NOT crash while context is still lost
   island1.suspend({ releaseContext: true });
   await Promise.resolve();
   assert.equal(island1.contextLost, true);

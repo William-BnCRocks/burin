@@ -1,7 +1,7 @@
 //! Deterministic 3D game simulation kernel for Burin:
-//! 0. Aether Ball 3D — 4P lockstep Mediterranean marble sky-island knock-off + orb arena
-//! 1. Pixel Chase 3D — Neon city-block arcade car chase with pellets, Power Pellets & 3 AI Voxel Ghosts
-//! 2. Sanctum Arena FPS — First-person arena shooter vs 3 AI combatants with jump, mouse-look & pause
+//! 0. Aether Ball 3D - 4P lockstep Mediterranean marble sky-island knock-off + orb arena
+//! 1. Pixel Chase 3D - Neon city-block arcade car chase with pellets, Power Pellets & 3 AI Voxel Ghosts
+//! 2. Sanctum Arena FPS - First-person arena shooter vs 3 AI combatants with jump, mouse-look & pause
 //! Fixed-step physics, zero heap allocations, zero recursion, bit-exact replay parity.
 
 const std = @import("std");
@@ -813,7 +813,7 @@ pub const GameSim = struct {
                     self.gpu_uniforms[base + 2] = gh.z;
                     self.gpu_uniforms[base + 3] = if (self.aux0 > 0.0) -1.0 else gh.angle;
                 }
-                // Elevated 3/4 arcade chase camera (always above skyline — zero building clip!)
+                // Elevated 3/4 arcade chase camera (always above skyline, zero building clip!)
                 self.gpu_uniforms[20] = car.x - @sin(car.angle) * 5.4;
                 self.gpu_uniforms[21] = 6.8;
                 self.gpu_uniforms[22] = car.z - @cos(car.angle) * 5.4;

@@ -846,7 +846,7 @@ test "text edit supports multi-line soft-wrap, Up/Down preferred column preserva
     try std.testing.expectEqual(@as(u32, 3), block.line_count);
 
     // Move caret to column 15 on line 2 ("Third line with..."), then Up to short line 1 ("hi"),
-    // then Up again to line 0 ("First line with...") — preferred_x must restore column ~15 on line 0!
+    // then Up again to line 0 ("First line with..."); preferred_x must restore column ~15 on line 0!
     ed.moveLineHome(&block, false);
     var k: u32 = 0;
     while (k < 15) : (k += 1) ed.moveRight(false);

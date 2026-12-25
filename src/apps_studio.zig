@@ -53,7 +53,7 @@ pub const PhantasmState = struct {
 };
 
 // ---------------------------------------------------------------------------
-// 7. PHANTASM — Optical Feedback Mirror (0-char Backspace, Enter=NL, 5 Optical FX,
+// 7. PHANTASM - Optical Feedback Mirror (0-char Backspace, Enter=NL, 5 Optical FX,
 //    Chroma Drift, Freeze Mirror, Shed Skin, Click-to-Pulse, Breathing/Dodging Controls)
 // ---------------------------------------------------------------------------
 pub fn stepPhantasmMirror(ph: *PhantasmState, dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: f32, g_atlas: *atlas_mod.GlyphAtlas) void {
@@ -393,7 +393,7 @@ pub fn renderPhantasm(ph: *PhantasmState, fb: *cpu_raster.Framebuffer, ui: *kit.
 }
 
 // ---------------------------------------------------------------------------
-// 8..10. 3D GAMES — Transparent RGBA HUD Overlays for WebGL2 GPU SDF Raymarching
+// 8..10. 3D GAMES - Transparent RGBA HUD Overlays for WebGL2 GPU SDF Raymarching
 // ---------------------------------------------------------------------------
 pub fn renderGameHud(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas: *atlas_mod.GlyphAtlas, scratch: []u8, w: u32, h: u32, g_game: *const games3d.GameSim, kind: games3d.GameKind, last_clear: *theme.Color) void {
     const clear_transparent: theme.Color = .{ 0.0, 0.0, 0.0, 0.0 };

@@ -1146,7 +1146,7 @@ fn emitTextStyledImpl(
 }
 
 /// Exact compile-time byte footprint of a full R8 rasterizing `GlyphAtlas`.
-/// Exceeds 1 MiB — always heap-allocate or place in static storage via `GlyphAtlas.initInPlace`.
+/// Exceeds 1 MiB; always heap-allocate or place in static storage via `GlyphAtlas.initInPlace`.
 pub const GLYPH_ATLAS_BYTES: usize = @sizeOf(GlyphAtlas);
 
 /// Exact compile-time byte footprint of a single GPU `Instance` record.
