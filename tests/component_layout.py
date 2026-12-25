@@ -209,8 +209,9 @@ def portable_home(browser):
         with context.expect_page() as opened:
             link.click(modifiers=["ControlOrMeta"])
         tab = opened.value
-        tab.wait_for_url(site + target)
+        tab.wait_for_load_state("domcontentloaded")
         tab.wait_for_function("document.title === 'Regions'")
+        assert tab.url == site + target, tab.url
         assert requests[0] == site + target, requests
         tab.close()
     requests.clear()
