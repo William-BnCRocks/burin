@@ -127,6 +127,8 @@ pub const FontFace = struct {
 };
 
 pub const interactions = @import("component_interactions.zig");
+/// Live views for native hosts. Omit to project the linked `app`.
+pub const runtime = @import("component_runtime.zig");
 pub const command_draw = @import("component_command_draw.zig");
 pub const Command = interactions.Command;
 pub const CommandState = interactions.State;
@@ -216,7 +218,8 @@ pub const Resolved = extern struct {
     alignment: Align = .start,
 };
 pub const Rule = struct { role: Role, style: Style };
-pub const Styled = struct { style: Style, child: *const Node, layout: ?Layout = null };
+/// `id` names a passive node for native hosts. See `keyed`.
+pub const Styled = struct { style: Style, child: *const Node, layout: ?Layout = null, id: u32 = 0 };
 
 /// Select fixed logical units, a share of remaining space, or content
 /// sizing (neither field supplied). Min and max constrain the result.
@@ -596,12 +599,31 @@ const Check = struct {
     ids: [max_ids]u32 = undefined,
     scroll_ids: [max_ids]u32 = undefined,
     scroll_count: usize = 0,
+    /// Keyed passive nodes have their own allowance beside the controls.
+    keys: [max_ids]u32 = undefined,
+    key_count: usize = 0,
     count: usize = 0,
     fields: usize = 0,
     method: Method = .post,
+    fn known(self: *const Check, id: u32) bool {
+        return std.mem.findScalar(u32, self.ids[0..self.count], id) != null or
+            std.mem.findScalar(u32, self.keys[0..self.key_count], id) != null;
+    }
+    fn key(self: *Check, id: u32, node: Node) !void {
+        switch (node) {
+            .heading, .title, .text, .caption, .badge, .alert, .status, .divider, .image => {},
+            .card, .column, .row, .list, .list_row, .form => {},
+            // A second ID in one wrapper chain, a control, or no single widget.
+            else => return error.InvalidId,
+        }
+        if (self.known(id)) return error.InvalidId;
+        if (self.key_count == self.keys.len) return error.TooManyKeys;
+        self.keys[self.key_count] = id;
+        self.key_count += 1;
+    }
     fn add(self: *Check, id: u32, label: Text) !void {
         try name(label);
-        if (id == 0 or std.mem.findScalar(u32, self.ids[0..self.count], id) != null) return error.InvalidId;
+        if (id == 0 or self.known(id)) return error.InvalidId;
         if (self.count == self.ids.len) return error.TooManyActions;
         self.ids[self.count] = id;
         self.count += 1;
@@ -666,6 +688,16 @@ const Check = struct {
                 defer {
                     self.clock = outer_clock;
                     self.in_slide_group = outer_group;
+                }
+                if (s.id != 0) {
+                    var child = s.child;
+                    var remaining: usize = 12;
+                    while (child.* == .styled and child.styled.id == 0) {
+                        if (remaining == 0) return error.TooDeep;
+                        remaining -= 1;
+                        child = child.styled.child;
+                    }
+                    try self.key(s.id, child.*);
                 }
                 if (s.layout) |layout| {
                     var child = s.child;
@@ -956,22 +988,52 @@ pub const State = struct {
         for (app.navigation) |l| if (l.id == id) return .{ .node = .{ .link = l } };
         return find(app.pages[self.page].children, id, null, width) orelse find(app.panel, id, null, width);
     }
-    pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
-        const hit = self.visible(app, id) orelse return error.UnknownControl;
-        switch (hit.node) {
+    fn accepts(node: Node, text: Text) !void {
+        switch (node) {
             .textarea, .input, .select, .checkbox => {},
             else => return error.NotEditable,
         }
         if (text.len > max_value_bytes) return error.ValueTooLong;
         try checkText(text);
-        if (hit.node == .input and std.mem.findAny(u8, text, "\r\n") != null) return error.InvalidValue;
-        if (hit.node == .select) {
-            for (hit.node.select.options) |option| {
+        if (node == .input and std.mem.findAny(u8, text, "\r\n") != null) return error.InvalidValue;
+        if (node == .select) {
+            for (node.select.options) |option| {
                 if (std.mem.eql(u8, option.value, text)) break;
             } else return error.InvalidValue;
         }
-        if (hit.node == .checkbox and text.len != 0 and
-            !std.mem.eql(u8, text, hit.node.checkbox.value)) return error.InvalidValue;
+        if (node == .checkbox and text.len != 0 and
+            !std.mem.eql(u8, text, node.checkbox.value)) return error.InvalidValue;
+    }
+    /// Carry edits and focus to a newer tree. A field hidden by the viewport
+    /// or on another page keeps its edit. One that left the app, or no longer
+    /// accepts the value, drops it.
+    pub fn retain(self: *State, app: App) void {
+        var kept: usize = 0;
+        for (&self.entries) |*entry| {
+            if (entry.id == 0) continue;
+            const holds = if (anywhere(app, entry.id)) |node|
+                if (accepts(node, entry.text[0..entry.len])) true else |_| false
+            else
+                false;
+            if (holds) {
+                if (entry != &self.entries[kept]) self.entries[kept] = entry.*;
+                kept += 1;
+            }
+        }
+        for (self.entries[kept..]) |*entry| if (entry.id != 0) {
+            entry.id = 0;
+            entry.len = 0;
+            @memset(&entry.text, 0);
+        };
+        if (self.focus != 0 and self.visible(app, self.focus) == null) self.focus = 0;
+    }
+    fn anywhere(app: App, id: u32) ?Node {
+        for (app.pages) |page| if (find(page.children, id, null, null)) |hit| return hit.node;
+        return if (find(app.panel, id, null, null)) |hit| hit.node else null;
+    }
+    pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
+        const hit = self.visible(app, id) orelse return error.UnknownControl;
+        try accepts(hit.node, text);
         for (&self.entries) |*e| {
             if (e.id != 0 and e.id != id) continue;
             @memmove(e.text[0..text.len], text);
@@ -1089,6 +1151,15 @@ pub fn styled(style: Style, comptime node: Node) Node {
         const child = node;
     };
     return styledRuntime(style, &Static.child);
+}
+
+/// Give text or a group a stable identity, so native hosts update, move or
+/// remove that one widget when its siblings change. IDs share one nonzero,
+/// app-wide space with controls, which already carry their own. Fragments,
+/// figures and disclosures have no single widget. Put those in a keyed column.
+/// The child must stay valid like any other part of the tree.
+pub fn keyed(id: u32, child: *const Node) Node {
+    return .{ .styled = .{ .style = .{}, .child = child, .id = id } };
 }
 
 /// Lower an HTML choice contract to ordinary shared controls. Reserve a
@@ -1926,5 +1997,71 @@ test "palette buttons are ordinary submit-styled controls that open commands" {
         const note = [_]Command{.{ .id = 1, .title = "Note", .action = .{ .toast = .{ .title = "Hi" } } }};
         try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = &.{} }}, .panel = nodes }));
         try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = nodes }} }));
+    }
+}
+
+test "keyed nodes share the control ID space and name exactly one widget" {
+    const t = std.testing;
+    const link: Node = .{ .link = .{ .id = 1, .label = "Home", .path = "/" } };
+    const text: Node = .{ .text = "Body" };
+    const inner = keyed(3, &text);
+    var pages = [_]Page{.{ .path = "/", .title = "Page", .children = &.{} }};
+    const Case = struct { []const Node, ?anyerror };
+    for ([_]Case{
+        .{ &.{ link, keyed(2, &text), keyed(3, &.{ .column = &.{text} }) }, null },
+        .{ &.{keyed(2, &styled(.{ .weight = 700 }, .{ .text = "Body" }))}, null },
+        .{ &.{ link, keyed(1, &text) }, error.InvalidId },
+        .{ &.{ keyed(1, &text), link }, error.InvalidId },
+        .{ &.{ keyed(2, &text), keyed(2, &text) }, error.InvalidId },
+        .{ &.{keyed(2, &link)}, error.InvalidId },
+        .{ &.{keyed(2, &inner)}, error.InvalidId },
+        .{ &.{keyed(2, &.{ .fragment = .{ .id = "f", .children = &.{text} } })}, error.InvalidId },
+        .{ &.{keyed(2, &.{ .disclosure = .{ .summary = "More", .children = &.{} } })}, error.InvalidId },
+    }) |case| {
+        pages[0].children = case[0];
+        const app: App = .{ .name = "Keys", .pages = &pages };
+        if (case[1]) |err| try t.expectError(err, validate(app)) else try validate(app);
+    }
+    // Many keyed messages leave the allowance for controls untouched.
+    var nodes: [max_ids + 2]Node = undefined;
+    for (nodes[0..max_ids], 10..) |*node, id| node.* = keyed(@intCast(id), &text);
+    nodes[max_ids] = link;
+    pages[0].children = nodes[0 .. max_ids + 1];
+    const app: App = .{ .name = "Keys", .pages = &pages };
+    try validate(app);
+    nodes[max_ids + 1] = keyed(max_ids + 10, &text);
+    pages[0].children = &nodes;
+    try t.expectError(error.TooManyKeys, validate(.{ .name = "Keys", .pages = &pages }));
+}
+
+test "edits follow a changing tree, and fields that leave free their place" {
+    const t = std.testing;
+    var field = [_]Node{.{ .input = .{ .id = 1, .name = "key", .label = "Key", .kind = .password } }};
+    const options = [_]Option{ .{ .value = "a", .label = "A" }, .{ .value = "b", .label = "B" } };
+    var choice = [_]Node{.{ .select = .{ .id = 500, .name = "pick", .label = "Pick", .options = &options } }};
+    const pages = [_]Page{
+        .{ .path = "/", .title = "One", .children = &.{.{ .form = .{ .action = "/", .children = &field } }} },
+        .{ .path = "/two", .title = "Two", .children = &.{.{ .form = .{ .action = "/", .children = &choice } }} },
+    };
+    const app: App = .{ .name = "Test", .pages = &pages };
+    var state: State = .{ .page = 1 };
+    try state.edit(app, 500, "b");
+    state.page = 0;
+    // Far more fields than there are places, one after another.
+    for (1..max_fields * 2) |id| {
+        field[0].input.id = @intCast(id);
+        state.retain(app);
+        try t.expectEqual(0, state.focus);
+        try state.edit(app, @intCast(id), "secret");
+        try t.expectEqualStrings("b", state.value(500));
+    }
+    state.retain(app);
+    try t.expectEqualStrings("secret", state.value(max_fields * 2 - 1));
+    field[0].input.id = 1;
+    choice[0].select.options = options[0..1];
+    state.retain(app);
+    for (state.entries) |entry| {
+        try t.expect(entry.id == 0 and entry.len == 0);
+        try t.expect(std.mem.find(u8, &entry.text, "secret") == null);
     }
 }

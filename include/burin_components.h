@@ -54,6 +54,51 @@ const char *burin_ui_font_family(const BurinElement *element);
 // Available excludes gaps and padding. A negative value means unconstrained.
 // Returns nonzero on success. No implicit shrinking below declared minima.
 int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available);
+// Optional incremental updates, for apps whose content changes while mounted.
+// Pass the revision this host holds, or zero to mount. The result lists the
+// patches that lead from there to the current tree and stores its revision.
+// Hosts that redraw from burin_ui_elements need none of this.
+//
+// Keep a flat copy of the records, with END, and apply the patches in order.
+// An index refers to that copy at the time its patch applies. A run is an
+// element with everything inside it, up to and including its END.
+//   INSERT     add a run of count records at index. Element and layout point
+//              to its first record and continue through the run. Index 0 is
+//              the whole tree: discard anything mounted before.
+//   REMOVE     drop the run of count records at index. Element is NULL.
+//   MOVE       take the run of count records out at from, then put it back at
+//              index, counted without the run. Keep its widgets.
+//   SET_TEXT   text of the record at index changed.
+//   SET_STATE  value changed. For a TEXTAREA this includes edits this host
+//              sent, so leave an editor alone when it already shows the value.
+//   SET_STYLE  style, font family or layout changed. On APP this includes
+//              burin_ui_max_width.
+// Element is the complete current record. IDs identify controls and nodes the
+// app named with ui.keyed. Other siblings match by role in order and report 0.
+// A new page path or a change of burin_ui_password replaces the element.
+// Refresh the command UI after applying patches if the app has commands.
+//
+// UI thread only. Valid until the next call to burin_ui_patches,
+// burin_ui_elements or burin_ui_reset. A zero count with a non-NULL result
+// means nothing changed. NULL means the tree is invalid or oversized: the
+// revision stays as passed, so keep the mounted widgets and try again after
+// the next wake. An unknown or superseded revision returns the whole tree.
+enum BurinPatchKind { BURIN_PATCH_INSERT = 1, BURIN_PATCH_REMOVE, BURIN_PATCH_MOVE, BURIN_PATCH_SET_TEXT, BURIN_PATCH_SET_STATE, BURIN_PATCH_SET_STYLE };
+typedef struct BurinPatch {
+    uint32_t kind, id, index, count, from;
+    const BurinElement *element;
+    const BurinLayout *layout;
+} BurinPatch;
+const BurinPatch *burin_ui_patches(uint64_t since, uint64_t *revision, uint32_t *count);
+// Differs from the held revision once the app reports new content. Edits and
+// activations need no poll: their results already say when to refresh.
+// Callable from any thread.
+uint64_t burin_ui_revision(void);
+// Called whenever the app reports new content, on the thread that reports it.
+// Only schedule a refresh on the UI thread. Do not wait for that thread, draw
+// or call burin_ui_set_wake from the callback. Pass NULL to stop. The previous
+// callback is not running and is never called again once this returns.
+void burin_ui_set_wake(void (*wake)(void *context), void *context);
 // Nonzero for secure text fields. Query before creating an editor.
 int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.

@@ -9,6 +9,17 @@ const command_host = @import("component_command_exports.zig").ProjectedHost(&sta
 comptime {
     command_host.expose(false);
 }
+/// The projected application: a mounted live view, or the linked `app`.
+fn source() *const ui.App {
+    return ui.runtime.current(&app, &state);
+}
+/// Fetch a live view's next tree. The linked `app` never changes.
+fn pull() *const ui.App {
+    const page = state.page;
+    const application = ui.runtime.next(&app, &state);
+    if (state.page != page) command_host.current.resize(application.*, &state, state.viewport_width);
+    return application;
+}
 var items: [2048]Element = undefined;
 // Keep the original BurinElement stride. A group can both occupy a track
 // and independently control the layout of its own children.
@@ -93,12 +104,16 @@ var routing = false;
 
 // The mounted buffers can lag behind native edits. Track the size of the
 // current model separately, until a page or visibility change needs a walk.
-const Fit = struct { page: usize, bytes: usize };
+// A live view's next tree invalidates it as well.
+const Fit = struct { page: usize, bytes: usize, generation: u64 };
 var projection_fit: ?Fit = null;
 
 fn fittedBytes() ?usize {
     const known = projection_fit orelse return null;
-    return if (known.page == state.page) known.bytes else null;
+    return if (known.page == state.page and known.generation == ui.runtime.currentGeneration()) known.bytes else null;
+}
+fn recordFit() void {
+    projection_fit = .{ .page = state.page, .bytes = pos, .generation = ui.runtime.currentGeneration() };
 }
 
 fn copy(parts: []const Text) ![*:0]const u8 {
@@ -124,9 +139,9 @@ fn emitStyled(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, 
     errdefer pos = start;
     const text = try copy(parts);
     const val = try copy(&.{value});
-    const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(app, style_role, style).family) |name| try copy(&.{name}) else null;
+    const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(source().*, style_role, style).family) |name| try copy(&.{name}) else null;
     if (!measuring) {
-        items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(app, style_role, style) };
+        items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(source().*, style_role, style) };
         layouts[used] = .{};
         font_families[used] = family;
     }
@@ -136,7 +151,7 @@ fn end() !void {
     try emit(.end, 0, "", "", .{});
 }
 fn link(l: ui.Link, style: ui.Style) !void {
-    try emit(.link, l.id, l.label, l.path, ui.linkOverrides(app, l, style));
+    try emit(.link, l.id, l.label, l.path, ui.linkOverrides(source().*, l, style));
 }
 fn walk(nodes: []const ui.Node) error{Capacity}!void {
     try walkTracks(nodes, &.{});
@@ -146,10 +161,12 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
         if (!initial.inViewport(state.viewport_width)) continue;
         const first = used;
         var n = initial;
+        var id: u32 = 0;
         var style: ui.Style = .{};
         var arrangement: ?ui.Layout = null;
         while (n == .styled) {
             if (arrangement == null) arrangement = n.styled.layout;
+            if (id == 0) id = n.styled.id;
             style = n.styled.style.overlay(style);
             n = n.styled.child.*;
         }
@@ -214,13 +231,15 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             inline .text, .title, .caption, .heading => |s, tag| try emit(@field(ui.Role, @tagName(tag)), 0, s, "", style),
         }
         if (wrap) try end();
+        // Validation admits IDs only where one record stands for the node.
+        if (id != 0 and used > first and !measuring) items[first].id = id;
         if (used > first and tracks.len != 0 and !measuring) layouts[first].setTrack(tracks[index]);
     }
 }
 fn build(application: ui.App) !void {
     try ui.validate(application);
     try project(application);
-    projection_fit = .{ .page = state.page, .bytes = pos };
+    recordFit();
 }
 fn project(application: ui.App) error{Capacity}!void {
     used = 0;
@@ -260,13 +279,13 @@ fn changed(nodes: []const ui.Node, old: ?f32, width: f32) bool {
 }
 
 export fn burin_ui_set_viewport_width(width: f32) c_int {
-    return setViewportWidth(app, width);
+    return setViewportWidth(source().*, width);
 }
 export fn burin_ui_viewport_width() f32 {
     return state.viewport_width orelse 0;
 }
 export fn burin_ui_max_width() u16 {
-    return maxWidth(app);
+    return maxWidth(source().*);
 }
 /// Zero means unlimited, whether the app omits the cap or sets it to zero.
 fn maxWidth(application: ui.App) u16 {
@@ -296,7 +315,7 @@ fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
     state.viewport_width = width;
     measuring = true;
     try project(application);
-    projection_fit = .{ .page = state.page, .bytes = pos };
+    recordFit();
 }
 /// Even same-page navigation clears the passwords it can reach, and IDs are
 /// unique, so every password measures empty: one on another page was cleared
@@ -313,7 +332,7 @@ fn routes(application: ui.App, page: usize, width: ?f32) error{Capacity}!void {
 }
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
-    build(app) catch {
+    build(pull().*) catch {
         used = 0;
         pos = 0;
         return null;
@@ -321,11 +340,51 @@ export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = @intCast(used);
     return &items;
 }
+const Kind = @import("component_diff.zig").Kind;
+const differ = @import("component_diff.zig").Diff(Element, Layout, items.len, strings.len);
+var passwords: std.StaticBitSet(items.len) = undefined;
+/// The revision of the tree the patching host holds, or zero for none.
+var patched: u64 = 0;
+export fn burin_ui_patches(since: u64, revision: *u64, count: *u32) ?[*]const differ.Patch {
+    revision.* = since;
+    count.* = 0;
+    // Content reported while this runs must leave the counter ahead.
+    const seen = ui.runtime.revision();
+    build(pull().*) catch {
+        used = 0;
+        pos = 0;
+        return null;
+    };
+    passwords = .empty;
+    for (items[0..used], 0..) |item, i| {
+        if (item.role == .textarea and state.isPassword(source().*, item.id)) passwords.set(i);
+    }
+    const tree: differ.Tree = .{
+        .elements = items[0..used],
+        .layouts = layouts[0..used],
+        .families = font_families[0..used],
+        .strings = strings[0..pos],
+        .max_width = maxWidth(source().*),
+        .passwords = &passwords,
+    };
+    const patches = if (since != 0 and since == patched) differ.update(tree) else differ.replace(tree);
+    differ.keep(tree);
+    patched = if (patches.len != 0 and seen == since) ui.runtime.advance(seen) else seen;
+    revision.* = patched;
+    count.* = @intCast(patches.len);
+    return patches.ptr;
+}
+export fn burin_ui_revision() u64 {
+    return ui.runtime.revision();
+}
+export fn burin_ui_set_wake(wake: ?ui.runtime.Wake, context: ?*anyopaque) void {
+    ui.runtime.setWake(wake, context);
+}
 export fn burin_ui_password(id: u32) c_int {
-    return @intFromBool(state.isPassword(app, id));
+    return @intFromBool(state.isPassword(source().*, id));
 }
 export fn burin_ui_edit(id: u32, data: ?[*]const u8, len: u32) c_int {
-    return edit(app, id, data, len);
+    return edit(source().*, id, data, len);
 }
 fn edit(application: ui.App, id: u32, data: ?[*]const u8, len: u32) c_int {
     if (len > ui.max_value_bytes or (data == null and len != 0)) return 0;
@@ -454,13 +513,13 @@ fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
     }
 }
 export fn burin_ui_submits_editor(submit_id: u32, editor_id: u32) c_int {
-    return @intFromBool(state.submitsEditor(app, submit_id, editor_id));
+    return @intFromBool(state.submitsEditor(source().*, submit_id, editor_id));
 }
 export fn burin_ui_activate(id: u32) c_int {
-    return activationResult(app, id);
+    return activationResult(source().*, id);
 }
 export fn burin_ui_activate_at_width(id: u32, width: f32) c_int {
-    return activationAt(app, id, width);
+    return activationAt(source().*, id, width);
 }
 fn activationResult(application: ui.App, id: u32) c_int {
     return activationAt(application, id, null);
@@ -491,6 +550,7 @@ export fn burin_ui_reset() void {
     command_host.reset();
     state = .{};
     projection_fit = null;
+    patched = 0;
     used = 0;
     pos = 0;
     font_families = @splat(null);
@@ -1596,4 +1656,451 @@ test "palette query names projected palette buttons by ID without side effects" 
     try t.expectEqual(1, q(example, 0, 0));
     try t.expectEqual(1, q(example, 13, 0));
     try t.expectEqual(0, q(example, 17, 4));
+}
+
+/// Applies patches the way a host does and checks the result record by record.
+const Mirror = struct {
+    arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+    elements: std.ArrayList(Element) = .empty,
+    layouts: std.ArrayList(Layout) = .empty,
+    revision: u64 = 0,
+    patches: []const differ.Patch = &.{},
+
+    fn deinit(self: *Mirror) void {
+        self.arena.deinit();
+    }
+    fn own(self: *Mirror, text: [*:0]const u8) ![*:0]const u8 {
+        return (try self.arena.allocator().dupeSentinel(u8, std.mem.span(text), 0)).ptr;
+    }
+    fn pull(self: *Mirror) !void {
+        const t = std.testing;
+        const a = self.arena.allocator();
+        var count: u32 = 0;
+        const list = burin_ui_patches(self.revision, &self.revision, &count) orelse return error.NoTree;
+        self.patches = list[0..count];
+        for (self.patches) |p| switch (p.kind) {
+            .insert => {
+                if (p.index == 0) {
+                    self.elements.clearRetainingCapacity();
+                    self.layouts.clearRetainingCapacity();
+                }
+                const run: [*]const Element = @ptrCast(p.element.?);
+                const specs: [*]const Layout = @ptrCast(p.layout.?);
+                try self.elements.insertSlice(a, p.index, run[0..p.count]);
+                try self.layouts.insertSlice(a, p.index, specs[0..p.count]);
+                for (self.elements.items[p.index..][0..p.count]) |*e| {
+                    e.text = try self.own(e.text);
+                    e.value = try self.own(e.value);
+                }
+            },
+            .remove => {
+                try t.expectEqual(null, p.element);
+                try t.expectEqual(p.id, self.elements.items[p.index].id);
+                self.elements.replaceRangeAssumeCapacity(p.index, p.count, &.{});
+                self.layouts.replaceRangeAssumeCapacity(p.index, p.count, &.{});
+            },
+            .move => {
+                try t.expectEqual(p.id, self.elements.items[p.from].id);
+                const run = try a.dupe(Element, self.elements.items[p.from..][0..p.count]);
+                const specs = try a.dupe(Layout, self.layouts.items[p.from..][0..p.count]);
+                self.elements.replaceRangeAssumeCapacity(p.from, p.count, &.{});
+                self.layouts.replaceRangeAssumeCapacity(p.from, p.count, &.{});
+                try self.elements.insertSlice(a, p.index, run);
+                try self.layouts.insertSlice(a, p.index, specs);
+            },
+            .set_text, .set_state, .set_style => {
+                const e = &self.elements.items[p.index];
+                try t.expectEqual(p.id, e.id);
+                try t.expectEqual(p.element.?.role, e.role);
+                switch (p.kind) {
+                    .set_text => e.text = try self.own(p.element.?.text),
+                    .set_state => e.value = try self.own(p.element.?.value),
+                    else => {
+                        e.style = p.element.?.style;
+                        self.layouts.items[p.index] = p.layout.?.*;
+                    },
+                }
+            },
+        };
+        try t.expectEqual(used, self.elements.items.len);
+        try t.expectEqualSlices(Layout, layouts[0..used], self.layouts.items);
+        for (items[0..used], self.elements.items) |want, have| {
+            try t.expect(want.role == have.role and want.id == have.id);
+            try t.expectEqual(want.style, have.style);
+            try t.expectEqualStrings(std.mem.span(want.text), std.mem.span(have.text));
+            try t.expectEqualStrings(std.mem.span(want.value), std.mem.span(have.value));
+        }
+    }
+    const Op = struct { Kind, u32 };
+    fn expect(self: *const Mirror, ops: []const Op) !void {
+        errdefer for (self.patches) |p| std.debug.print("{t} {d} at {d}\n", .{ p.kind, p.id, p.index });
+        try std.testing.expectEqual(ops.len, self.patches.len);
+        for (ops, self.patches) |op, p| try std.testing.expect(op[0] == p.kind and op[1] == p.id);
+    }
+};
+
+/// A live view over whatever application the test last assigned.
+const Live = struct {
+    var application: ui.App = undefined;
+    var calls: usize = 0;
+    /// Content can arrive while the host is projecting.
+    var racing = false;
+    fn view(_: ?*anyopaque) ui.App {
+        calls += 1;
+        if (racing) ui.runtime.invalidate();
+        return application;
+    }
+    fn mount(first: ui.App) void {
+        burin_ui_reset();
+        application = first;
+        racing = false;
+        ui.runtime.mountProvider(.{ .view = view });
+    }
+    fn unmount() void {
+        ui.runtime.mountProvider(null);
+        burin_ui_reset();
+    }
+};
+
+const composer: ui.Node = .{ .form = .{ .action = "/send", .children = &.{
+    .{ .textarea = .{ .id = 900, .name = "body", .label = "Message" } },
+    .{ .submit = .{ .id = 901, .name = "do", .label = "Send", .value = "send" } },
+} } };
+
+test "a live view replaces the linked app through every export and restores it" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer Live.unmount();
+    var count: u32 = 0;
+    _ = burin_ui_elements(&count) orelse return error.NoTree;
+    const linked_count = count;
+    const linked_bytes = try t.allocator.dupe(u8, strings[0..pos]);
+    defer t.allocator.free(linked_bytes);
+
+    var children = [_]ui.Node{ .{ .text = "first" }, composer, .{ .form = .{ .action = "/", .children = &.{
+        .{ .input = .{ .id = 5, .name = "pin", .label = "Pin", .kind = .password } },
+    } } } };
+    var pages = [_]ui.Page{.{ .path = "/", .title = "Live", .children = &children }};
+    Live.mount(.{ .name = "Live", .max_width = 640, .tokens = .{ .ink = 0x010203ff }, .pages = &pages, .commands = &.{
+        .{ .id = 1, .title = "Send it", .action = .{ .activate = 901 } },
+    } });
+    // Lookups before the first projection already use the live view.
+    try t.expectEqual(1, burin_ui_password(5));
+    try t.expectEqual(640, burin_ui_max_width());
+    try t.expectEqual(0, burin_ui_set_viewport_width(500));
+    try t.expectEqual(1, Live.calls);
+    const list = burin_ui_elements(&count) orelse return error.NoTree;
+    try t.expectEqualStrings("first", std.mem.span(list[2].text));
+    try t.expectEqual(0x010203ff, list[2].style.foreground);
+    try t.expectEqual(1, burin_ui_edit(900, "hi", 2));
+    try t.expectEqual(1, burin_ui_submits_editor(901, 900));
+    try t.expectEqual(1, command_host.current.event(source().*, &state, 1, 0, ""));
+    try t.expectEqualStrings("Send it", command_host.current.text(source().*, 2, 0));
+    try t.expectEqual(1, command_host.current.event(source().*, &state, 4, 0, ""));
+    try t.expectEqual(3, burin_ui_activate(901));
+    try t.expectEqualStrings("body=hi&do=send", std.mem.span(burin_ui_body()));
+
+    children[0] = .{ .text = "second, and longer" };
+    _ = burin_ui_elements(&count) orelse return error.NoTree;
+    try t.expectEqualStrings("second, and longer", std.mem.span(items[2].text));
+    try t.expectEqualStrings("hi", state.value(900));
+
+    Live.unmount();
+    _ = burin_ui_elements(&count) orelse return error.NoTree;
+    try t.expectEqual(linked_count, count);
+    try t.expectEqualStrings(linked_bytes, strings[0..pos]);
+}
+
+test "fifty streamed chunks only set the text of one bubble beside a focused composer" {
+    const t = std.testing;
+    defer Live.unmount();
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    var buffer: [2048]u8 = undefined;
+    var len: usize = 0;
+    var bubble: ui.Node = .{ .text = "" };
+    var group = [_]ui.Node{ui.keyed(12, &bubble)};
+    const transcript = [_]ui.Node{ ui.keyed(10, &.{ .card = &.{.{ .text = "Question" }} }), .{ .column = &group } };
+    const children = [_]ui.Node{ .{ .column = &transcript }, composer };
+    const pages = [_]ui.Page{.{ .path = "/", .title = "Chat", .children = &children }};
+    Live.mount(.{ .name = "Chat", .pages = &pages });
+    try mirror.pull();
+    try mirror.expect(&.{.{ .insert, 0 }});
+    try t.expectEqual(1, burin_ui_edit(900, "draft", 5));
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_state, 900 }});
+    for (0..50) |i| {
+        len += (try std.fmt.bufPrint(buffer[len..], "chunk {d} ", .{i})).len;
+        bubble = .{ .text = buffer[0..len] };
+        ui.runtime.invalidate();
+        try t.expect(burin_ui_revision() != mirror.revision);
+        try mirror.pull();
+        try mirror.expect(&.{.{ .set_text, 12 }});
+        try t.expectEqualStrings(buffer[0..len], std.mem.span(mirror.patches[0].element.?.text));
+        try t.expectEqual(burin_ui_revision(), mirror.revision);
+        try t.expectEqual(900, state.focus);
+        try t.expectEqualStrings("draft", state.value(900));
+    }
+    try mirror.pull();
+    try mirror.expect(&.{});
+}
+
+test "keyed siblings insert, remove and move with the fewest patches" {
+    defer Live.unmount();
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    const Row = struct {
+        fn list(comptime ids: []const u32) []const ui.Node {
+            return comptime blk: {
+                var out: [ids.len + 1]ui.Node = undefined;
+                for (ids, out[0..ids.len]) |id, *node| node.* = ui.keyed(id, &.{ .card = &.{.{ .text = "row" }} });
+                out[ids.len] = composer;
+                const done = out;
+                break :blk &done;
+            };
+        }
+    };
+    var pages = [_]ui.Page{.{ .path = "/", .title = "Rows", .children = Row.list(&.{ 1, 2, 3, 4 }) }};
+    Live.mount(.{ .name = "Rows", .pages = &pages });
+    try mirror.pull();
+    const Step = struct { []const ui.Node, []const Mirror.Op };
+    for ([_]Step{
+        .{ Row.list(&.{ 1, 2, 5, 3, 4 }), &.{.{ .insert, 5 }} },
+        .{ Row.list(&.{ 1, 5, 3, 4 }), &.{.{ .remove, 2 }} },
+        .{ Row.list(&.{ 5, 3, 4, 1 }), &.{.{ .move, 1 }} },
+        .{ Row.list(&.{ 1, 5, 3, 4 }), &.{.{ .move, 1 }} },
+        .{ Row.list(&.{ 4, 3, 5, 1 }), &.{ .{ .move, 4 }, .{ .move, 3 }, .{ .move, 5 } } },
+        .{ Row.list(&.{ 6, 5, 4, 1 }), &.{ .{ .remove, 3 }, .{ .insert, 6 }, .{ .move, 5 } } },
+        .{ Row.list(&.{}), &.{ .{ .remove, 6 }, .{ .remove, 5 }, .{ .remove, 4 }, .{ .remove, 1 } } },
+    }) |step| {
+        pages[0].children = step[0];
+        try mirror.pull();
+        try mirror.expect(step[1]);
+    }
+}
+
+test "style, layout, password and width limit changes stay on their own element" {
+    defer Live.unmount();
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    const text: ui.Node = .{ .text = "Label" };
+    const pane: ui.Node = .{ .column = &.{} };
+    var field: ui.Input = .{ .id = 3, .name = "key", .label = "Key" };
+    var inputs = [_]ui.Node{.{ .input = field }};
+    var children = [_]ui.Node{ ui.keyed(1, &text), ui.keyed(2, &pane), .{ .form = .{ .action = "/", .children = &inputs } } };
+    const pages = [_]ui.Page{.{ .path = "/", .title = "Page", .children = &children }};
+    Live.mount(.{ .name = "Test", .pages = &pages });
+    try mirror.pull();
+    children[0].styled.style = .{ .foreground = 0xff0000ff };
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_style, 1 }});
+    children[0].styled.style.font_family = "Serif";
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_style, 1 }});
+    try std.testing.expectEqualStrings("Serif", std.mem.span(burin_ui_font_family(mirror.patches[0].element).?));
+    children[1].styled.layout = .{ .scroll = true };
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_style, 2 }});
+    Live.application.max_width = 720;
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_style, 0 }});
+    try std.testing.expectEqual(ui.Role.app, mirror.patches[0].element.?.role);
+    field.kind = .password;
+    inputs[0] = .{ .input = field };
+    try mirror.pull();
+    try mirror.expect(&.{ .{ .remove, 3 }, .{ .insert, 3 } });
+}
+
+test "seeded trees converge exactly and move no more siblings than necessary" {
+    const t = std.testing;
+    defer Live.unmount();
+    var random_state = std.Random.DefaultPrng.init(0x6275_7269);
+    const random = random_state.random();
+    const texts = [_]Text{ "", "a", "bb", "a longer line" };
+    for (0..40) |_| {
+        var mirror: Mirror = .{};
+        defer mirror.deinit();
+        var leaves: [14][3]ui.Node = undefined;
+        var bodies: [14]ui.Node = undefined;
+        var children: [14]ui.Node = undefined;
+        var pages = [_]ui.Page{.{ .path = "/", .title = "Page", .children = &.{} }};
+        Live.mount(.{ .name = "Seeded", .pages = &pages });
+        var before: [14]u32 = undefined;
+        var before_len: usize = 0;
+        for (0..25) |step| {
+            // Even IDs are groups and odd ones text, so an ID keeps its role.
+            var ids: [20]u32 = undefined;
+            for (&ids, 1..) |*id, i| id.* = @intCast(i);
+            random.shuffle(u32, &ids);
+            const n = random.uintAtMost(usize, children.len);
+            if (step % 2 == 0) std.mem.sort(u32, ids[0..n], {}, std.sort.asc(u32));
+            for (ids[0..n], 0..) |id, i| {
+                for (&leaves[i]) |*leaf| leaf.* = if (random.boolean()) .{ .text = texts[random.uintLessThan(usize, 4)] } else .{ .column = &.{.{ .caption = "c" }} };
+                bodies[i] = if (id % 2 == 0) .{ .card = leaves[i][0..random.uintAtMost(usize, 3)] } else .{ .text = texts[random.uintLessThan(usize, 4)] };
+                children[i] = ui.keyed(id, &bodies[i]);
+            }
+            pages[0].children = children[0..n];
+            try mirror.pull();
+            if (step != 0) {
+                var counts = std.enums.EnumArray(Kind, usize).initFill(0);
+                for (mirror.patches) |p| if (p.id != 0) {
+                    counts.getPtr(p.kind).* += 1;
+                };
+                var shared: usize = 0;
+                var longest: usize = 0;
+                var runs: [14]usize = @splat(0);
+                for (ids[0..n], 0..) |id, i| {
+                    const old = std.mem.findScalar(u32, before[0..before_len], id) orelse continue;
+                    shared += 1;
+                    runs[i] = 1;
+                    for (ids[0..i], runs[0..i]) |prior, run| {
+                        const prior_old = std.mem.findScalar(u32, before[0..before_len], prior) orelse continue;
+                        if (prior_old < old) runs[i] = @max(runs[i], run + 1);
+                    }
+                    longest = @max(longest, runs[i]);
+                }
+                try t.expectEqual(before_len - shared, counts.get(.remove));
+                try t.expectEqual(n - shared, counts.get(.insert));
+                try t.expectEqual(shared - longest, counts.get(.move));
+            }
+            before = ids[0..14].*;
+            before_len = n;
+        }
+    }
+}
+
+test "an invalid or oversized view keeps the draft, page and held revision" {
+    const t = std.testing;
+    defer Live.unmount();
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    const good = [_]ui.Page{
+        .{ .path = "/", .title = "Home", .children = &.{.{ .link = .{ .id = 1, .label = "Chat", .path = "/chat" } }} },
+        .{ .path = "/chat", .title = "Chat", .children = &.{composer} },
+    };
+    Live.mount(.{ .name = "Test", .pages = &good });
+    try mirror.pull();
+    try t.expectEqual(1, burin_ui_activate(1));
+    try t.expectEqual(1, burin_ui_edit(900, "draft", 5));
+    try mirror.pull();
+    // The page is new, so its widgets are too.
+    try mirror.expect(&.{ .{ .remove, 0 }, .{ .insert, 0 } });
+    const held = mirror.revision;
+    const Crowd = struct {
+        var nodes: [items.len]ui.Node = @splat(.{ .text = "x" });
+    };
+    const full = [_]ui.Page{ good[0], .{ .path = "/chat", .title = "Chat", .children = &.{ composer, .{ .column = &Crowd.nodes } } } };
+    const duplicate = [_]ui.Page{ good[0], .{ .path = "/chat", .title = "Chat", .children = &.{ composer, composer } } };
+    for ([_][]const ui.Page{ &duplicate, &full }) |pages| {
+        Live.application.pages = pages;
+        var count: u32 = 7;
+        var revision: u64 = 0;
+        try t.expectEqual(null, burin_ui_patches(held, &revision, &count));
+        try t.expect(revision == held and count == 0);
+        if (pages.ptr == &duplicate) try t.expectEqual(0, burin_ui_edit(900, "lost", 4));
+        try t.expectEqualStrings("draft", state.value(900));
+        Live.application.pages = &good;
+        try mirror.pull();
+        try mirror.expect(&.{});
+        try t.expectEqual(1, state.page);
+    }
+    // A host that lost its place gets the whole tree and can go on from there.
+    mirror.revision = 1;
+    try mirror.pull();
+    try mirror.expect(&.{.{ .insert, 0 }});
+    burin_ui_reset();
+    try mirror.pull();
+    try mirror.expect(&.{.{ .insert, 0 }});
+    try t.expect(mirror.revision != 0);
+}
+
+test "a live view keeps its open page by path as pages come and go" {
+    const t = std.testing;
+    defer Live.unmount();
+    const home: ui.Page = .{ .path = "/", .title = "Home", .children = &.{.{ .link = .{ .id = 1, .label = "Chat", .path = "/chat" } }} };
+    const chat: ui.Page = .{ .path = "/chat", .title = "Chat", .children = &.{composer} };
+    const other: ui.Page = .{ .path = "/new", .title = "New", .children = &.{} };
+    Live.mount(.{ .name = "Test", .pages = &.{ home, chat } });
+    var count: u32 = 0;
+    _ = burin_ui_elements(&count);
+    try t.expectEqual(1, burin_ui_activate(1));
+    try t.expectEqual(1, burin_ui_edit(900, "draft", 5));
+    Live.application.pages = &.{ other, home, chat };
+    _ = burin_ui_elements(&count);
+    try t.expectEqual(2, state.page);
+    try t.expectEqualStrings("Chat", std.mem.span(items[1].text));
+    try t.expectEqual(900, state.focus);
+    Live.application.pages = &.{other};
+    // Until the host projects again, its controls act on what it shows.
+    try t.expectEqual(3, burin_ui_activate(901));
+    _ = burin_ui_elements(&count);
+    try t.expectEqualStrings("New", std.mem.span(items[1].text));
+    try t.expect(state.page == 0 and state.focus == 0 and state.edited(900) == null);
+}
+
+test "patches also serve the linked app without a live view" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    try mirror.pull();
+    try mirror.pull();
+    try mirror.expect(&.{});
+    try t.expectEqual(1, burin_ui_edit(4, "hello", 5));
+    // A full projection in between does not disturb the patching host.
+    var count: u32 = 0;
+    _ = burin_ui_elements(&count);
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_state, 4 }});
+    try mirror.pull();
+    try mirror.expect(&.{});
+}
+
+test "wake and revision announce content, including any that arrives mid-pull" {
+    const t = std.testing;
+    defer Live.unmount();
+    defer burin_ui_set_wake(null, null);
+    const Host = struct {
+        fn wake(context: ?*anyopaque) callconv(.c) void {
+            const count: *u32 = @ptrCast(@alignCast(context.?));
+            // Callbacks never overlap, so a plain counter is safe here.
+            if (burin_ui_revision() != 0) count.* += 1;
+        }
+        fn report() void {
+            for (0..500) |_| ui.runtime.invalidate();
+        }
+    };
+    var wakes: u32 = 0;
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    Live.mount(.{ .name = "Test", .pages = &.{.{ .path = "/", .title = "One", .children = &.{} }} });
+    try mirror.pull();
+    burin_ui_set_wake(Host.wake, &wakes);
+    try t.expectEqual(0, wakes);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try .spawn(.{}, Host.report, .{});
+    for (threads) |thread| thread.join();
+    try t.expectEqual(2000, wakes);
+    try mirror.pull();
+    try mirror.expect(&.{});
+    try t.expectEqual(burin_ui_revision(), mirror.revision);
+
+    // Changed without a report: the pull itself names a new revision.
+    Live.application.name = "Two";
+    const held = mirror.revision;
+    try mirror.pull();
+    try mirror.expect(&.{.{ .set_text, 0 }});
+    try t.expect(mirror.revision > held and burin_ui_revision() == mirror.revision);
+    for ([_]Text{ "Three", "Three" }) |name| {
+        Live.racing = true;
+        Live.application.name = name;
+        try mirror.pull();
+        try t.expect(burin_ui_revision() > mirror.revision);
+    }
+    Live.racing = false;
+    burin_ui_set_wake(null, null);
+    wakes = 0;
+    ui.runtime.invalidate();
+    try t.expectEqual(0, wakes);
 }

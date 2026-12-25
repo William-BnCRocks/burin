@@ -605,6 +605,12 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ b.createModule(.{ .root_source_file = b.path("src/components.zig"), .target = b.graph.host, .optimize = optimize }), componentModule(b, b.path("examples/navigation.zig"), "src/component_abi.zig", b.graph.host, optimize) }) |m| {
         tests_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
+    const live_library = b.addLibrary(.{ .name = "live-components", .linkage = .static, .root_module = componentModule(b, b.path("tests/components_runtime.zig"), "src/component_abi.zig", b.graph.host, optimize) });
+    const live_components = b.addExecutable(.{ .name = "live-components-test", .root_module = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true }) });
+    live_components.root_module.addIncludePath(b.path("include"));
+    live_components.root_module.addCSourceFile(.{ .file = b.path("tests/components_runtime.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    live_components.root_module.linkLibrary(live_library);
+    tests_ui.dependOn(&b.addRunArtifact(live_components).step);
 
     const html_preview_gen = b.addExecutable(.{
         .name = "burin-html-preview-gen",

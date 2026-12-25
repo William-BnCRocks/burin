@@ -97,6 +97,25 @@ with the actual usable width, because a page that refuses a resize can link to o
 A -3 result leaves the current page intact. `burin_ui_activate(id)` uses the accepted width, so existing hosts
 still work. The supplied native hosts handle these steps for apps.
 
+### Live native views
+
+An app whose content changes while it runs mounts a provider. Export `app` as usual for the first view, then call:
+
+```zig
+ui.runtime.mountProvider(.{ .context = model, .view = Model.view }); // UI thread
+ui.runtime.invalidate(); // any thread, after new content arrives
+```
+
+`view` returns a complete `ui.App`, built from storage that stays unchanged until the next call. Pages keep their place by path
+and fields keep their edits by ID. A field that leaves the app drops its edit. Mount null to return to `app`.
+
+Name messages, rows and groups that come and go with `ui.keyed(id, &node)`. IDs share one space with controls.
+Custom hosts can then call [burin_ui_patches](../include/burin_components.h) and change only the affected widgets, so
+text streaming into a bubble never rebuilds the focused composer. Give a group around an editor an ID too when unnamed
+siblings of the same kind can appear before it. `burin_ui_set_wake` tells the host when to pull.
+Hosts that redraw from `burin_ui_elements` show the same live view. See the [complete example](../tests/components_runtime.zig)
+and its [C host](../tests/components_runtime.c), run by `zig build test-components`.
+
 ## HTML responses
 
 | Source | Label | Command |
