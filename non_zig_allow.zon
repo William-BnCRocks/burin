@@ -85,6 +85,7 @@
         .{ .path = "shaders/mesh/surface_vertex.es300.glsl", .reason = "Generated WebGL2 mesh shader, written by src/mesh/shader.zig" },
         .{ .path = "shaders/uber.metal", .reason = "Generated Metal shader, written by src/shader_gen.zig" },
         .{ .path = "shaders/uber.wgsl", .reason = "Generated WGSL shader, written by src/shader_gen.zig" },
+        .{ .path = "src/audio.js", .category = .platform_shim, .reason = "Browser playback, LUFS loudness matching, and hotkey runtime for Audio and AudioDeck nodes" },
         .{ .path = "src/components.css", .category = .platform_shim, .reason = "Browser styles embedded in generated component pages" },
         .{ .path = "src/etch_preview.css", .category = .platform_shim, .reason = "Browser styles for the Etch preview page" },
         .{ .path = "src/etch_preview.js", .category = .platform_shim, .reason = "Browser adapter for the Etch preview Wasm" },

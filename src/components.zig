@@ -95,6 +95,52 @@ pub const Image = struct {
     }
 };
 pub const Figure = struct { image: Image, caption: Text = "" };
+/// Same-origin or HTTPS audio track with optional group synchronization and loudness metadata.
+/// Loudness values are integer tenths of a LUFS/dBFS unit (e.g. -140 means -14.0 LUFS).
+pub const Audio = struct {
+    src: Text,
+    label: Text,
+    group: Text = "",
+    hotkey: ?u8 = null,
+    lufs_tenth: ?i16 = null,
+    peak_dbfs_tenth: ?i16 = null,
+    target_lufs_tenth: ?i16 = null,
+    caption: Text = "",
+
+    fn check(self: Audio) !void {
+        try name(self.label);
+        try checkText(self.caption);
+        if (self.src.len == 0 or self.src[self.src.len - 1] == '/') return error.InvalidPath;
+        if (std.mem.startsWith(u8, self.src, "https://")) {
+            if (self.src.len == "https://".len) return error.InvalidPath;
+            try checkText(self.src);
+            for (self.src) |ch| if (ch <= 0x20 or ch == 0x7f) return error.InvalidPath;
+        } else {
+            try audioAssetPath(self.src);
+        }
+        if (self.group.len != 0) try validateFragment(self.group);
+        if (self.hotkey) |hk| {
+            if (!std.ascii.isAlphanumeric(hk)) return error.InvalidAudioMetadata;
+        }
+        if (self.lufs_tenth) |v| if (v < -1200 or v > 0) return error.InvalidAudioMetadata;
+        if (self.peak_dbfs_tenth) |v| if (v < -1200 or v > 120) return error.InvalidAudioMetadata;
+        if (self.target_lufs_tenth) |v| if (v < -1200 or v > 0) return error.InvalidAudioMetadata;
+    }
+};
+/// Synchronized control bar for a named group of Audio nodes sharing `group`.
+pub const AudioDeck = struct {
+    group: Text,
+    label: Text = "Audio comparison",
+    target_lufs_tenth: ?i16 = -140,
+    loudness_match: bool = true,
+    hotkeys: bool = true,
+
+    fn check(self: AudioDeck) !void {
+        try validateFragment(self.group);
+        try name(self.label);
+        if (self.target_lufs_tenth) |v| if (v < -1200 or v > 0) return error.InvalidAudioMetadata;
+    }
+};
 /// Ordinary push control that opens the command palette. Place and style it
 /// anywhere, any number of times. Requires App.commands and cannot itself be
 /// a command target. Apps without one keep keyboard access to the palette.
@@ -185,6 +231,8 @@ pub const Node = union(enum) {
     hidden: Hidden,
     image: Image,
     figure: Figure,
+    audio: Audio,
+    audio_deck: AudioDeck,
     palette_button: PaletteButton,
     embed: Embed,
     action: Action,
@@ -572,7 +620,8 @@ pub fn nodeRole(node: Node) Role {
     return switch (node) {
         .styled, .hidden => unreachable,
         .badge => .caption,
-        .divider, .image, .figure => .text,
+        .divider, .image, .figure, .audio => .text,
+        .audio_deck => .card,
         .palette_button, .action => .submit,
         .list, .fragment, .embed => .column,
         .list_row => .row,
@@ -637,6 +686,29 @@ pub fn local(path: Text) !void {
 fn assetPath(path: Text) !void {
     if (std.mem.find(u8, path, "//") != null) return error.InvalidPath;
     for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_./", ch) == null) return error.InvalidPath;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
+}
+fn isHexDigit(ch: u8) bool {
+    return std.ascii.isHex(ch);
+}
+fn hexVal(ch: u8) u8 {
+    return if (ch >= '0' and ch <= '9') ch - '0' else std.ascii.toLower(ch) - 'a' + 10;
+}
+fn audioAssetPath(path: Text) !void {
+    if (std.mem.find(u8, path, "//") != null) return error.InvalidPath;
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        const ch = path[i];
+        if (ch == '%') {
+            if (i + 2 >= path.len or !isHexDigit(path[i + 1]) or !isHexDigit(path[i + 2])) return error.InvalidPath;
+            const decoded = (hexVal(path[i + 1]) << 4) | hexVal(path[i + 2]);
+            if (decoded == 0 or decoded == '/' or decoded == '\\' or decoded == '.') return error.InvalidPath;
+            i += 2;
+            continue;
+        }
+        if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_./", ch) == null) return error.InvalidPath;
+    }
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
 }
@@ -882,7 +954,7 @@ const Check = struct {
                 inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button, .embed, .action => |c| {
                     if (!self.ids.add(c.id)) return error.InvalidId;
                 },
-                .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure => {},
+                .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure, .audio, .audio_deck => {},
             }
         }
     }
@@ -923,6 +995,8 @@ const Check = struct {
                 try fig.image.check();
                 try checkText(fig.caption);
             },
+            .audio => |aud| try aud.check(),
+            .audio_deck => |deck| try deck.check(),
             .fragment => |f| {
                 try validateFragment(f.id);
                 var body = scope;
@@ -2537,4 +2611,50 @@ test "link queries are encoded, bounded and reach activation" {
     const long: [max_target_bytes - 1]u8 = @splat('x');
     try validate(surfacePage(&.{.{ .link = .{ .id = 1, .label = "Page", .path = "/", .query = long[1..] } }}));
     try t.expectError(error.QueryTooLong, validate(surfacePage(&.{.{ .link = .{ .id = 1, .label = "Page", .path = "/", .query = &long } }})));
+}
+
+test "audio and audio_deck nodes validate asset paths, groups, hotkeys, and loudness bounds" {
+    const t = std.testing;
+    const ok: App = .{
+        .name = "Audio",
+        .pages = &.{.{
+            .path = "/",
+            .title = "Listen",
+            .children = &.{
+                .{ .audio_deck = .{ .group = "compare", .label = "Track compare", .target_lufs_tenth = -140 } },
+                .{ .audio = .{ .src = "/api/v1/assets/take%201.wav", .label = "Take A", .group = "compare", .hotkey = 'A', .lufs_tenth = -142, .peak_dbfs_tenth = -12, .target_lufs_tenth = -140, .caption = "Warm room" } },
+                .{ .audio = .{ .src = "https://media.example.org/take-b.mp3", .label = "Take B", .group = "compare", .hotkey = '2', .lufs_tenth = -160, .peak_dbfs_tenth = 0 } },
+            },
+        }},
+    };
+    try validate(ok);
+    try t.expectEqual(Role.text, nodeRole(.{ .audio = .{ .src = "/a.wav", .label = "A" } }));
+    try t.expectEqual(Role.card, nodeRole(.{ .audio_deck = .{ .group = "compare" } }));
+
+    for ([_]Text{ "", "/a/", "//evil.example/a.wav", "javascript:alert(1)", "/../a.wav", "/a/%2e%2e/b.wav", "/a/%2fb.wav", "/a/%5cb.wav", "/a/%00.wav", "https://", "https://bad host/a.wav" }) |bad_src| {
+        const bad: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+            .{ .audio = .{ .src = bad_src, .label = "A" } },
+        } }} };
+        try t.expectError(error.InvalidPath, validate(bad));
+    }
+    const bad_hotkey: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio = .{ .src = "/a.wav", .label = "A", .hotkey = '!' } },
+    } }} };
+    try t.expectError(error.InvalidAudioMetadata, validate(bad_hotkey));
+    const bad_lufs: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio = .{ .src = "/a.wav", .label = "A", .lufs_tenth = 10 } },
+    } }} };
+    try t.expectError(error.InvalidAudioMetadata, validate(bad_lufs));
+    const bad_peak: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio = .{ .src = "/a.wav", .label = "A", .peak_dbfs_tenth = 121 } },
+    } }} };
+    try t.expectError(error.InvalidAudioMetadata, validate(bad_peak));
+    const bad_deck: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio_deck = .{ .group = "" } },
+    } }} };
+    try t.expectError(error.EmptyName, validate(bad_deck));
+    const bad_deck_lufs: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio_deck = .{ .group = "compare", .target_lufs_tenth = -1201 } },
+    } }} };
+    try t.expectError(error.InvalidAudioMetadata, validate(bad_deck_lufs));
 }

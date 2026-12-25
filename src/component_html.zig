@@ -24,6 +24,7 @@ pub const DocumentOptions = struct {
     navigation: bool = false,
     session: bool = false,
     fragments: bool = false,
+    audio: bool = false,
     /// For session or command navigation, hash the exact served _burin/views.wasm bytes.
     /// Omitting the digest keeps the static HTML fallback and disables client activation.
     wasm_sha256: ?[32]u8 = null,
@@ -52,6 +53,7 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         .navigation = options.navigation,
         .fragments = options.fragments,
         .surface = surface,
+        .audio = options.audio,
         .stylesheet = if (shared) shared_styles else null,
     };
     try doc.openHead(out);
@@ -186,6 +188,8 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 }
                 try out.writeAll("</figure>");
             },
+            .audio => |aud| try audioNode(out, item, aud),
+            .audio_deck => |deck| try audioDeckNode(out, item, deck),
             .caption => |s| try element(out, item, "small", s),
             .card => |items| {
                 try out.writeAll("<article");
@@ -443,6 +447,100 @@ fn media(out: *Writer, item: Item, img: ui.Image) !void {
         try attribute(out, "alt", img.alt);
         try out.writeAll(">");
     }
+}
+
+fn formatTenths(out: *Writer, value: i16) !void {
+    if (value < 0) try out.writeByte('-');
+    const mag: u16 = @abs(value);
+    try out.print("{d}.{d}", .{ mag / 10, mag % 10 });
+}
+
+fn audioNode(out: *Writer, item: Item, aud: ui.Audio) !void {
+    try out.writeAll("<figure data-burin-audio");
+    try item.attributeStyle(out);
+    if (aud.group.len != 0) try attribute(out, "data-burin-audio-group", aud.group);
+    if (aud.hotkey) |hk| {
+        const hk_buf = [1]u8{hk};
+        try attribute(out, "data-burin-audio-hotkey", &hk_buf);
+    }
+    if (aud.lufs_tenth) |v| {
+        try out.writeAll(" data-burin-audio-lufs=\"");
+        try formatTenths(out, v);
+        try out.writeAll("\"");
+    }
+    if (aud.peak_dbfs_tenth) |v| {
+        try out.writeAll(" data-burin-audio-peak=\"");
+        try formatTenths(out, v);
+        try out.writeAll("\"");
+    }
+    if (aud.target_lufs_tenth) |v| {
+        try out.writeAll(" data-burin-audio-target=\"");
+        try formatTenths(out, v);
+        try out.writeAll("\"");
+    }
+    try attribute(out, "data-burin-audio-label", aud.label);
+    try out.writeAll("><div data-burin-audio-track-head>");
+    if (aud.group.len != 0) {
+        try out.writeAll("<button type=\"button\" data-burin-audio-select aria-pressed=\"false\">");
+        try escape(out, aud.label);
+        if (aud.hotkey) |hk| {
+            const hk_buf = [1]u8{hk};
+            try out.writeAll(" [");
+            try escape(out, &hk_buf);
+            try out.writeAll("]");
+        }
+        try out.writeAll("</button>");
+    } else {
+        try out.writeAll("<small>");
+        try escape(out, aud.label);
+        try out.writeAll("</small>");
+    }
+    if (aud.lufs_tenth != null or aud.peak_dbfs_tenth != null) {
+        try out.writeAll("<small data-burin-audio-metrics>");
+        if (aud.lufs_tenth) |v| {
+            try formatTenths(out, v);
+            try out.writeAll(" LUFS");
+        }
+        if (aud.lufs_tenth != null and aud.peak_dbfs_tenth != null) try out.writeAll(" \xC2\xB7 ");
+        if (aud.peak_dbfs_tenth) |v| {
+            try formatTenths(out, v);
+            try out.writeAll(" dBFS");
+        }
+        try out.writeAll("</small>");
+    }
+    if (aud.group.len != 0) try out.writeAll("<small data-burin-audio-gain></small>");
+    try out.writeAll("</div><audio controls preload=\"metadata\"");
+    try attribute(out, "src", aud.src);
+    try out.writeAll("></audio>");
+    if (aud.caption.len != 0) {
+        try out.writeAll("<figcaption>");
+        try escape(out, aud.caption);
+        try out.writeAll("</figcaption>");
+    }
+    try out.writeAll("</figure>");
+}
+
+fn audioDeckNode(out: *Writer, item: Item, deck: ui.AudioDeck) !void {
+    try out.writeAll("<section data-burin-audio-deck");
+    try item.attributeStyle(out);
+    try attribute(out, "data-burin-audio-group", deck.group);
+    try out.writeAll(if (deck.loudness_match) " data-burin-audio-match=\"on\"" else " data-burin-audio-match=\"off\"");
+    try out.writeAll(if (deck.hotkeys) " data-burin-audio-hotkeys=\"on\"" else " data-burin-audio-hotkeys=\"off\"");
+    if (deck.target_lufs_tenth) |v| {
+        try out.writeAll(" data-burin-audio-target=\"");
+        try formatTenths(out, v);
+        try out.writeAll("\"");
+    }
+    try out.writeAll("><div data-burin-audio-head><strong>");
+    try escape(out, deck.label);
+    try out.writeAll("</strong><small data-burin-audio-status>Ready</small></div>");
+    try out.writeAll("<div data-burin-audio-controls><button type=\"button\" data-burin-audio-toggle aria-pressed=\"false\">Play</button><button type=\"button\" data-burin-audio-restart>Restart</button><button type=\"button\" data-burin-audio-match-toggle aria-pressed=\"");
+    try out.writeAll(if (deck.loudness_match) "true\">LUFS Match: ON" else "false\">LUFS Match: OFF");
+    try out.writeAll("</button><span data-burin-audio-tabs role=\"group\" aria-label=\"Tracks\"></span></div>");
+    if (deck.hotkeys) {
+        try out.writeAll("<small data-burin-audio-legend>Hotkeys: 1-9 / A-Z switch \xC2\xB7 Space play/pause \xC2\xB7 L LUFS match \xC2\xB7 R restart</small>");
+    }
+    try out.writeAll("</section>");
 }
 
 fn element(out: *Writer, item: Item, comptime tag: Text, value: Text) !void {
@@ -2038,4 +2136,44 @@ test "documents link a custom stylesheet or embed exactly the served one" {
     for ([_]Text{ "", "styles.css", "//cdn.example/a.css", "/a/../b.css", "/a.css\"><script>" }) |path|
         try t.expectError(error.InvalidPath, documentWithOptions(surface_app, &state, &out, .{ .styles = .{ .linked = path } }));
     try t.expectEqual(0, out.buffered().len);
+}
+
+test "audio and audio_deck emit escaped semantic markup and load audio script only when enabled" {
+    const app: ui.App = .{
+        .name = "Listen",
+        .pages = &.{.{
+            .path = "/",
+            .title = "Audio compare",
+            .children = &.{
+                .{ .audio_deck = .{ .group = "ab", .label = "A/B <Deck>", .target_lufs_tenth = -140, .loudness_match = true, .hotkeys = true } },
+                .{ .audio = .{ .src = "/media/take%20a.wav", .label = "Take <A>", .group = "ab", .hotkey = 'A', .lufs_tenth = -5, .peak_dbfs_tenth = 12, .target_lufs_tenth = -140, .caption = "Note & \"detail\"" } },
+                .{ .audio = .{ .src = "/media/solo.wav", .label = "Solo", .lufs_tenth = 0 } },
+            },
+        }},
+    };
+    var state: ui.State = .{};
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try documentWithOptions(app, &state, &out, .{ .fragments = true, .audio = true });
+    const markup = out.buffered();
+    for ([_]Text{
+        "<script defer src=\"/_burin/audio-v1.js\"></script>",
+        "<section data-burin-audio-deck data-burin-audio-group=\"ab\" data-burin-audio-match=\"on\" data-burin-audio-hotkeys=\"on\" data-burin-audio-target=\"-14.0\">",
+        "<strong>A/B &lt;Deck&gt;</strong>",
+        "<button type=\"button\" data-burin-audio-toggle aria-pressed=\"false\">Play</button>",
+        "<button type=\"button\" data-burin-audio-match-toggle aria-pressed=\"true\">LUFS Match: ON</button>",
+        "data-burin-audio-lufs=\"-0.5\"",
+        "data-burin-audio-peak=\"1.2\"",
+        "data-burin-audio-hotkey=\"A\"",
+        "Take &lt;A&gt; [A]</button>",
+        "<small data-burin-audio-metrics>-0.5 LUFS \xC2\xB7 1.2 dBFS</small>",
+        "<audio controls preload=\"metadata\" src=\"/media/take%20a.wav\"></audio>",
+        "<figcaption>Note &amp; &quot;detail&quot;</figcaption>",
+        "<small>Solo</small><small data-burin-audio-metrics>0.0 LUFS</small>",
+    }) |part| {
+        try std.testing.expect(std.mem.find(u8, markup, part) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, markup, " style=") == null);
+    try std.testing.expect(std.mem.find(u8, markup, "<script>") == null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, markup, "class=\"audio"));
 }

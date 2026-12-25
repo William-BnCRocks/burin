@@ -167,6 +167,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "replacement_mobile_engine.zig")) return "sh tests/mobile_interpreter.sh";
         if (std.mem.eql(u8, name, "replacement_native_engine.zig")) return "zig build test-replacement-native";
         if (std.mem.eql(u8, name, "replacement_wasm.zig")) return "zig build test-replacement";
+        if (std.mem.eql(u8, name, "audio.js")) return "zig build test-browser-audio -Dbrowser=true";
         if (std.mem.eql(u8, name, "fragments.js")) return "zig build test-browser-fragments";
         if (std.mem.eql(u8, name, "navigation.js")) return "zig build navigation";
         if (std.mem.eql(u8, name, "surface.js") or std.mem.eql(u8, name, "surface.css")) return "zig build test-browser-surface";

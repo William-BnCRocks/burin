@@ -420,6 +420,11 @@ const Frame = struct {
                     0;
                 return @max(pad + img_w, cap_w);
             },
+            .audio => |aud| {
+                const cap_w: f32 = if (aud.caption.len != 0) self.preferred(.{ .caption = aud.caption }) else 0;
+                return @max(pad + self.b.atlas.measureTextStyled(aud.label, self.textStyle(r, role, style)), cap_w);
+            },
+            .audio_deck => |deck| deck.label,
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled, .embed, .action => unreachable,
         };
@@ -667,6 +672,29 @@ const Frame = struct {
         switch (node) {
             .image => |img| return self.media(.{ .image = img }, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
             .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
+            .audio => |aud| {
+                const s = ui.resolve(self.app, role, overrides);
+                const bounds = try self.box();
+                const pad = padding(s, w);
+                const inner = w - 2 * pad;
+                if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
+                const text_h = try self.paragraph(aud.label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment);
+                bounds.text_height = text_h;
+                bounds.height = @max(dp(s.min_height), 2 * pad + text_h);
+                const caption: f32 = if (aud.caption.len != 0) try self.render(.{ .caption = aud.caption }, x, y + bounds.height, w) else 0;
+                return bounds.height + caption;
+            },
+            .audio_deck => |deck| {
+                const s = ui.resolve(self.app, role, overrides);
+                const bounds = try self.box();
+                const pad = padding(s, w);
+                const inner = w - 2 * pad;
+                if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
+                const text_h = try self.paragraph(deck.label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment);
+                bounds.text_height = text_h;
+                bounds.height = @max(dp(s.min_height), 2 * pad + text_h);
+                return bounds.height;
+            },
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
             .disclosure => |d| {
