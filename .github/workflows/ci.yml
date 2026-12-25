@@ -70,6 +70,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Check source boundaries and the reviewed non-Zig list
+        run: zig build audit-boundaries -j2 --summary all
       - name: Check the demo index and local example links
         run: python3 tests/demo_index.py
       - name: Verify private simulator timeouts and cleanup with simulated failures
