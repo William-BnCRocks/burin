@@ -34,6 +34,8 @@ pub const app: ui.App = .{
         .{ .path = "/", .title = "Regions", .children = &.{layout} },
         .{ .path = "/detail.html", .title = "Detail", .children = &.{
             ui.arrange(.{ .scroll = true, .scroll_id = 61, .height = .{ .fixed = 210 } }, .{ .column = &stack }),
+            .{ .link = .{ .id = 2, .label = "All regions", .path = "/" } },
+            .{ .link = .{ .id = 3, .label = "More regions", .path = "/", .query = "page=2" } },
         } },
     },
 };
