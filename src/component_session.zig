@@ -255,7 +255,8 @@ fn sameControl(a: ui.Node, b: ui.Node) bool {
     if (Signature.from(a)) |sig| return sig.matchesNode(b);
     return switch (a) {
         .submit => |f| equal(f.name, b.submit.name) and equal(f.value, b.submit.value),
-        .link => |l| equal(l.path, b.link.path),
+        .link => |l| equal(l.path, b.link.path) and equal(l.query, b.link.query),
+        .embed => |e| equal(e.src, b.embed.src),
         .palette_button => true,
         else => false,
     };

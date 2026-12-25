@@ -206,8 +206,9 @@
         document.title = title;
         if (!sheet) {
             sheet = document.createElement("style");
-            const link = Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
-                .find(el => el.href === new URL("_burin/components.css", root).href);
+            const link = document.querySelector("head > [data-burin-styles]") ||
+                Array.from(document.querySelectorAll('link[rel="stylesheet"]'))
+                    .find(el => el.href === new URL("_burin/components.css", root).href);
             if (link) link.replaceWith(sheet);
             else document.head.append(sheet);
         }

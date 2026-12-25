@@ -4,7 +4,22 @@ const ui = @import("components.zig");
 const Writer = std.Io.Writer;
 const Text = []const u8;
 
+/// Where a document gets the output of `stylesheet`. Selectors count the
+/// nodes of one app, so a server that builds a different app per page needs
+/// a path per app, or `.embedded`.
+pub const Styles = union(enum) {
+    /// Root-relative path that serves this app's stylesheet.
+    linked: Text,
+    /// Writes the stylesheet into the document. Needs a content security
+    /// policy that allows inline styles.
+    embedded,
+};
+
+const shared_styles = "/_burin/components.css";
+
 /// Script-free by default. Enable only when serving the Burin navigation and Wasm assets.
+/// A page with an embed or an action always links its own small host script.
+/// Serve that through `html.navigationAsset`. Other pages never mention it.
 pub const DocumentOptions = struct {
     navigation: bool = false,
     session: bool = false,
@@ -12,6 +27,7 @@ pub const DocumentOptions = struct {
     /// For session or command navigation, hash the exact served _burin/views.wasm bytes.
     /// Omitting the digest keeps the static HTML fallback and disables client activation.
     wasm_sha256: ?[32]u8 = null,
+    styles: Styles = .{ .linked = shared_styles },
 };
 
 /// For apps with commands, use documentWithOptions and supply wasm_sha256
@@ -25,13 +41,31 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     if (state.page >= app.pages.len) return error.NativeRoute;
     const page = app.pages[state.page];
     if (options.navigation and options.fragments) return error.ConflictingRouters;
+    const surface = ui.usesSurface(page.children) or ui.usesSurface(app.panel);
+    // A local update replaces the workspace, which would reload the embed.
+    if (surface and options.session) return error.SurfaceInSession;
+    const linked: ?Text = if (options.styles == .linked) options.styles.linked else null;
+    if (linked) |path| try ui.local(path);
+    const shared = linked != null and std.mem.eql(u8, linked.?, shared_styles);
     const doc: html.Document = .{
         .title = page.title,
         .navigation = options.navigation,
         .fragments = options.fragments,
-        .stylesheet = "/_burin/components.css",
+        .surface = surface,
+        .stylesheet = if (shared) shared_styles else null,
     };
-    try doc.begin(out);
+    try doc.openHead(out);
+    // The marker lets a client update find a stylesheet at another address.
+    if (!shared) if (linked) |path| {
+        try out.writeAll("<link rel=\"stylesheet\" data-burin-styles");
+        try attribute(out, "href", path);
+        try out.writeAll(">");
+    } else {
+        try out.writeAll("<style data-burin-styles>");
+        try writeStylesheet(app, out, surface);
+        try out.writeAll("</style>");
+    };
+    try doc.openBody(out);
     try out.writeAll("<div class=\"burin\"");
     if (options.session) try out.writeAll(" data-burin-session");
     if (app.commands.len != 0) try out.writeAll(" data-burin-command-ui");
@@ -48,6 +82,7 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
 /// Contents of the mounted component root, including the persistent panel.
 pub fn workspace(app: ui.App, state: *const ui.State, out: *Writer, options: DocumentOptions) !void {
     const page = app.pages[state.page];
+    if (options.session and (ui.usesSurface(page.children) or ui.usesSurface(app.panel))) return error.SurfaceInSession;
     // Apps author every visible control. These legacy fields are plain content.
     if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "p", app.name);
     if (app.navigation.len != 0) {
@@ -83,6 +118,8 @@ pub fn clearPasswords(app: ui.App, state: *ui.State) void {
 }
 
 /// Only main is replaced on navigation. The persistent panel keeps its live controls.
+/// A page with an embed or an action needs its own document, so it is a native
+/// route: the router visits it as an ordinary link.
 pub fn view(app: ui.App, route: Text, out: *Writer) !Text {
     return viewWithState(app, route, out, null);
 }
@@ -91,6 +128,7 @@ pub fn viewWithState(app: ui.App, route: Text, out: *Writer, state: ?*const ui.S
     try ui.validate(app);
     const index = ui.pageFor(app, route) orelse return error.NativeRoute;
     const page = app.pages[index];
+    if (ui.usesSurface(page.children)) return error.NativeRoute;
     var cursor = Cursor{ .scope = index };
     try nodes(out, page.children, state, &cursor);
     return page.title;
@@ -210,6 +248,48 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try escape(out, value);
                 try out.writeAll("</textarea></label>");
             },
+            .embed => |frame| {
+                try out.writeAll("<div data-burin-surface");
+                try item.attributeStyle(out);
+                try identity(out, frame.id);
+                try out.writeAll("><iframe");
+                try attribute(out, "title", frame.title);
+                if (frame.forward_location) try attribute(out, "data-burin-src", frame.src) else try attribute(out, "src", frame.src);
+                try out.writeAll(" allow=\"");
+                inline for (@typeInfo(ui.Embed.Allow).@"struct".field_names, 0..) |feature, i| {
+                    try out.writeAll((if (i == 0) "" else "; ") ++ feature);
+                    try out.writeAll(if (@field(frame.allow, feature)) " &#39;self&#39;" else " &#39;none&#39;");
+                }
+                try out.writeAll("\"");
+                if (frame.focus) try out.writeAll(" data-burin-focus");
+                try out.writeAll("></iframe>");
+                if (frame.forward_location) {
+                    try out.writeAll("<noscript><a");
+                    try attribute(out, "href", frame.src);
+                    try out.writeAll(">");
+                    try escape(out, frame.title);
+                    try out.writeAll("</a></noscript>");
+                }
+                try out.writeAll("</div>");
+            },
+            // The host script reveals it where the browser supports it.
+            .action => |button| {
+                try out.writeAll("<button type=\"button\"");
+                try item.attributeStyle(out);
+                try identity(out, button.id);
+                try attribute(out, "data-burin-action", @tagName(button.does));
+                try out.print(" data-burin-target=\"{d}\"", .{button.embed()});
+                if (button.active_label.len != 0) try attribute(out, "data-burin-active-label", button.active_label);
+                if (button.does == .fullscreen) {
+                    try attribute(out, "data-burin-hint", button.does.fullscreen.hint);
+                    try attribute(out, "data-burin-touch-hint", button.does.fullscreen.touch_hint);
+                }
+                try out.writeAll(" aria-pressed=\"false\"");
+                if (!button.enabled) try out.writeAll(" disabled");
+                try out.writeAll(" hidden>");
+                try escape(out, button.label);
+                try out.writeAll("</button>");
+            },
             // Navigation reveals it once the command UI can open.
             .palette_button => |button| {
                 try out.writeAll("<button type=\"button\" data-burin-palette");
@@ -314,8 +394,9 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
 }
 
 fn link(out: *Writer, item: ui.Link, navigation: bool) !void {
-    try out.writeAll("<a");
-    try attribute(out, "href", item.path);
+    try out.writeAll("<a href=\"");
+    for (item.target()) |part| try escape(out, part);
+    try out.writeAll("\"");
     try identity(out, item.id);
     if (item.active) try out.writeAll(" aria-current=\"page\"");
     if (navigation) try out.writeAll(if (item.external) " data-burin-reload" else " data-burin-nav");
@@ -552,9 +633,19 @@ fn keyAttribute(out: *Writer, key: Cursor) !void {
     try out.print("data-burin-style=\"{d}-{d}\"", .{ key.scope, key.ordinal });
 }
 
+/// Styles for every page. Includes the host styles for embeds and actions only
+/// when some page has one.
 pub fn stylesheet(app: ui.App, out: *Writer) !void {
     try ui.validate(app);
+    const surface = for (app.pages) |page| {
+        if (ui.usesSurface(page.children)) break true;
+    } else ui.usesSurface(app.panel);
+    try writeStylesheet(app, out, surface);
+}
+
+fn writeStylesheet(app: ui.App, out: *Writer, surface: bool) !void {
     try out.writeAll(@embedFile("components.css"));
+    if (surface) try out.writeAll(@embedFile("surface.css"));
     for (app.font_faces) |face| {
         try out.print("@font-face{{font-family:\"{s}\";src:url(\"{s}\");font-weight:{d}", .{ face.family, face.src, face.weight });
         if (face.max_weight) |last| if (last != face.weight) {
@@ -1834,4 +1925,112 @@ test "identified disclosures render their state on a focusable summary" {
         for ([_]Text{ first, "<details open><summary data-burin-id=\"9\">Open</summary></details>", "<details open><summary>Legacy</summary></details>" }) |part|
             try std.testing.expect(std.mem.find(u8, markup, part) != null);
     }
+}
+
+const surface_app: ui.App = .{
+    .name = "Station",
+    .pages = &.{
+        .{ .path = "/", .title = "Station", .children = &.{
+            .{ .link = .{ .id = 1, .label = "Room", .path = "/room", .query = "q=it's&n=%26" } },
+        } },
+        .{ .path = "/room", .title = "Room", .children = &.{
+            .{ .action = .{ .id = 2, .label = "Full \"screen\"", .active_label = "Exit <full>", .does = .{ .fullscreen = .{ .embed = 4 } } } },
+            .{ .action = .{ .id = 3, .label = "Lock", .enabled = false, .does = .{ .pointer_lock = .{ .embed = 4 } } } },
+            .{ .embed = .{ .id = 4, .src = "/signal", .title = "Signal & noise", .allow = .{ .fullscreen = true } } },
+            .{ .embed = .{ .id = 5, .src = "/map", .title = "<Map>", .forward_location = true, .focus = false } },
+        } },
+    },
+};
+
+test "embeds and actions escape their attributes and start inert" {
+    var buf: [8192]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try documentWithOptions(surface_app, &.{ .page = 1 }, &out, .{});
+    for ([_]Text{
+        "<button type=\"button\" data-burin-id=\"2\" data-burin-action=\"fullscreen\" data-burin-target=\"4\"" ++
+            " data-burin-active-label=\"Exit &lt;full&gt;\" data-burin-hint=\"Press Esc to exit fullscreen\"" ++
+            " data-burin-touch-hint=\"Exit fullscreen\" aria-pressed=\"false\" hidden>Full &quot;screen&quot;</button>",
+        "<button type=\"button\" data-burin-id=\"3\" data-burin-action=\"pointer_lock\" data-burin-target=\"4\"" ++
+            " aria-pressed=\"false\" disabled hidden>Lock</button>",
+        "<div data-burin-surface data-burin-style=\"1-1\" data-burin-id=\"4\"><iframe title=\"Signal &amp; noise\" src=\"/signal\"" ++
+            " allow=\"fullscreen &#39;self&#39;; microphone &#39;none&#39;; gamepad &#39;none&#39;; autoplay &#39;none&#39;\"" ++
+            " data-burin-focus></iframe></div>",
+        "data-burin-id=\"5\"><iframe title=\"&lt;Map&gt;\" data-burin-src=\"/map\" allow=",
+        "></iframe><noscript><a href=\"/map\">&lt;Map&gt;</a></noscript></div>",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+}
+
+test "only a page with an embed or an action carries their script and styles" {
+    const t = std.testing;
+    const traces = [_]Text{ "surface-v1", "data-burin-surface", "data-burin-action", "burin-exit", "requestFullscreen" };
+    var buf: [96000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    for ([_]Styles{ .embedded, .{ .linked = shared_styles } }) |choice| for ([_]bool{ false, true }) |navigation| {
+        const options: DocumentOptions = .{ .styles = choice, .navigation = navigation };
+        out.end = 0;
+        try documentWithOptions(surface_app, &.{}, &out, options);
+        for (traces) |trace| try t.expect(std.mem.find(u8, out.buffered(), trace) == null);
+        out.end = 0;
+        try documentWithOptions(surface_app, &.{ .page = 1 }, &out, options);
+        try t.expectEqual(1, std.mem.count(u8, out.buffered(), "<script defer src=\"/_burin/surface-v1.js\"></script>"));
+        try t.expectEqual(choice == .embedded, std.mem.find(u8, out.buffered(), "@keyframes burin-exit") != null);
+    };
+    // An app without these nodes has none of their styles at all.
+    const text: ui.App = .{ .name = "Plain", .pages = &.{.{ .path = "/", .title = "Plain", .children = &.{.{ .text = "Hi" }} }} };
+    out.end = 0;
+    try stylesheet(text, &out);
+    for (traces) |trace| try t.expect(std.mem.find(u8, out.buffered(), trace) == null);
+    // The panel belongs to every document.
+    var shell = text;
+    shell.panel = surface_app.pages[1].children;
+    out.end = 0;
+    try documentWithOptions(shell, &.{}, &out, .{});
+    try t.expect(std.mem.find(u8, out.buffered(), traces[0]) != null);
+
+    const asset = html.navigationAsset("/_burin/surface-v1.js").?;
+    try t.expectEqualStrings("text/javascript; charset=utf-8", asset.content_type);
+    try t.expect(std.mem.find(u8, asset.body, "requestFullscreen") != null);
+}
+
+test "the client router leaves embedded pages to full documents" {
+    const t = std.testing;
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try t.expectError(error.NativeRoute, view(surface_app, "/room?band=7", &out));
+    try t.expectError(error.SurfaceInSession, documentWithOptions(surface_app, &.{ .page = 1 }, &out, .{ .navigation = true, .session = true }));
+    try t.expectError(error.SurfaceInSession, workspace(surface_app, &.{ .page = 1 }, &out, .{ .navigation = true, .session = true }));
+    try t.expectEqual(0, out.buffered().len);
+    try t.expectEqualStrings("Station", try view(surface_app, "/", &out));
+    try t.expectEqualStrings("<a href=\"/room?q=it&#39;s&amp;n=%26\" data-burin-id=\"1\" data-burin-nav>Room</a>", out.buffered());
+}
+
+test "documents link a custom stylesheet or embed exactly the served one" {
+    const t = std.testing;
+    var buf: [48000]u8 = undefined;
+    var css_buf: [32000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var css = Writer.fixed(&css_buf);
+    const state: ui.State = .{ .page = 1 };
+    try documentWithOptions(surface_app, &state, &out, .{});
+    try t.expect(std.mem.find(u8, out.buffered(), "</title><link rel=\"stylesheet\" href=\"/_burin/components.css\"><script") != null);
+    try t.expect(std.mem.find(u8, out.buffered(), "data-burin-styles") == null);
+
+    out.end = 0;
+    try documentWithOptions(surface_app, &state, &out, .{ .styles = .{ .linked = "/styles/room-4f1c.css" } });
+    try t.expectEqual(1, std.mem.count(u8, out.buffered(), "rel=\"stylesheet\""));
+    try t.expect(std.mem.find(u8, out.buffered(), "<link rel=\"stylesheet\" data-burin-styles href=\"/styles/room-4f1c.css\"></head><body>") != null);
+
+    out.end = 0;
+    try stylesheet(surface_app, &css);
+    try documentWithOptions(surface_app, &state, &out, .{ .styles = .embedded });
+    try t.expect(std.mem.find(u8, out.buffered(), "rel=\"stylesheet\"") == null);
+    const open = "<style data-burin-styles>";
+    const start = (std.mem.find(u8, out.buffered(), open) orelse return error.MissingStyle) + open.len;
+    const len = std.mem.find(u8, out.buffered()[start..], "</style></head><body>") orelse return error.MissingStyle;
+    try t.expectEqualStrings(css.buffered(), out.buffered()[start..][0..len]);
+
+    out.end = 0;
+    for ([_]Text{ "", "styles.css", "//cdn.example/a.css", "/a/../b.css", "/a.css\"><script>" }) |path|
+        try t.expectError(error.InvalidPath, documentWithOptions(surface_app, &state, &out, .{ .styles = .{ .linked = path } }));
+    try t.expectEqual(0, out.buffered().len);
 }

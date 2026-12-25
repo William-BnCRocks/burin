@@ -11,7 +11,7 @@ CORE = "src/components.zig"
 HOSTS = ("hosts/windows/burin_components.c", "hosts/linux/burin_components_gtk.c",
          "hosts/macos/BurinComponents.m", "hosts/ios/BurinComponents.m",
          "hosts/android/BurinComponents.java", "hosts/android/burin_components_jni.c",
-         "src/navigation.js", "src/components.css")
+         "src/navigation.js", "src/components.css", "src/surface.js", "src/surface.css")
 RENDERERS = ("src/component_html.zig", "src/component_native.zig", "src/component_input.zig")
 
 

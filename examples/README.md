@@ -64,6 +64,7 @@ Each file exports one `pub const app: ui.App`. Pass it with `"-Dcomponent-app=ex
 | [tracks.zig](tracks.zig) | Site | Fixed rail, constrained queue and scrolling proof pane |
 | [visibility.zig](visibility.zig) | Site | [Show or hide groups by width](#viewport-visibility) while keeping one form and its edits |
 | [slides.zig](slides.zig) | Site | [Pocket atlas](slides.md) with script-free flag layers, captions and keyboard controls |
+| [surface.zig](surface.zig) | Site | [An embedded page](surface.md) with fullscreen and pointer lock buttons placed by the app |
 
 Native widget smoke tests for these apps live in [AndroidNavigationSmoke.java](../tests/AndroidNavigationSmoke.java), [AndroidCommandsSmoke.java](../tests/AndroidCommandsSmoke.java) and [AndroidTracksSmoke.java](../tests/AndroidTracksSmoke.java) (Host).
 

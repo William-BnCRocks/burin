@@ -130,11 +130,14 @@ fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void 
     try emitStyled(role, role, id, &.{text}, value, style);
 }
 fn emitStyled(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
+    try emitParts(role, style_role, id, parts, &.{value}, style);
+}
+fn emitParts(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, value: []const Text, style: ui.Style) !void {
     if (used == items.len) return error.Capacity;
     const start = pos;
     errdefer pos = start;
     const text = try copy(parts);
-    const val = try copy(&.{value});
+    const val = try copy(value);
     const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(projecting.*, style_role, style).family) |name| try copy(&.{name}) else null;
     if (!measuring) {
         items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(projecting.*, style_role, style) };
@@ -147,7 +150,7 @@ fn end() !void {
     try emit(.end, 0, "", "", .{});
 }
 fn link(l: ui.Link, style: ui.Style) !void {
-    try emit(.link, l.id, l.label, l.path, ui.linkOverrides(projecting.*, l, style));
+    try emitParts(.link, .link, l.id, &.{l.label}, &l.target(), ui.linkOverrides(projecting.*, l, style));
 }
 fn walk(nodes: []const ui.Node) error{Capacity}!void {
     try walkTracks(nodes, &.{});
@@ -170,7 +173,10 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
         if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
             .styled => unreachable,
-            .hidden => {},
+            // Only a browser can perform an action, so no host shows one.
+            .hidden, .action => {},
+            // A frame's own box does not carry over to the link in its place.
+            .embed => |e| try link(e.link(), .{}),
             .badge => |v| try emit(.caption, 0, v, "", style),
             // Widget ABI v1 has no bitmap channel. Preserve the accessible
             // description and caption without exposing a file path as text.
@@ -2072,4 +2078,37 @@ test "1,200 controls and a long wrapper chain reach the widget stream" {
     try t.expectEqual(children.len, controls);
     try t.expectEqual(1, try activate(example, 1200));
     try t.expectEqual(1, state.page);
+}
+
+test "widgets show an embed as a link, omit actions and keep link queries" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Station", .pages = &.{.{ .path = "/", .title = "Station", .children = &.{
+        ui.arrange(.{ .tracks = &.{ .{}, .{}, .{ .weight = 1 } } }, .{ .column = &.{
+            .{ .action = .{ .id = 1, .label = "Full screen", .does = .{ .fullscreen = .{ .embed = 3 } } } },
+            .{ .link = .{ .id = 2, .label = "Sign in", .path = "/sign-in", .query = "to=/", .external = true } },
+            ui.styled(.{ .min_height = 600 }, .{ .embed = .{ .id = 3, .src = "/signal", .title = "Signal" } }),
+        } }),
+    } }} };
+    try build(example);
+    var links: usize = 0;
+    for (items[0..used], layouts[0..used]) |item, layout| {
+        try t.expect(item.id != 1);
+        if (item.role != .link) continue;
+        links += 1;
+        try t.expectEqualStrings(if (item.id == 2) "/sign-in?to=/" else "/signal", std.mem.span(item.value));
+        if (item.id == 3) {
+            try t.expectEqualStrings("Signal", std.mem.span(item.text));
+            try t.expectEqual(44, item.style.min_height);
+            // The omitted action does not shift later tracks.
+            try t.expectEqual(1, layout.weight);
+        }
+    }
+    try t.expectEqual(2, links);
+    try t.expectEqual(2, activationResult(example, 3));
+    try t.expectEqualStrings("/signal", std.mem.span(burin_ui_path()));
+    try t.expectEqual(2, activationResult(example, 2));
+    try t.expectEqualStrings("/sign-in?to=/", std.mem.span(burin_ui_path()));
+    try t.expectEqual(-1, activationResult(example, 1));
 }

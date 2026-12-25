@@ -17,6 +17,8 @@ typedef struct BurinElement {
 // UI thread only. Valid until next call to burin_ui_elements. Strings are UTF-8.
 // Containers (APP, NAV, PAGE, PANEL, COLUMN, ROW, CARD, FORM) terminated by END.
 // APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
+// LINK values include any query. An embedded page projects as a LINK to it,
+// and activating that reports result 2. Browser-only actions are omitted.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
 // Palette buttons project as SUBMIT with an empty value. Identify them by ID
 // with burin_ui_is_palette_button, never by label or value. Activating one

@@ -45,7 +45,7 @@ const Controls = struct {
                 if (d.id != 0) self.add(d.id, .command);
                 if (d.id == 0 or self.state.isOpen(d)) self.walk(d.children);
             },
-            .link => |link| self.add(link.id, .command),
+            inline .link, .embed => |link| self.add(link.id, .command),
             inline .submit, .palette_button => |button| self.add(button.id, .command),
             else => {},
         };

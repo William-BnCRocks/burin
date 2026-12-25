@@ -1,0 +1,32 @@
+.burin [data-burin-surface] { position: relative; min-width: 0; overflow: hidden }
+.burin [data-burin-surface] > iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; outline: 0 }
+/* Without scripts nothing opens this frame, and it would cover the link. */
+.burin [data-burin-surface] > iframe:not([src]) { display: none }
+/* Actions stay inert until the host script finds browser support. */
+.burin [data-burin-action][hidden] { display: none !important }
+.burin [data-burin-action]:disabled { opacity: .5; cursor: not-allowed }
+.burin [data-burin-action]:disabled:hover { box-shadow: none }
+.burin [data-burin-surface]:fullscreen { border: 0; border-radius: 0; background: #000 }
+.burin [data-burin-surface] > [data-burin-exit] {
+  position: absolute;
+  z-index: 1;
+  top: max(1rem, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 2rem);
+  min-height: 0;
+  padding: .6rem 1.1rem;
+  border: 0;
+  border-radius: 1.5rem;
+  color: #fff;
+  background: #000c;
+  font: 600 1rem/1.5 system-ui, sans-serif;
+  text-align: center;
+  animation: burin-exit 3s linear both;
+}
+.burin [data-burin-surface] > div[data-burin-exit] { pointer-events: none }
+@keyframes burin-exit { 0%, 80% { opacity: 1 } to { opacity: 0 } }
+@media (prefers-reduced-motion: reduce) {
+  .burin [data-burin-surface] > [data-burin-exit] { animation: none }
+}

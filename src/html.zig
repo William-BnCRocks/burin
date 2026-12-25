@@ -3,6 +3,7 @@ const Writer = std.Io.Writer;
 
 const fragments_path = "/_burin/fragments-v1.js";
 const navigation_path = "/_burin/navigation-v1.js";
+const surface_path = "/_burin/surface-v1.js";
 
 pub const Asset = struct {
     content_type: []const u8,
@@ -12,6 +13,7 @@ pub const Asset = struct {
 /// Call only for GET requests, passing the unmodified request target.
 pub fn navigationAsset(path: []const u8) ?Asset {
     if (std.mem.eql(u8, path, fragments_path)) return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("fragments.js") };
+    if (std.mem.eql(u8, path, surface_path)) return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("surface.js") };
     if (!std.mem.eql(u8, path, navigation_path)) return null;
     return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("navigation.js") };
 }
@@ -21,8 +23,16 @@ pub const Document = struct {
     stylesheet: ?[]const u8 = null,
     navigation: bool = false,
     fragments: bool = false,
+    /// Host script for embedded pages and browser actions.
+    surface: bool = false,
 
     pub fn begin(self: Document, out: *Writer) !void {
+        try self.openHead(out);
+        try self.openBody(out);
+    }
+
+    /// Everything before `openBody`, which leaves room for more head content.
+    pub fn openHead(self: Document, out: *Writer) !void {
         try out.writeAll(
             \\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>
         );
@@ -35,6 +45,10 @@ pub const Document = struct {
         }
         if (self.navigation) try out.writeAll("<script defer src=\"" ++ navigation_path ++ "\"></script>");
         if (self.fragments) try out.writeAll("<script defer src=\"" ++ fragments_path ++ "\"></script>");
+        if (self.surface) try out.writeAll("<script defer src=\"" ++ surface_path ++ "\"></script>");
+    }
+
+    pub fn openBody(_: Document, out: *Writer) !void {
         try out.writeAll("</head><body>");
     }
 
