@@ -460,7 +460,7 @@ fn audioNode(out: *Writer, item: Item, aud: ui.Audio) !void {
     try item.attributeStyle(out);
     if (aud.group.len != 0) try attribute(out, "data-burin-audio-group", aud.group);
     if (aud.hotkey) |hk| {
-        const hk_buf = [1]u8{hk};
+        const hk_buf = [1]u8{std.ascii.toUpper(hk)};
         try attribute(out, "data-burin-audio-hotkey", &hk_buf);
     }
     if (aud.lufs_tenth) |v| {
@@ -484,7 +484,7 @@ fn audioNode(out: *Writer, item: Item, aud: ui.Audio) !void {
         try out.writeAll("<button type=\"button\" data-burin-audio-select aria-pressed=\"false\">");
         try escape(out, aud.label);
         if (aud.hotkey) |hk| {
-            const hk_buf = [1]u8{hk};
+            const hk_buf = [1]u8{std.ascii.toUpper(hk)};
             try out.writeAll(" [");
             try escape(out, &hk_buf);
             try out.writeAll("]");

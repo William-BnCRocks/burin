@@ -120,7 +120,10 @@ pub const Audio = struct {
         }
         if (self.group.len != 0) try validateFragment(self.group);
         if (self.hotkey) |hk| {
-            if (!std.ascii.isAlphanumeric(hk)) return error.InvalidAudioMetadata;
+            const upper = std.ascii.toUpper(hk);
+            if (!std.ascii.isAlphabetic(hk) or upper == 'L' or upper == 'R') {
+                return error.InvalidAudioMetadata;
+            }
         }
         if (self.lufs_tenth) |v| if (v < -1200 or v > 0) return error.InvalidAudioMetadata;
         if (self.peak_dbfs_tenth) |v| if (v < -1200 or v > 120) return error.InvalidAudioMetadata;
@@ -2623,7 +2626,7 @@ test "audio and audio_deck nodes validate asset paths, groups, hotkeys, and loud
             .children = &.{
                 .{ .audio_deck = .{ .group = "compare", .label = "Track compare", .target_lufs_tenth = -140 } },
                 .{ .audio = .{ .src = "/api/v1/assets/take%201.wav", .label = "Take A", .group = "compare", .hotkey = 'A', .lufs_tenth = -142, .peak_dbfs_tenth = -12, .target_lufs_tenth = -140, .caption = "Warm room" } },
-                .{ .audio = .{ .src = "https://media.example.org/take-b.mp3", .label = "Take B", .group = "compare", .hotkey = '2', .lufs_tenth = -160, .peak_dbfs_tenth = 0 } },
+                .{ .audio = .{ .src = "https://media.example.org/take-b.mp3", .label = "Take B", .group = "compare", .hotkey = 'B', .lufs_tenth = -160, .peak_dbfs_tenth = 0 } },
             },
         }},
     };
@@ -2637,10 +2640,12 @@ test "audio and audio_deck nodes validate asset paths, groups, hotkeys, and loud
         } }} };
         try t.expectError(error.InvalidPath, validate(bad));
     }
-    const bad_hotkey: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
-        .{ .audio = .{ .src = "/a.wav", .label = "A", .hotkey = '!' } },
-    } }} };
-    try t.expectError(error.InvalidAudioMetadata, validate(bad_hotkey));
+    for ([_]u8{ '!', '0', '1', '9', 'L', 'l', 'R', 'r' }) |bad_hk| {
+        const bad_hotkey: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+            .{ .audio = .{ .src = "/a.wav", .label = "A", .hotkey = bad_hk } },
+        } }} };
+        try t.expectError(error.InvalidAudioMetadata, validate(bad_hotkey));
+    }
     const bad_lufs: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
         .{ .audio = .{ .src = "/a.wav", .label = "A", .lufs_tenth = 10 } },
     } }} };
