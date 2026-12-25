@@ -8,8 +8,8 @@
             .path = "../..",
         },
         .sluice = .{
-            .url = "git+https://github.com/William-BnCRocks/sluice#v0.2.0",
-            .hash = "sluice-0.2.0-ZuzMszX2CADd88twRZ3X-USqXXnA0ur742pkejov9wmB",
+            .url = "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.4.0.tar.gz",
+            .hash = "sluice-0.4.0-ZuzMs6d-UAA0ja4vNAbQM-YKpQGyT_vI6LNWNk3AlcE2",
         },
     },
     .paths = .{

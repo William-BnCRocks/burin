@@ -1,5 +1,5 @@
 //! Native, in-process Etch host. Run with zig build etch-windows -Dsluice=false -j2.
-//! Sluice 0.2.0 TcpPump uses a POSIX fd sentinel and skips Windows polling.
+//! EtchPumpServer refuses live sockets on Windows: its loopback check is POSIX-only.
 //! Keep packet delivery on Burin's portable hub/fanout and v2 bridge instead.
 const std = @import("std");
 const burin = @import("burin");

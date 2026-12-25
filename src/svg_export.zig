@@ -914,14 +914,14 @@ test "svg exporter clips shard polygons and skips degenerate collinear shards" {
             .kind = @backingInt(instance.Kind.shard),
             .flags = instance.Instance.FLAG_CLIP_ENABLED,
         },
-        // Degenerate collinear shard (idx 1) — must be skipped
+        // Degenerate collinear shard (idx 1); must be skipped
         .{
             .rect = .{ 10, 10, 20, 20 },
             .radii = .{ 30, 30, 0, 0 },
             .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
             .kind = @backingInt(instance.Kind.shard),
         },
-        // Completely clipped-out shard (idx 2) — must be skipped
+        // Completely clipped-out shard (idx 2); must be skipped
         .{
             .rect = .{ 100, 100, 120, 100 },
             .radii = .{ 110, 120, 0, 0 },

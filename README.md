@@ -2,7 +2,7 @@
 
 **Burin** is a Zig UI framework and window compositor (**Etch**) built for **agent-first, high-speed UI testing and iteration**.
 
-Instead of spinning up a browser or GPU to test an interface, Burin runs the entire UI, layout, and software rasterizer headlessly on the CPU — so you and your agents can run thousands of deterministic UI checks per second, inspect and control widgets directly, catch layout/contrast bugs automatically, and replay any session frame-by-frame.
+Instead of spinning up a browser or GPU to test an interface, Burin runs the entire UI, layout, and software rasterizer headlessly on the CPU, so you and your agents can run thousands of deterministic UI checks per second, inspect and control widgets directly, catch layout/contrast bugs automatically, and replay any session frame-by-frame.
 
 **[Browse demos and runnable examples](examples/README.md)** · [Live four-view demo](https://william-bncrocks.github.io/burin/) · [Etch viewers and input](examples/README.md#etch-compositor-and-transport) · [Preview one UI at different sizes](examples/README.md#browser-previews)
 
@@ -19,7 +19,7 @@ Try the [offline task list](examples/tasks.md) to add, reorder, filter and resto
 
 - **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.
 - **Time-Travel Replay**: Every command is a fixed 128-byte wire frame. Record any session, rewind to any step, and reproduce bugs with bit-exact state hashes.
-- **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling — or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
+- **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling, or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
 - **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a reusable `wasm_bridge` exporting compact 128-byte `Instance[]` command buffers for WebGL2/WebGPU (with straight-alpha RGBA fragment output blended into a premultiplied WebGL2 canvas on `BurinWebGL2Island`, or `{ premultipliedFragmentOutput: true }` for custom premultiplied `fragmentGlsl` shaders).
 
 Try the [three-tier web benchmarks](tests/web_workloads/README.md) to replay a market chart and a transit map across semantic HTML, live DOM updates and WebGL2.
@@ -29,10 +29,10 @@ Try the [three-tier web benchmarks](tests/web_workloads/README.md) to replay a m
 ### Etch Compositor & Time-Travel Inspector
 ![Etch Compositor](demo/etch_lab.svg)
 
-### Atelier — Direct TrueType Bezier Text
+### Atelier: Direct TrueType Bezier Text
 ![Atelier Typography](demo/atelier.svg)
 
-### Apex — High-Density Telemetry & Order Book
+### Apex: High-Density Telemetry & Order Book
 ![Apex Telemetry](demo/apex.svg)
 
 ## Script-free HTML studies
@@ -278,11 +278,11 @@ burin_etch_destroy(comp);
 
 ### Pinning Burin and Sluice Together (`Zig 0.17.1`)
 
-To pin both Burin and Sluice by immutable Git revision in a downstream application's `build.zig.zon`, generate both hashes with `zig fetch --save`:
+To pin both Burin and Sluice in a downstream application's `build.zig.zon`, generate both hashes with `zig fetch --save`:
 
 ```bash
 zig fetch --save "git+https://github.com/William-BnCRocks/burin#<burin-commit-or-tag>"
-zig fetch --save "git+https://github.com/William-BnCRocks/sluice#v0.2.0"
+zig fetch --save "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.4.0.tar.gz"
 ```
 
 Wire both dependencies in `build.zig` using Sluice's `.profile = .core` profile:

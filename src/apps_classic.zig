@@ -281,7 +281,7 @@ fn drawAdditiveLine(buf: []u8, w: usize, h: usize, x0: f32, y0: f32, x1: f32, y1
 }
 
 // ---------------------------------------------------------------------------
-// 01. CLASSIC ATELIER — Interactive Giant Bezier Specimen (Zoom up to 1,200 px/em)
+// 01. CLASSIC ATELIER - Interactive Giant Bezier Specimen (Zoom up to 1,200 px/em)
 // ---------------------------------------------------------------------------
 pub fn renderClassicAtelier(
     st: *const ClassicState,
@@ -382,7 +382,7 @@ pub fn renderClassicAtelier(
 }
 
 // ---------------------------------------------------------------------------
-// 02. CLASSIC APEX — BTC-USD Perp OHLC Candlesticks + Order Book + BUY/SELL
+// 02. CLASSIC APEX - BTC-USD Perp OHLC Candlesticks + Order Book + BUY/SELL
 // ---------------------------------------------------------------------------
 pub fn renderClassicApex(
     st: *const ClassicState,
@@ -492,7 +492,7 @@ pub fn renderClassicApex(
 }
 
 // ---------------------------------------------------------------------------
-// 03. CLASSIC PRISM — Interactive 8-Way Kaleidoscope Light Studio
+// 03. CLASSIC PRISM - Interactive 8-Way Kaleidoscope Light Studio
 // ---------------------------------------------------------------------------
 pub fn renderClassicPrism(
     st: *const ClassicState,
@@ -586,7 +586,7 @@ pub fn renderClassicPrism(
 }
 
 // ---------------------------------------------------------------------------
-// 04. CLASSIC LUMEN — Cinema Color Grading Suite (RAW vs GRADED Wipe + Histogram)
+// 04. CLASSIC LUMEN - Cinema Color Grading Suite (RAW vs GRADED Wipe + Histogram)
 // ---------------------------------------------------------------------------
 pub fn renderClassicLumen(
     st: *const ClassicState,
@@ -751,7 +751,7 @@ pub fn renderClassicLumen(
 }
 
 // ---------------------------------------------------------------------------
-// 05. CLASSIC ORBITAL — Draggable 3D Planet + Lissajous Scope + 3 Rotary Knobs
+// 05. CLASSIC ORBITAL - Draggable 3D Planet + Lissajous Scope + 3 Rotary Knobs
 // ---------------------------------------------------------------------------
 pub fn renderClassicOrbital(
     st: *const ClassicState,
@@ -849,7 +849,7 @@ pub fn renderClassicOrbital(
 }
 
 // ---------------------------------------------------------------------------
-// 06. CLASSIC POP! — Neo-Brutalist Physics Playground
+// 06. CLASSIC POP! - Neo-Brutalist Physics Playground
 // ---------------------------------------------------------------------------
 pub fn renderClassicPop(
     st: *const ClassicState,

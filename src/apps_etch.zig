@@ -293,7 +293,7 @@ pub const EtchStudioState = struct {
         ui.textBox(34, 418, 288, 18, self.last_event_label[0..self.last_event_len], 11, amber, .clip, 0) catch {};
         ui.textBox(34, 466, 288, 16, "ZERO-ALLOC 128B FNV-1A FRAMES", 10, muted, .clip, 0) catch {};
 
-        // Column 2: Surface 20 (external_texture — e.g. Electron / WebView host slot).
+        // Column 2: Surface 20 (external_texture, e.g. Electron / WebView host slot).
         const s20_focused = (self.comp.focused_surface == 20);
         ui.push(.{
             .rect = .{ 348, 68, 304, 452 },

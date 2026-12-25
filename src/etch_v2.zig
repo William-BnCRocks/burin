@@ -1164,7 +1164,7 @@ test "Portable 2-button scrolling acceptance test (retained frame, expired_frame
     try std.testing.expectEqual(@as(u64, 1), surf.dropped_media_frames);
 
     // 4. Viewer (still looking at frame A) clicks (50, 36) referencing frame A.
-    //    Must fire btn_a (101) — btn_b (102, now sitting at 50,36) MUST receive 0 invocations!
+    //    Must fire btn_a (101); btn_b (102, now sitting at 50,36) MUST receive 0 invocations!
     const res_retained = surf.resolveSpatialAction(
         frame_a.surface_incarnation,
         frame_a.presentation_frame_id,
