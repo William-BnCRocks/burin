@@ -2046,3 +2046,30 @@ test "disclosure state distinguishes matching submits and follows current projec
     try t.expectEqual(-1, disclosureState(example, 1));
     try t.expectEqual(1, disclosureState(example, 6));
 }
+
+test "1,200 controls and a long wrapper chain reach the widget stream" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    var chain: [101]ui.Node = undefined;
+    chain[0] = .{ .link = .{ .id = 1, .label = "Open", .path = "/" } };
+    for (1..chain.len) |i| chain[i] = ui.styledRuntime(.{ .padding = @intCast(i) }, &chain[i - 1]);
+    var children: [1200]ui.Node = undefined;
+    children[0] = chain[100];
+    for (children[1..], 2..) |*node, id| node.* = .{ .link = .{ .id = @intCast(id), .label = "Open", .path = "/next" } };
+    const example: ui.App = .{ .name = "Scale", .pages = &.{
+        .{ .path = "/", .title = "Home", .children = &children },
+        .{ .path = "/next", .title = "Next", .children = &.{} },
+    } };
+    try build(example);
+    var controls: usize = 0;
+    for (items[0..used]) |item| {
+        if (item.id == 0) continue;
+        controls += 1;
+        try t.expectEqual(controls, item.id);
+        if (item.id == 1) try t.expectEqual(100, item.style.padding);
+    }
+    try t.expectEqual(children.len, controls);
+    try t.expectEqual(1, try activate(example, 1200));
+    try t.expectEqual(1, state.page);
+}

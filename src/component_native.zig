@@ -1111,6 +1111,30 @@ test "content tracks measure nested fixed widths and collapse the inner row inde
     try std.testing.expectEqual(actions.findById(1).?.rect[1], actions.findById(4).?.rect[1]);
 }
 
+test "a long wrapper chain draws like its single merged wrapper" {
+    const alloc = std.testing.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    var chain: [101]ui.Node = undefined;
+    chain[0] = .{ .link = .{ .id = 1, .path = "/", .label = "Open" } };
+    for (1..chain.len) |i| chain[i] = ui.styledRuntime(.{ .padding = @intCast(i % 20 + 1) }, &chain[i - 1]);
+    const merged = ui.styledRuntime(.{ .padding = 1 }, &chain[0]);
+    var bufs: [2][64]@import("instance.zig").Instance = undefined;
+    var drawn: [2][]const u8 = undefined;
+    var rects: [2]Rect = undefined;
+    for ([_]ui.Node{ chain[100], merged }, &bufs, &drawn, &rects) |node, *buf, *bytes, *rect| {
+        const app: ui.App = .{ .name = "Tree", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{node} }} };
+        var actions = a11y.ActionSurface.init(1);
+        var b = kit.DrawBuilder.init(buf, &theme.LIGHT, ga);
+        try draw(app, &.{}, try viewport.ViewportMetrics.desktop(600, 400, 1), &b, &actions);
+        bytes.* = std.mem.sliceAsBytes(b.slice());
+        rect.* = actions.findById(1).?.rect;
+    }
+    try std.testing.expectEqual(rects[1], rects[0]);
+    try std.testing.expectEqualSlices(u8, drawn[1], drawn[0]);
+}
+
 test "active links measure and draw like explicit weights in navigation and content" {
     const alloc = std.testing.allocator;
     const ga = try alloc.create(atlas.GlyphAtlas);
