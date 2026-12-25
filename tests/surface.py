@@ -35,11 +35,17 @@ class Handler(BaseHTTPRequestHandler):
         name = "index.html" if path == "/" else path[1:]
         file = ROOT / name
         data = SIGNAL if name == "signal.html" else file.read_bytes() if file.is_file() else None
+        if self.path == "/console.html?twice":
+            # A second button for the same embed, with its own hint.
+            start = data.index(b"<button")
+            end = data.index(b"</button>", start) + 9
+            data = data[:end] + data[start:end].replace(b"Full screen", b"Wide view").replace(
+                b"Press Esc to exit fullscreen", b"Esc leaves the wide view") + data[end:]
         self.send_response(200 if data is not None else 404)
         self.send_header("Content-Type", TYPES.get(file.suffix, "text/plain"))
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-src 'self'"
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'"
                          if name != "signal.html" else "frame-ancestors 'self'")
         self.send_header("Content-Length", str(len(data or b"")))
         self.end_headers()
@@ -77,6 +83,7 @@ def forwarding(page, origin):
     assert "/_burin/views.wasm" in requests and not any("surface" in path for path in requests), requests
     assert "surface" not in page.content()
     # The router hands the page over, so its own document and script load.
+    page.locator("main[data-burin-ready]").wait_for(state="attached")
     page.evaluate("window.kept = true")
     page.get_by_role("link", name="Console").click()
     page.wait_for_url("**/console.html?band=7&note=a%20b")
@@ -97,9 +104,12 @@ def forwarding(page, origin):
     until(frame, "location.hash === ''")
     assert frame.evaluate("window.kept") and page.evaluate("history.length") == before + 1
     # Leaving for a plain page works through the router again.
+    page.locator("main[data-burin-ready]").wait_for(state="attached")
+    page.evaluate("window.kept = true")
     page.get_by_role("link", name="All stations").click()
     page.wait_for_url("**/?from=console")
     expect(page.get_by_role("heading")).to_have_text("Station")
+    assert page.evaluate("window.kept"), "the router did not open the plain page"
 
 
 def typed(page, frame, key):
@@ -150,6 +160,28 @@ def fullscreen(page, origin):
         expect(button).to_have_attribute("aria-pressed", "false")
         expect(button).to_have_text("Full screen")
         typed(page, frame, "KeyD" if wait else "KeyS")
+
+
+def own_fullscreen(page, origin):
+    """The embedded page fills the screen itself, without the outer button."""
+    frame = console(page, origin, "/console.html?twice")
+    button = page.locator("[data-burin-action=fullscreen]").first
+    frame.evaluate("document.querySelector('#big').onclick = event => event.target.requestFullscreen(); 0")
+    for key in ("KeyW", "KeyA"):
+        frame.locator("#big").click()
+        until(page, "document.fullscreenElement?.localName === 'iframe'")
+        expect(button).to_have_attribute("aria-pressed", "true")
+        assert button.text_content() == "Exit full screen"
+        assert not page.locator("[data-burin-exit]").count()
+        # The outer button leaves instead of asking again.
+        button.evaluate("el => el.click()")
+        until(page, "!document.fullscreenElement")
+        expect(button).to_have_attribute("aria-pressed", "false")
+        typed(page, frame, key)
+    page.get_by_role("button", name="Wide view").click()
+    expect(page.locator("[data-burin-exit]")).to_have_text("Esc leaves the wide view")
+    page.evaluate("document.exitFullscreen()")
+    until(page, "!document.fullscreenElement")
 
 
 def pointer_lock(page, origin):
@@ -266,7 +298,7 @@ if __name__ == "__main__":
         options = {"executable_path": os.environ["CHROME"]} if os.getenv("CHROME") else {"channel": "chromium"}
         browser = driver.chromium.launch(**options)
         try:
-            for check in (forwarding, fullscreen, pointer_lock, disabled):
+            for check in (forwarding, fullscreen, own_fullscreen, pointer_lock, disabled):
                 page = browser.new_page()
                 errors = []
                 page.on("pageerror", lambda error: errors.append(str(error)))

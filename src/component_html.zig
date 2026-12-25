@@ -128,7 +128,7 @@ pub fn viewWithState(app: ui.App, route: Text, out: *Writer, state: ?*const ui.S
     try ui.validate(app);
     const index = ui.pageFor(app, route) orelse return error.NativeRoute;
     const page = app.pages[index];
-    if (ui.usesSurface(page.children)) return error.NativeRoute;
+    if (ui.usesSurface(page.children) or ui.usesSurface(app.panel)) return error.NativeRoute;
     var cursor = Cursor{ .scope = index };
     try nodes(out, page.children, state, &cursor);
     return page.title;
@@ -1999,6 +1999,11 @@ test "the client router leaves embedded pages to full documents" {
     try t.expectError(error.NativeRoute, view(surface_app, "/room?band=7", &out));
     try t.expectError(error.SurfaceInSession, documentWithOptions(surface_app, &.{ .page = 1 }, &out, .{ .navigation = true, .session = true }));
     try t.expectError(error.SurfaceInSession, workspace(surface_app, &.{ .page = 1 }, &out, .{ .navigation = true, .session = true }));
+    // An embed in the panel would otherwise keep the previous page's query.
+    var shell = surface_app;
+    shell.pages = &.{.{ .path = "/", .title = "Station", .children = &.{} }};
+    shell.panel = &.{.{ .embed = .{ .id = 9, .src = "/map", .title = "Map", .forward_location = true } }};
+    try t.expectError(error.NativeRoute, view(shell, "/?room=2", &out));
     try t.expectEqual(0, out.buffered().len);
     try t.expectEqualStrings("Station", try view(surface_app, "/", &out));
     try t.expectEqualStrings("<a href=\"/room?q=it&#39;s&amp;n=%26\" data-burin-id=\"1\" data-burin-nav>Room</a>", out.buffered());

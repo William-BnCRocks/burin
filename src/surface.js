@@ -11,13 +11,15 @@
     const mouse = matchMedia("(any-pointer: fine)");
     const labels = new Map(Array.from(actions, button => [button, button.textContent]));
 
+    // The frame itself fills the screen when the embedded page asks for it.
+    const filling = () => document.fullscreenElement?.closest("[data-burin-surface]") ?? null;
     // Null after the frame visits another origin.
     const lockedIn = surface => frameOf(surface).contentDocument?.pointerLockElement;
     const kinds = {
         fullscreen: {
             supported: () => document.fullscreenEnabled === true,
-            active: surface => document.fullscreenElement === surface,
-            toggle: surface => document.fullscreenElement === surface
+            active: surface => filling() === surface,
+            toggle: surface => filling() === surface
                 ? document.exitFullscreen() : surface.requestFullscreen({ navigationUI: "hide" }),
         },
         pointer_lock: {
@@ -74,7 +76,7 @@
         if (frame.hasAttribute("data-burin-focus") && (!holder || holder === document.body || holder === frame)) focus(surface);
     }
 
-    let current = null, hint, timer;
+    let current = null, pressed, hint, timer;
     function clearHint() {
         clearTimeout(timer);
         hint?.remove();
@@ -82,10 +84,7 @@
     }
     // Only the hint covers the embed, and only for three seconds. Without a
     // keyboard it is a button, and the system's own exit gesture stays.
-    function showHint(surface) {
-        const source = Array.from(actions).find(button =>
-            button.dataset.burinAction === "fullscreen" && targetOf(button) === surface);
-        if (!source) return;
+    function showHint(surface, { burinHint, burinTouchHint }) {
         const touch = matchMedia("(pointer: coarse)").matches;
         hint = document.createElement(touch ? "button" : "div");
         hint.setAttribute("data-burin-exit", "");
@@ -93,19 +92,20 @@
             hint.type = "button";
             hint.onclick = () => document.exitFullscreen();
         } else hint.setAttribute("role", "status");
-        hint.textContent = touch ? source.dataset.burinTouchHint : source.dataset.burinHint;
+        hint.textContent = touch ? burinTouchHint : burinHint;
         surface.append(hint);
         timer = setTimeout(clearHint, 3000);
     }
     document.addEventListener("fullscreenchange", () => {
-        const element = document.fullscreenElement;
-        const next = element?.matches("[data-burin-surface]") ? element : null;
-        const changed = next || current;
-        clearHint();
+        const next = filling(), previous = current;
         current = next;
-        if (next) showHint(next);
         sync();
-        if (changed) focus(changed);
+        if (next === previous) return;
+        clearHint();
+        // A page that filled the screen itself says how to leave on its own.
+        if (next && next === document.fullscreenElement && pressed && targetOf(pressed) === next)
+            showHint(next, pressed.dataset);
+        focus(next || previous);
     });
     document.addEventListener("fullscreenerror", sync);
 
@@ -113,6 +113,7 @@
         const button = event.target.closest?.("button[data-burin-action]");
         const surface = button && targetOf(button);
         if (!surface) return;
+        if (button.dataset.burinAction === "fullscreen") pressed = button;
         // The browser grants a lock only to a focused document.
         focus(surface);
         try {
