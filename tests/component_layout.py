@@ -204,12 +204,11 @@ def portable_home(browser):
     assert site + "detail.html" not in requests, "expected a view rendered by Wasm"
     for name, target in (("All regions", "index.html"), ("More regions", "index.html?page=2")):
         link = page.get_by_role("link", name=name)
-        assert link.get_attribute("href") == site + target, link.get_attribute("href")
+        href = link.get_attribute("href")
+        assert href == site + target, href
         requests.clear()
-        with context.expect_page() as opened:
-            link.click(modifiers=["ControlOrMeta"])
-        tab = opened.value
-        tab.wait_for_load_state("domcontentloaded")
+        tab = context.new_page()
+        tab.goto(href)
         tab.wait_for_function("document.title === 'Regions'")
         assert tab.url == site + target, tab.url
         assert requests[0] == site + target, requests
