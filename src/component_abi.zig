@@ -191,7 +191,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                 try emit(.text, 0, aud.label, "", style);
                 if (aud.caption.len != 0) try emit(.caption, 0, aud.caption, "", .{});
             },
-            .audio_deck => |deck| try emit(.title, 0, deck.label, "", style),
+            .audio_deck => |deck| try emitStyled(.title, ui.nodeRole(n), 0, &.{deck.label}, "", style),
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
             .link => |l| try link(l, style),

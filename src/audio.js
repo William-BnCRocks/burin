@@ -228,8 +228,20 @@
     }
 
     function clearRamp(track) {
+      track.rampStartCtx = 0;
       track.rampUntilCtx = 0;
       track.rampUntilMs = 0;
+    }
+
+    function currentAutomatedGain(track, param, now) {
+      if (track.rampUntilCtx > track.rampStartCtx &&
+          now >= track.rampStartCtx &&
+          now < track.rampUntilCtx) {
+        const ratio = (now - track.rampStartCtx) / (track.rampUntilCtx - track.rampStartCtx);
+        return track.rampStartVal + (track.rampEndVal - track.rampStartVal) * ratio;
+      }
+      if (Number.isFinite(param.value)) return param.value;
+      return track.currentGain;
     }
 
     function isRamping(track) {
@@ -237,6 +249,7 @@
         const entry = nodeCache.get(track.audio);
         const now = entry && entry.ctx && Number.isFinite(entry.ctx.currentTime) ? entry.ctx.currentTime : 0;
         if (now < track.rampUntilCtx) return true;
+        track.rampStartCtx = 0;
         track.rampUntilCtx = 0;
       }
       if (track.rampUntilMs > 0) {
@@ -264,19 +277,36 @@
         const param = entry.gainNode.gain;
         const hasCtxTime = Number.isFinite(entry.ctx.currentTime);
         const now = hasCtxTime ? entry.ctx.currentTime : 0;
-        if (ramp && typeof param.cancelScheduledValues === "function" &&
-            typeof param.setValueAtTime === "function" &&
-            typeof param.linearRampToValueAtTime === "function") {
-          const startVal = Number.isFinite(fromGain)
-            ? fromGain
-            : (Number.isFinite(param.value) ? param.value : gain);
-          param.cancelScheduledValues(now);
-          param.setValueAtTime(startVal, now);
-          param.linearRampToValueAtTime(gain, now + FADE_S);
+        const canLinearRamp = ramp &&
+          typeof param.setValueAtTime === "function" &&
+          typeof param.linearRampToValueAtTime === "function" &&
+          (typeof param.cancelScheduledValues === "function" || typeof param.cancelAndHoldAtTime === "function");
+        if (canLinearRamp) {
+          let startVal;
+          if (Number.isFinite(fromGain)) {
+            startVal = fromGain;
+            if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(now);
+            param.setValueAtTime(startVal, now);
+            param.linearRampToValueAtTime(gain, now + FADE_S);
+          } else {
+            startVal = currentAutomatedGain(track, param, now);
+            if (typeof param.cancelAndHoldAtTime === "function") {
+              param.cancelAndHoldAtTime(now);
+              param.linearRampToValueAtTime(gain, now + FADE_S);
+            } else {
+              if (typeof param.cancelScheduledValues === "function") param.cancelScheduledValues(now);
+              param.setValueAtTime(startVal, now);
+              param.linearRampToValueAtTime(gain, now + FADE_S);
+            }
+          }
+          track.rampStartVal = startVal;
+          track.rampEndVal = gain;
           if (hasCtxTime) {
+            track.rampStartCtx = now;
             track.rampUntilCtx = now + FADE_S;
             track.rampUntilMs = 0;
           } else {
+            track.rampStartCtx = 0;
             track.rampUntilCtx = 0;
             track.rampUntilMs = Date.now() + Math.round(FADE_S * 1000) + 20;
           }
@@ -318,10 +348,24 @@
           tabBtn: null,
           pauseTimer: null,
           currentGain: 1,
+          rampStartVal: 1,
+          rampEndVal: 1,
+          rampStartCtx: 0,
           rampUntilCtx: 0,
           rampUntilMs: 0,
         };
       });
+
+      let initialActive = 0;
+      if (preserved && preserved.activeAudio) {
+        const found = tracks.findIndex((t) => t.audio === preserved.activeAudio);
+        if (found >= 0) initialActive = found;
+      }
+      for (let i = 0; i < tracks.length; i++) {
+        if (i !== initialActive && !tracks[i].audio.paused) {
+          tracks[i].audio.pause();
+        }
+      }
 
       const deck = spec.deck;
       let targetLufs = deck ? parseOptionalNumber(deck.getAttribute("data-burin-audio-target")) : null;
@@ -339,8 +383,8 @@
         name,
         deck,
         tracks,
-        activeIndex: 0,
-        matchEnabled: preserved
+        activeIndex: initialActive,
+        matchEnabled: preserved && preserved.matchEnabled !== undefined
           ? preserved.matchEnabled
           : (deck ? deck.getAttribute("data-burin-audio-match") !== "off" : true),
         hotkeys: deck ? deck.getAttribute("data-burin-audio-hotkeys") === "on" : false,
@@ -370,12 +414,12 @@
         }
       }
 
-      function teardown() {
+      function teardown(keepAudio) {
         g.playSeq += 1;
         for (const t of g.tracks) {
           clearPauseTimer(t);
           clearRamp(t);
-          if (!t.audio.paused && !isConnectedNode(t.fig)) {
+          if (!t.audio.paused && t.audio !== keepAudio) {
             t.audio.pause();
           }
         }
@@ -519,7 +563,7 @@
           seekAudio(next.audio, pos);
           if (prev) {
             clearPauseTimer(prev);
-            const prevOk = applyGain(prev, 0, true, useWebAudio, prev.currentGain);
+            const prevOk = applyGain(prev, 0, true, useWebAudio);
             if (!prevOk && useWebAudio) {
               g.forceNative = true;
               useWebAudio = false;
@@ -537,7 +581,9 @@
             }
           }
           if (shouldPlay) {
-            const nextOk = applyGain(next, next.currentGain, true, useWebAudio, 0);
+            const nextOk = isRamping(next)
+              ? applyGain(next, next.currentGain, true, useWebAudio)
+              : applyGain(next, next.currentGain, true, useWebAudio, 0);
             if (!nextOk && useWebAudio) {
               g.forceNative = true;
               refreshGains(false);
@@ -633,6 +679,7 @@
         on(t.fig, "click", markActiveHotkey);
         on(t.fig, "focusin", markActiveHotkey);
         if (t.selectBtn) {
+          t.selectBtn.textContent = t.hotkey ? t.label + " [" + t.hotkey + "]" : t.label;
           on(t.selectBtn, "click", () => switchTo(i, false));
         }
         on(t.audio, "play", () => {
@@ -658,6 +705,7 @@
           if (g.activeIndex === i) {
             g.playSeq += 1;
             refreshSelection();
+            setStatus("Paused " + t.label);
           }
         });
         on(t.audio, "ended", () => {
@@ -676,7 +724,11 @@
       g.api = { switchTo, togglePlay, restartActive, toggleMatch };
       refreshGains(false);
       refreshSelection();
-      setStatus("Ready (" + g.tracks.length + " tracks)");
+      if (!g.tracks[g.activeIndex].audio.paused) {
+        setStatus("Playing " + g.tracks[g.activeIndex].label);
+      } else {
+        setStatus("Ready (" + g.tracks.length + " tracks)");
+      }
       return g;
     }
 
@@ -788,13 +840,20 @@
           if (spec && spec.figures.length > 0 && sameSpec(existing, spec)) {
             continue;
           }
-          if (spec && spec.deck && spec.deck === existing.deck && spec.figures.length > 0) {
+          let keepAudio = null;
+          if (spec && spec.figures.length > 0) {
+            const activeAudio = existing.tracks[existing.activeIndex]
+              ? existing.tracks[existing.activeIndex].audio
+              : null;
+            const survives = Boolean(activeAudio && spec.figures.some((f) => f.audio === activeAudio));
+            keepAudio = survives ? activeAudio : null;
             preservedMap.set(name, {
-              matchEnabled: existing.matchEnabled,
+              matchEnabled: spec.deck && spec.deck === existing.deck ? existing.matchEnabled : undefined,
               wasActiveHotkey: controller.activeHotkeyGroup === existing,
+              activeAudio: keepAudio,
             });
           }
-          existing.teardown();
+          existing.teardown(keepAudio);
           groupMap.delete(name);
         }
 
@@ -835,7 +894,7 @@
         controller.observer = null;
       }
       for (const existing of Array.from(groupMap.values())) {
-        existing.teardown();
+        existing.teardown(null);
       }
       groupMap.clear();
       groups.length = 0;

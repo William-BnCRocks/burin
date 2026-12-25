@@ -1146,6 +1146,7 @@ pub fn validate(app: App) !void {
     }
     c.slides = .{};
     try c.walk(app.panel, 0, .{});
+    for (app.pages) |p| try validateAudioDocument(p.children, app.panel);
     try pages.combine(c.slides);
     try c.remainingIds();
     if (c.actions != 0) for (app.pages) |p| {
@@ -1154,6 +1155,124 @@ pub fn validate(app: App) !void {
     };
     // Command targets use recursive lookup only after the depth check.
     try interactions.validate(app);
+}
+
+const AudioDeckWindow = struct {
+    const window = 64;
+    skip: usize = 0,
+    kept: usize = 0,
+    total: usize = 0,
+    seen: [window]Text = undefined,
+
+    fn add(self: *AudioDeckWindow, group: Text) bool {
+        const index = self.total;
+        self.total += 1;
+        if (index < self.skip) return true;
+        for (self.seen[0..self.kept]) |s| {
+            if (std.mem.eql(u8, s, group)) return false;
+        }
+        if (self.kept < window) {
+            self.seen[self.kept] = group;
+            self.kept += 1;
+        }
+        return true;
+    }
+
+    fn pending(self: *const AudioDeckWindow) bool {
+        return self.skip + window < self.total;
+    }
+
+    fn nextPass(self: *AudioDeckWindow) void {
+        self.skip += window;
+        self.kept = 0;
+        self.total = 0;
+    }
+};
+
+const AudioHotkeyWindow = struct {
+    const window = 64;
+    const Pair = struct { group: Text, hotkey: u8 };
+    skip: usize = 0,
+    kept: usize = 0,
+    total: usize = 0,
+    seen: [window]Pair = undefined,
+
+    fn add(self: *AudioHotkeyWindow, group: Text, hotkey: u8) bool {
+        const index = self.total;
+        self.total += 1;
+        if (index < self.skip) return true;
+        for (self.seen[0..self.kept]) |s| {
+            if (s.hotkey == hotkey and std.mem.eql(u8, s.group, group)) return false;
+        }
+        if (self.kept < window) {
+            self.seen[self.kept] = .{ .group = group, .hotkey = hotkey };
+            self.kept += 1;
+        }
+        return true;
+    }
+
+    fn pending(self: *const AudioHotkeyWindow) bool {
+        return self.skip + window < self.total;
+    }
+
+    fn nextPass(self: *AudioHotkeyWindow) void {
+        self.skip += window;
+        self.kept = 0;
+        self.total = 0;
+    }
+};
+
+fn walkAudioDecks(nodes: []const Node, decks: *AudioDeckWindow) !void {
+    for (nodes) |n| {
+        switch (n) {
+            .styled => |s| try walkAudioDecks(s.child[0..1], decks),
+            .audio_deck => |deck| {
+                if (!decks.add(deck.group)) return error.InvalidAudioMetadata;
+            },
+            .fragment => |f| try walkAudioDecks(f.children, decks),
+            .card, .column, .row, .list, .list_row => |group| try walkAudioDecks(group, decks),
+            .disclosure => |d| try walkAudioDecks(d.children, decks),
+            .form => |f| try walkAudioDecks(f.children, decks),
+            else => {},
+        }
+    }
+}
+
+fn walkAudioHotkeys(nodes: []const Node, hotkeys: *AudioHotkeyWindow) !void {
+    for (nodes) |n| {
+        switch (n) {
+            .styled => |s| try walkAudioHotkeys(s.child[0..1], hotkeys),
+            .audio => |aud| {
+                if (aud.group.len != 0) {
+                    if (aud.hotkey) |hk| {
+                        if (!hotkeys.add(aud.group, std.ascii.toUpper(hk))) return error.InvalidAudioMetadata;
+                    }
+                }
+            },
+            .fragment => |f| try walkAudioHotkeys(f.children, hotkeys),
+            .card, .column, .row, .list, .list_row => |group| try walkAudioHotkeys(group, hotkeys),
+            .disclosure => |d| try walkAudioHotkeys(d.children, hotkeys),
+            .form => |f| try walkAudioHotkeys(f.children, hotkeys),
+            else => {},
+        }
+    }
+}
+
+fn validateAudioDocument(page_children: []const Node, panel: []const Node) !void {
+    var decks: AudioDeckWindow = .{};
+    while (true) {
+        try walkAudioDecks(page_children, &decks);
+        try walkAudioDecks(panel, &decks);
+        if (!decks.pending()) break;
+        decks.nextPass();
+    }
+    var hotkeys: AudioHotkeyWindow = .{};
+    while (true) {
+        try walkAudioHotkeys(page_children, &hotkeys);
+        try walkAudioHotkeys(panel, &hotkeys);
+        if (!hotkeys.pending()) break;
+        hotkeys.nextPass();
+    }
 }
 
 const control_lookup = @import("component_control.zig");
@@ -2662,4 +2781,43 @@ test "audio and audio_deck nodes validate asset paths, groups, hotkeys, and loud
         .{ .audio_deck = .{ .group = "compare", .target_lufs_tenth = -1201 } },
     } }} };
     try t.expectError(error.InvalidAudioMetadata, validate(bad_deck_lufs));
+
+    // Duplicate AudioDeck for the same group on one page or across page + panel is rejected.
+    const dup_deck_page: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio_deck = .{ .group = "compare" } },
+        .{ .audio_deck = .{ .group = "compare" } },
+    } }} };
+    try t.expectError(error.InvalidAudioMetadata, validate(dup_deck_page));
+
+    const dup_deck_panel: App = .{
+        .name = "Audio",
+        .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+            .{ .audio_deck = .{ .group = "compare" } },
+        } }},
+        .panel = &.{
+            .{ .audio_deck = .{ .group = "compare" } },
+        },
+    };
+    try t.expectError(error.InvalidAudioMetadata, validate(dup_deck_panel));
+
+    // Case-insensitively duplicate Audio hotkey within the same group is rejected.
+    const dup_hk: App = .{ .name = "Audio", .pages = &.{.{ .path = "/", .title = "Listen", .children = &.{
+        .{ .audio_deck = .{ .group = "compare" } },
+        .{ .audio = .{ .src = "/a.wav", .label = "A", .group = "compare", .hotkey = 'A' } },
+        .{ .audio = .{ .src = "/b.wav", .label = "B", .group = "compare", .hotkey = 'a' } },
+    } }} };
+    try t.expectError(error.InvalidAudioMetadata, validate(dup_hk));
+
+    // Same group name and hotkey on separate pages is valid.
+    const multi_page: App = .{ .name = "Audio", .pages = &.{
+        .{ .path = "/", .title = "One", .children = &.{
+            .{ .audio_deck = .{ .group = "compare" } },
+            .{ .audio = .{ .src = "/a.wav", .label = "A", .group = "compare", .hotkey = 'A' } },
+        } },
+        .{ .path = "/two", .title = "Two", .children = &.{
+            .{ .audio_deck = .{ .group = "compare" } },
+            .{ .audio = .{ .src = "/b.wav", .label = "B", .group = "compare", .hotkey = 'A' } },
+        } },
+    } };
+    try validate(multi_page);
 }

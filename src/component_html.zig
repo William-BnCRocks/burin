@@ -772,16 +772,16 @@ fn writeStylesheet(app: ui.App, out: *Writer, surface: bool) !void {
         }
     }
     inline for (.{
-        .{ ui.Role.app, ".burin" },                           .{ ui.Role.nav, ".burin nav" },
-        .{ ui.Role.page, ".burin main" },                     .{ ui.Role.panel, ".burin aside" },
-        .{ ui.Role.column, ".burin .column" },                .{ ui.Role.row, ".burin .row" },
-        .{ ui.Role.card, ".burin article" },                  .{ ui.Role.heading, ".burin h1" },
-        .{ ui.Role.title, ".burin h2" },                      .{ ui.Role.text, ".burin [data-burin-fit],.burin p" },
-        .{ ui.Role.caption, ".burin :is(small,figcaption)" }, .{ ui.Role.link, ".burin a" },
-        .{ ui.Role.form, ".burin form" },                     .{ ui.Role.textarea, ".burin textarea" },
-        .{ ui.Role.submit, ".burin button" },                 .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
-        .{ ui.Role.select, ".burin select" },                 .{ ui.Role.checkbox, ".burin input:where([type=\"checkbox\"])" },
-        .{ ui.Role.disclosure, ".burin details" },            .{ ui.Role.alert, ".burin [role=\"alert\"]" },
+        .{ ui.Role.app, ".burin" },                                         .{ ui.Role.nav, ".burin nav" },
+        .{ ui.Role.page, ".burin main" },                                   .{ ui.Role.panel, ".burin aside" },
+        .{ ui.Role.column, ".burin .column" },                              .{ ui.Role.row, ".burin .row" },
+        .{ ui.Role.card, ".burin article,.burin [data-burin-audio-deck]" }, .{ ui.Role.heading, ".burin h1" },
+        .{ ui.Role.title, ".burin h2" },                                    .{ ui.Role.text, ".burin [data-burin-fit],.burin [data-burin-audio],.burin p" },
+        .{ ui.Role.caption, ".burin :is(small,figcaption)" },               .{ ui.Role.link, ".burin a" },
+        .{ ui.Role.form, ".burin form" },                                   .{ ui.Role.textarea, ".burin textarea" },
+        .{ ui.Role.submit, ".burin button" },                               .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
+        .{ ui.Role.select, ".burin select" },                               .{ ui.Role.checkbox, ".burin input:where([type=\"checkbox\"])" },
+        .{ ui.Role.disclosure, ".burin details" },                          .{ ui.Role.alert, ".burin [role=\"alert\"]" },
         .{ ui.Role.status, ".burin [role=\"status\"]" },
     }) |entry| {
         try out.writeAll(entry[1]);
@@ -1650,7 +1650,7 @@ test "media shares text role styles with empty wrappers and preserves explicit o
     for ([_]Text{ "border-radius:0px;", "border-radius:12px;" }) |radius| {
         var out = Writer.fixed(&buf);
         try stylesheet(app, &out);
-        var css = std.mem.splitSequence(u8, out.buffered(), ".burin [data-burin-fit],.burin p{");
+        var css = std.mem.splitSequence(u8, out.buffered(), ".burin [data-burin-fit],.burin [data-burin-audio],.burin p{");
         _ = css.first();
         const rules = css.next() orelse return error.MissingMediaRule;
         const base = std.mem.sliceTo(rules, '}');
@@ -2176,4 +2176,18 @@ test "audio and audio_deck emit escaped semantic markup and load audio script on
     try std.testing.expect(std.mem.find(u8, markup, " style=") == null);
     try std.testing.expect(std.mem.find(u8, markup, "<script>") == null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, markup, "class=\"audio"));
+
+    var styled_app = app;
+    styled_app.styles = &.{
+        .{ .role = .card, .style = .{ .radius = 9 } },
+        .{ .role = .text, .style = .{ .radius = 5 } },
+    };
+    var css_buf: [16384]u8 = undefined;
+    var css_out = Writer.fixed(&css_buf);
+    try stylesheet(styled_app, &css_out);
+    const css = css_out.buffered();
+    try std.testing.expect(std.mem.find(u8, css, ".burin article,.burin [data-burin-audio-deck]{") != null);
+    try std.testing.expect(std.mem.find(u8, css, ".burin [data-burin-fit],.burin [data-burin-audio],.burin p{") != null);
+    try std.testing.expect(std.mem.find(u8, css, "border-radius:9px;") != null);
+    try std.testing.expect(std.mem.find(u8, css, "border-radius:5px;") != null);
 }
