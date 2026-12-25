@@ -185,10 +185,12 @@ limited to that many logical units. Zero means use the full width.
 This first control set covers headings, text, captions, cards, rows, columns,
 links, forms, multiline fields and submit buttons. Native fonts, wrapping
 and appearance vary by platform. It supports one active native tree per
-linked library, 512 distinct action IDs, 64 independent 4096-byte UTF-8 fields,
-12 nesting levels and 2048 native records including end markers.
-Use stable nonzero IDs across the whole app. The widget stream owns 512 KiB
-of string storage. Oversized trees fail instead of rendering partial controls.
+linked library, 64 independent 4096-byte UTF-8 fields, 12 nested groups and
+2048 native records including end markers. Style and layout wrappers do not
+count as nested groups. Use stable nonzero IDs across the whole app. Their
+number has no fixed limit of its own, and duplicates are rejected. The widget
+stream owns 512 KiB of string storage. Oversized trees fail instead of
+rendering partial controls.
 
 ### Keeping a draft open across navigation
 

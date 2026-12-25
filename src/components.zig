@@ -541,7 +541,6 @@ pub fn pageFor(app: App, path: Text) ?usize {
 }
 
 pub const max_fields = 64;
-pub const max_ids = 512;
 pub const max_value_bytes = 4096;
 fn checkText(s: Text) !void {
     if (!std.unicode.utf8ValidateSlice(s) or std.mem.findScalar(u8, s, 0) != null) return error.InvalidText;
@@ -596,13 +595,60 @@ const Range = struct {
     }
 };
 
-/// Walk context. Only the outermost layout of a wrapper chain applies,
-/// matching `Node.viewportContent`.
+/// Walk context inherited by nested nodes.
 const Scope = struct {
     form: ?Range = null,
     range: Range = .{},
-    chained: bool = false,
 };
+
+/// Finds duplicates among any number of IDs in fixed memory. Each pass keeps
+/// one window and compares every later ID with it, so the earlier ID of any
+/// duplicate pair is kept in exactly one pass.
+const UniqueIds = struct {
+    const window = 512;
+
+    seen: [window]u32 = undefined,
+    kept: usize = 0,
+    /// IDs already compared by earlier passes.
+    skip: usize = 0,
+    total: usize = 0,
+
+    /// Returns false for a duplicate.
+    fn add(self: *UniqueIds, id: u32) bool {
+        const index = self.total;
+        self.total += 1;
+        if (index < self.skip) return true;
+        if (std.mem.findScalar(u32, self.seen[0..self.kept], id) != null) return false;
+        if (self.kept < window) {
+            self.seen[self.kept] = id;
+            self.kept += 1;
+        }
+        return true;
+    }
+    fn pending(self: *const UniqueIds) bool {
+        return self.skip + window < self.total;
+    }
+    fn nextPass(self: *UniqueIds) void {
+        self.skip += window;
+        self.kept = 0;
+        self.total = 0;
+    }
+};
+
+/// Skip a wrapper chain of any length. A fast and a slow pointer can only
+/// meet again when the chain loops.
+fn unwrapped(node: *const Node) error{CyclicTree}!*const Node {
+    var slow = node;
+    var fast = node;
+    while (fast.* == .styled) {
+        fast = fast.styled.child;
+        if (fast.* != .styled) break;
+        fast = fast.styled.child;
+        slow = slow.styled.child;
+        if (fast == slow) return error.CyclicTree;
+    }
+    return fast;
+}
 
 const Check = struct {
     app: App,
@@ -610,18 +656,13 @@ const Check = struct {
     /// Child count of the enclosing clock, if any.
     clock: ?u8 = null,
     in_slide_group: bool = false,
-    ids: [max_ids]u32 = undefined,
-    scroll_ids: [max_ids]u32 = undefined,
-    scroll_count: usize = 0,
-    count: usize = 0,
+    ids: UniqueIds = .{},
+    scroll_ids: UniqueIds = .{},
     fields: usize = 0,
     method: Method = .post,
     fn add(self: *Check, id: u32, label: Text) !void {
         try name(label);
-        if (id == 0 or std.mem.findScalar(u32, self.ids[0..self.count], id) != null) return error.InvalidId;
-        if (self.count == self.ids.len) return error.TooManyActions;
-        self.ids[self.count] = id;
-        self.count += 1;
+        if (id == 0 or !self.ids.add(id)) return error.InvalidId;
     }
     fn field(self: *Check, id: u32, label: Text, field_name: Text, scope: Scope) !void {
         if (scope.form == null) return error.MissingForm;
@@ -670,43 +711,73 @@ const Check = struct {
         const form = scope.form orelse return;
         if (validates and scope.range.narrower(form)) return err;
     }
+    /// Compare the IDs beyond the first window. Runs only on a tree that
+    /// `walk` accepted, so wrapper chains end and depth is bounded.
+    fn remainingIds(self: *Check) !void {
+        while (self.ids.pending() or self.scroll_ids.pending()) {
+            const ids = self.ids.total;
+            const scroll_ids = self.scroll_ids.total;
+            self.ids.nextPass();
+            self.scroll_ids.nextPass();
+            for (self.app.navigation) |l| if (!self.ids.add(l.id)) return error.InvalidId;
+            for (self.app.pages) |p| try self.walkIds(p.children);
+            try self.walkIds(self.app.panel);
+            // Both walks must visit the same IDs, or a window would shift.
+            std.debug.assert(self.ids.total == ids and self.scroll_ids.total == scroll_ids);
+        }
+    }
+    fn walkIds(self: *Check, nodes: []const Node) error{ InvalidId, DuplicateScrollId }!void {
+        for (nodes) |*raw| {
+            var n = raw;
+            while (n.* == .styled) : (n = n.styled.child) {
+                const layout = n.styled.layout orelse continue;
+                if (layout.scroll_id) |id| if (!self.scroll_ids.add(id)) return error.DuplicateScrollId;
+            }
+            switch (n.*) {
+                .styled => unreachable,
+                .card, .column, .row, .list, .list_row => |group| try self.walkIds(group),
+                inline .fragment, .form => |group| try self.walkIds(group.children),
+                .disclosure => |d| {
+                    if (d.id != 0 and !self.ids.add(d.id)) return error.InvalidId;
+                    try self.walkIds(d.children);
+                },
+                inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button => |c| {
+                    if (!self.ids.add(c.id)) return error.InvalidId;
+                },
+                .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure => {},
+            }
+        }
+    }
+    /// Depth counts nested groups. Wrappers add none, because every renderer
+    /// unwraps them in a loop.
     fn walk(self: *Check, nodes: []const Node, depth: usize, scope: Scope) !void {
         if (depth > 12) return error.TooDeep;
-        var inner = scope;
-        inner.chained = false;
         const in_form = scope.form != null;
         for (nodes) |n| switch (n) {
-            .styled => |s| {
-                try validStyle(s.style);
+            .styled => {
                 const outer_clock = self.clock;
                 const outer_group = self.in_slide_group;
                 defer {
                     self.clock = outer_clock;
                     self.in_slide_group = outer_group;
                 }
-                if (s.layout) |layout| {
-                    var child = s.child;
-                    var remaining: usize = 12;
-                    while (child.* == .styled) {
-                        if (remaining == 0) return error.TooDeep;
-                        remaining -= 1;
-                        child = child.styled.child;
-                    }
-                    try layout.check(child.*);
-                    if (layout.scroll_id) |id| {
-                        if (std.mem.findScalar(u32, self.scroll_ids[0..self.scroll_count], id) != null) return error.DuplicateScrollId;
-                        if (self.scroll_count == self.scroll_ids.len) return error.TooManyScrollIds;
-                        self.scroll_ids[self.scroll_count] = id;
-                        self.scroll_count += 1;
-                    }
-                    if (layout.slides) |slides| try self.slide(slides, child.*, scope.chained, in_form);
+                const content = try unwrapped(&n);
+                var inner = scope;
+                // Only the outermost layout of a chain applies, matching
+                // `Node.viewportContent`.
+                var arranged = false;
+                var wrapper = &n;
+                while (wrapper.* == .styled) : (wrapper = wrapper.styled.child) {
+                    const s = wrapper.styled;
+                    try validStyle(s.style);
+                    const layout = s.layout orelse continue;
+                    try layout.check(content.*);
+                    if (layout.scroll_id) |id| if (!self.scroll_ids.add(id)) return error.DuplicateScrollId;
+                    if (layout.slides) |slides| try self.slide(slides, content.*, arranged, in_form);
+                    if (!arranged) inner.range = layout.narrow(scope.range);
+                    arranged = true;
                 }
-                var chain = scope;
-                if (!scope.chained) if (s.layout) |layout| {
-                    chain.range = layout.narrow(scope.range);
-                };
-                chain.chained = (scope.chained or s.layout != null) and s.child.* == .styled;
-                try self.walk(s.child[0..1], depth + 1, chain);
+                try self.walk(content[0..1], depth, inner);
             },
             .divider => {},
             .image => |img| try img.check(),
@@ -716,7 +787,7 @@ const Check = struct {
             },
             .fragment => |f| {
                 try validateFragment(f.id);
-                try self.walk(f.children, depth + 1, inner);
+                try self.walk(f.children, depth + 1, scope);
             },
             .hidden => |f| {
                 if (!in_form) return error.MissingForm;
@@ -725,7 +796,7 @@ const Check = struct {
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
             },
             .badge, .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
-            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, inner),
+            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, scope),
             .disclosure => |d| {
                 if (d.id == 0) try name(d.summary) else {
                     // Open state shares the bounded edit entries.
@@ -733,7 +804,7 @@ const Check = struct {
                     self.fields += 1;
                     if (self.fields > max_fields) return error.TooManyFields;
                 }
-                try self.walk(d.children, depth + 1, inner);
+                try self.walk(d.children, depth + 1, scope);
             },
             .link => |l| try self.link(l),
             .form => |f| {
@@ -741,8 +812,8 @@ const Check = struct {
                 try local(f.action);
                 self.method = f.method;
                 if (f.fragment) |id| try validateFragment(id);
-                var body = inner;
-                body.form = inner.range;
+                var body = scope;
+                body.form = scope.range;
                 try self.walk(f.children, depth + 1, body);
             },
             .textarea => |f| {
@@ -843,6 +914,7 @@ pub fn validate(app: App) !void {
     c.slides = .{};
     try c.walk(app.panel, 0, .{});
     try pages.combine(c.slides);
+    try c.remainingIds();
     // Command targets use recursive lookup only after the depth check.
     try interactions.validate(app);
 }
@@ -1613,26 +1685,125 @@ test "larger apps, active links, list semantics and password defaults" {
     try t.expectEqualStrings("", state.currentValue(app, 1));
     children[0].form.method = .get;
     try t.expectError(error.InvalidPasswordField, validate(app));
-    try t.expect(max_fields >= 64 and max_ids >= 512);
+    try t.expect(max_fields >= 64);
 }
 
-test "512 unique actions and 64 edited fields coexist without aliasing" {
+test "1,200 unique actions and 64 edited fields coexist without aliasing" {
     const t = std.testing;
-    var items: [max_ids + 1]Node = undefined;
+    var items: [1200]Node = undefined;
     for (&items, 0..) |*n, i| {
         const id: u32 = @intCast(i + 1);
         n.* = if (i < max_fields) .{ .input = .{ .id = id, .name = "input", .label = "Input" } } else .{ .submit = .{ .id = id, .name = "choice", .label = "Send", .value = "value" } };
     }
-    var form = [_]Node{.{ .form = .{ .action = "/submit", .children = items[0..max_ids] } }};
+    const form = [_]Node{.{ .form = .{ .action = "/submit", .children = &items } }};
     const app: App = .{ .name = "Scale", .pages = &.{.{ .path = "/", .title = "Home", .children = &form }} };
     try validate(app);
     var state: State = .{};
     for (1..max_fields + 1) |i| try state.edit(app, @intCast(i), if (i == 1) "first" else "other");
     try t.expectEqualStrings("first", state.currentValue(app, 1));
     try t.expectEqualStrings("other", state.currentValue(app, max_fields));
-    try t.expectEqual(max_ids, (try state.activate(app, max_ids)).submit.button.id);
-    form[0].form.children = &items;
-    try t.expectError(error.TooManyActions, validate(app));
+    try t.expectEqual(items.len, (try state.activate(app, items.len)).submit.button.id);
+}
+
+test "IDs stay unique at any count and across every window" {
+    const t = std.testing;
+    const Kind = enum { control, scroll };
+    const Fixture = struct {
+        fn check(nodes: []const Node) !void {
+            return validate(.{ .name = "Scale", .pages = &.{.{ .path = "/", .title = "Home", .children = nodes }} });
+        }
+        fn set(kind: Kind, node: *Node, id: u32) void {
+            const empty: Node = .{ .column = &.{} };
+            node.* = switch (kind) {
+                .control => .{ .link = .{ .id = id, .label = "Open", .path = "/" } },
+                .scroll => arrange(.{ .scroll = true, .scroll_id = id }, empty),
+            };
+        }
+    };
+    const nodes = try t.allocator.alloc(Node, 5000);
+    defer t.allocator.free(nodes);
+    for ([_]Kind{ .control, .scroll }) |kind| {
+        const duplicate = if (kind == .control) error.InvalidId else error.DuplicateScrollId;
+        for (nodes, 1..) |*node, id| Fixture.set(kind, node, @intCast(id));
+        for ([_]usize{ 512, 513, 1024, 1025, 1200, 5000 }) |n| try Fixture.check(nodes[0..n]);
+        for ([_][2]u32{ .{ 0, 1 }, .{ 0, 1199 }, .{ 10, 900 }, .{ 511, 512 }, .{ 512, 1024 }, .{ 1023, 1024 }, .{ 1198, 1199 } }) |pair| {
+            Fixture.set(kind, &nodes[pair[1]], pair[0] + 1);
+            try t.expectError(duplicate, Fixture.check(nodes[0..1200]));
+            // The pair is legal again once its later half is out of the tree.
+            try Fixture.check(nodes[0..pair[1]]);
+            Fixture.set(kind, &nodes[pair[1]], pair[1] + 1);
+        }
+        // Compare with a map on random trees that hold few or no duplicates.
+        var prng = std.Random.DefaultPrng.init(0x1d5);
+        const random = prng.random();
+        var outcomes = [_]usize{ 0, 0 };
+        for (0..60) |_| {
+            const n = random.intRangeAtMost(usize, 1, 2000);
+            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer seen.deinit(t.allocator);
+            var unique = true;
+            for (nodes[0..n]) |*node| {
+                const id = random.intRangeAtMost(u32, 1, 1_000_000);
+                if ((try seen.getOrPut(t.allocator, id)).found_existing) unique = false;
+                Fixture.set(kind, node, id);
+            }
+            outcomes[@intFromBool(unique)] += 1;
+            if (unique) try Fixture.check(nodes[0..n]) else try t.expectError(duplicate, Fixture.check(nodes[0..n]));
+        }
+        try t.expect(outcomes[0] > 5 and outcomes[1] > 5);
+    }
+}
+
+test "every kind of control keeps its ID unique across navigation, pages and the panel" {
+    const t = std.testing;
+    var filler: [600]Node = undefined;
+    for (&filler, 1000..) |*node, id| node.* = .{ .link = .{ .id = @intCast(id), .label = "Open", .path = "/" } };
+    var nav = [_]Link{.{ .id = 1, .label = "Home", .path = "/" }};
+    var fields = [_]Node{
+        .{ .textarea = .{ .id = 2, .name = "a", .label = "A" } },
+        .{ .input = .{ .id = 3, .name = "b", .label = "B" } },
+        .{ .select = .{ .id = 4, .name = "c", .label = "C", .options = &.{} } },
+        .{ .checkbox = .{ .id = 5, .name = "d", .label = "D" } },
+        .{ .submit = .{ .id = 6, .name = "e", .label = "E", .value = "e" } },
+    };
+    const form = [_]Node{.{ .fragment = .{ .id = "form", .children = &.{.{ .form = .{ .action = "/", .children = &fields } }} } }};
+    var inside = [_]Node{.{ .link = .{ .id = 8, .label = "Inside", .path = "/" } }};
+    var second = [_]Node{
+        .{ .disclosure = .{ .id = 7, .summary = "More", .children = &inside } },
+        .{ .disclosure = .{ .summary = "Anonymous", .children = &.{.{ .text = "Text" }} } },
+    };
+    const groups = [_]Node{
+        .{ .card = &form },                              .{ .list = &.{.{ .list_row = &second }} },
+        .{ .row = &.{ .{ .heading = "H" }, .divider } }, .{ .image = .{ .src = "/a.png", .alt = "" } },
+    };
+    const panel = [_]Node{.{ .palette_button = .{ .id = 9, .label = "Commands" } }};
+    const app: App = .{
+        .name = "Everything",
+        .navigation = &nav,
+        .commands = &.{.{ .id = 1, .title = "Home", .action = .{ .activate = 1 } }},
+        .pages = &.{ .{ .path = "/", .title = "Home", .children = &filler }, .{ .path = "/two", .title = "Two", .children = &groups } },
+        .panel = &panel,
+    };
+    try validate(app);
+    // Each later control in turn repeats an ID from the second window.
+    const repeated = filler[550].link.id;
+    const ids = [_]*u32{
+        &fields[0].textarea.id, &fields[1].input.id,  &fields[2].select.id,
+        &fields[3].checkbox.id, &fields[4].submit.id, &second[0].disclosure.id,
+        &inside[0].link.id,
+    };
+    for (ids) |id| {
+        const original = id.*;
+        id.* = repeated;
+        try t.expectError(error.InvalidId, validate(app));
+        id.* = original;
+        try validate(app);
+    }
+    var clash = app;
+    clash.panel = &.{.{ .palette_button = .{ .id = repeated, .label = "Commands" } }};
+    try t.expectError(error.InvalidId, validate(clash));
+    nav[0].id = repeated;
+    try t.expectError(error.InvalidId, validate(app));
 }
 
 test "image and figure append node tags and validate paths, sizes, sprites and text" {
@@ -1711,6 +1882,80 @@ test "validate tree depth before traversing command targets" {
     for (1..nodes.len) |i| nodes[i] = .{ .column = nodes[i - 1 .. i] };
     const app: App = .{ .name = "Deep", .pages = &.{.{ .title = "Page", .path = "/", .children = nodes[14..] }}, .commands = &.{.{ .id = 9, .title = "Action", .action = .{ .activate = 7 } }} };
     try std.testing.expectError(error.TooDeep, validate(app));
+}
+
+/// Validate one node as a page, then as a panel.
+fn expectTree(expected: ?anyerror, node: *const Node) !void {
+    const page: App = .{ .name = "Tree", .pages = &.{.{ .path = "/", .title = "Home", .children = node[0..1] }} };
+    const panel: App = .{ .name = "Tree", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{} }}, .panel = node[0..1] };
+    for ([_]App{ page, panel }) |app| {
+        if (expected) |err| try std.testing.expectError(err, validate(app)) else try validate(app);
+    }
+}
+
+test "wrappers add no depth, while nested groups stop after twelve" {
+    // Each level is a column inside three wrappers, one of them a layout.
+    var nodes: [1 + 13 * 4]Node = undefined;
+    nodes[0] = .{ .text = "Leaf" };
+    for (0..13) |level| {
+        const at = 1 + level * 4;
+        nodes[at] = .{ .column = nodes[at - 1 .. at] };
+        nodes[at + 1] = styledRuntime(.{ .padding = 1 }, &nodes[at]);
+        nodes[at + 2] = arrangeRuntime(.{ .collapse_below = 100 }, &nodes[at + 1]);
+        nodes[at + 3] = styledRuntime(.{}, &nodes[at + 2]);
+    }
+    try expectTree(null, &nodes[12 * 4]);
+    try expectTree(error.TooDeep, &nodes[13 * 4]);
+}
+
+test "a long wrapper chain renders like its single merged wrapper" {
+    const t = std.testing;
+    var chain: [101]Node = undefined;
+    chain[0] = .{ .text = "Leaf" };
+    for (1..chain.len) |i| chain[i] = styledRuntime(.{ .padding = @intCast(i) }, &chain[i - 1]);
+    try expectTree(null, &chain[100]);
+    var bytes: [2][16 * 1024]u8 = undefined;
+    var rendered: [2]Text = undefined;
+    for ([_]Node{ chain[100], styledRuntime(.{ .padding = 100 }, &chain[0]) }, &bytes, &rendered) |node, *buffer, *result| {
+        const app: App = .{ .name = "Tree", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{node} }} };
+        const state: State = .{};
+        var out = std.Io.Writer.fixed(buffer);
+        try web.document(app, &state, &out);
+        try web.stylesheet(app, &out);
+        result.* = out.buffered();
+    }
+    try t.expectEqualStrings(rendered[1], rendered[0]);
+
+    // Every wrapper is still checked, and only the outermost layout applies.
+    chain[1] = styledRuntime(.{ .weight = 0 }, &chain[0]);
+    try expectTree(error.InvalidStyle, &chain[100]);
+    chain[0] = .{ .column = &.{} };
+    chain[1] = arrangeRuntime(.{ .scroll_id = 1 }, &chain[0]);
+    try expectTree(error.InvalidScrollId, &chain[100]);
+    chain[1] = arrangeRuntime(.{ .slides = .{ .clock = .{ .count = 2, .interval_ms = 1000, .fade_ms = 100 } } }, &chain[0]);
+    try expectTree(null, &chain[100]);
+    chain[100] = arrangeRuntime(.{}, &chain[99]);
+    try expectTree(error.MisplacedSlides, &chain[100]);
+}
+
+test "cyclic trees are rejected instead of looping" {
+    var loop: [5]Node = undefined;
+    // The last wrapper of each chain returns to every possible earlier one.
+    for (1..loop.len + 1) |len| for (0..len) |back| {
+        for (loop[0..len], 0..) |*node, i| {
+            const child = &loop[if (i + 1 == len) back else i + 1];
+            node.* = if (i % 2 == 0) styledRuntime(.{}, child) else arrangeRuntime(.{}, child);
+        }
+        try expectTree(error.CyclicTree, &loop[0]);
+        const column: Node = .{ .column = loop[0..1] };
+        try expectTree(error.CyclicTree, &column);
+    };
+    // A group that contains itself, directly or through a wrapper.
+    loop[0] = .{ .column = loop[0..1] };
+    try expectTree(error.TooDeep, &loop[0]);
+    loop[0] = .{ .column = loop[1..2] };
+    loop[1] = styledRuntime(.{}, &loop[0]);
+    try expectTree(error.TooDeep, &loop[0]);
 }
 
 test "bounded group retains edit, rejects empty ranges and clears hidden focus" {
