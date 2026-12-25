@@ -18,7 +18,22 @@ pub const Tokens = struct {
         return self.focus orelse self.accent;
     }
 };
-pub const Link = struct { id: u32, label: Text, path: Text, external: bool = false, active: bool = false, style: Style = .{} };
+pub const Link = struct {
+    id: u32,
+    label: Text,
+    path: Text,
+    /// Percent-encoded query for a local path, without the leading "?".
+    /// An https:// path carries its own query instead.
+    query: Text = "",
+    external: bool = false,
+    active: bool = false,
+    style: Style = .{},
+
+    /// Consecutive parts of the destination, for writing without a buffer.
+    pub fn target(self: Link) [3]Text {
+        return .{ self.path, if (self.query.len == 0) "" else "?", self.query };
+    }
+};
 pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false };
 pub const Button = struct {
     id: u32,
@@ -84,6 +99,65 @@ pub const Figure = struct { image: Image, caption: Text = "" };
 /// anywhere, any number of times. Requires App.commands and cannot itself be
 /// a command target. Apps without one keep keyboard access to the palette.
 pub const PaletteButton = struct { id: u32, label: Text };
+/// A same-origin page inside this one. Browsers show it in a frame that fills
+/// its track. Every other host shows a link to it, labeled with the title.
+/// A page with an embed or an action loads as a full document, never through
+/// the client router, and neither node can be inside a fragment.
+pub const Embed = struct {
+    id: u32,
+    src: Text,
+    title: Text,
+    /// Open `src` with the query and hash of the outer page, and pass on
+    /// later hash changes. Without scripts the page offers a link instead.
+    forward_location: bool = false,
+    /// Take the keyboard once loaded, unless a control already has it.
+    /// Pressing an action always hands the keyboard to its embed.
+    focus: bool = true,
+    /// Browser features the embedded page can use. Others are denied to it.
+    allow: Allow = .{},
+
+    pub const Allow = struct {
+        fullscreen: bool = false,
+        microphone: bool = false,
+        gamepad: bool = false,
+        autoplay: bool = false,
+    };
+
+    /// The projection for hosts that cannot embed a page.
+    pub fn link(self: Embed) Link {
+        return .{ .id = self.id, .label = self.title, .path = self.src, .external = true };
+    }
+};
+/// A push button for something only a browser can do to an embed on the same
+/// page. It stays hidden where the browser or device cannot do it, and other
+/// hosts omit it. The pressed state follows what the browser reports.
+pub const Action = struct {
+    id: u32,
+    label: Text,
+    /// Replaces the label while active. Omit to keep one label.
+    active_label: Text = "",
+    /// Set to false to show the button greyed out.
+    enabled: bool = true,
+    does: union(enum) {
+        /// Give the embed the whole screen, without the rest of the page.
+        /// A short hint says how to leave, then fades out. Touch devices get
+        /// a button instead, labeled with `touch_hint`.
+        fullscreen: struct {
+            embed: u32,
+            hint: Text = "Press Esc to exit fullscreen",
+            touch_hint: Text = "Exit fullscreen",
+        },
+        /// Lock the pointer to the embedded page's own lock target, or to its
+        /// largest canvas. Disable it for pages that read absolute positions.
+        pointer_lock: struct { embed: u32 },
+    },
+
+    pub fn embed(self: Action) u32 {
+        return switch (self.does) {
+            inline else => |does| does.embed,
+        };
+    }
+};
 pub const Node = union(enum) {
     styled: Styled,
     heading: Text,
@@ -112,6 +186,8 @@ pub const Node = union(enum) {
     image: Image,
     figure: Figure,
     palette_button: PaletteButton,
+    embed: Embed,
+    action: Action,
 
     /// Resolve a validated wrapper chain using the outermost layout.
     pub fn viewportContent(self: Node, width: ?f32) ?Node {
@@ -497,8 +573,8 @@ pub fn nodeRole(node: Node) Role {
         .styled, .hidden => unreachable,
         .badge => .caption,
         .divider, .image, .figure => .text,
-        .palette_button => .submit,
-        .list, .fragment => .column,
+        .palette_button, .action => .submit,
+        .list, .fragment, .embed => .column,
         .list_row => .row,
         inline else => |_, tag| @field(Role, @tagName(tag)),
     };
@@ -522,6 +598,8 @@ pub fn nodeStyle(node: Node) Style {
         .divider => .{ .min_height = 1, .border_width = 1, .border = 0x809090ff, .padding = 0 },
         .list, .list_row => .{ .gap = 4, .padding = 0 },
         .link => |l| if (l.active) .{ .weight = 700 } else .{},
+        // A frame has no natural height. A track or explicit style overrides it.
+        .embed => .{ .min_height = 240 },
         .submit => |b| switch (b.variant) {
             .primary => .{},
             .secondary => .{ .background = 0xe7efebff, .foreground = 0x172e35ff },
@@ -542,6 +620,8 @@ pub fn pageFor(app: App, path: Text) ?usize {
 
 pub const max_fields = 64;
 pub const max_value_bytes = 4096;
+/// Limit for a link's path and query together.
+pub const max_target_bytes = 2048;
 fn checkText(s: Text) !void {
     if (!std.unicode.utf8ValidateSlice(s) or std.mem.findScalar(u8, s, 0) != null) return error.InvalidText;
 }
@@ -549,7 +629,8 @@ fn name(s: Text) !void {
     if (std.mem.trim(u8, s, " \r\n\t").len == 0) return error.EmptyName;
     try checkText(s);
 }
-fn local(path: Text) !void {
+/// Accept a root-relative path of plain segments, as every local link uses.
+pub fn local(path: Text) !void {
     if (path.len == 0 or path[0] != '/') return error.InvalidPath;
     try assetPath(path);
 }
@@ -558,6 +639,58 @@ fn assetPath(path: Text) !void {
     for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_./", ch) == null) return error.InvalidPath;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
+}
+
+fn checkQuery(query: Text) !void {
+    var i: usize = 0;
+    while (i < query.len) : (i += 1) switch (query[i]) {
+        'A'...'Z', 'a'...'z', '0'...'9' => {},
+        '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/', '?' => {},
+        '%' => {
+            if (query.len - i < 3 or !std.ascii.isHex(query[i + 1]) or !std.ascii.isHex(query[i + 2])) return error.InvalidQuery;
+            i += 2;
+        },
+        else => return error.InvalidQuery,
+    };
+}
+
+/// Children of an unwrapped group.
+fn childrenOf(node: Node) []const Node {
+    return switch (node) {
+        .styled => unreachable,
+        .card, .column, .row, .list, .list_row => |group| group,
+        inline .fragment, .form, .disclosure => |group| group.children,
+        else => &.{},
+    };
+}
+
+/// Whether a validated tree needs the browser host for embeds and actions.
+pub fn usesSurface(nodes: []const Node) bool {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(null).?;
+        if (n == .embed or n == .action or usesSurface(childrenOf(n))) return true;
+    }
+    return false;
+}
+
+fn hasEmbed(nodes: []const Node, id: u32) bool {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(null).?;
+        if ((n == .embed and n.embed.id == id) or hasEmbed(childrenOf(n), id)) return true;
+    }
+    return false;
+}
+
+/// Every action needs its embed in the same document: a page and the panel.
+fn checkActions(nodes: []const Node, page: Page, panel: []const Node) error{UnknownEmbed}!void {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(null).?;
+        if (n == .action) {
+            const id = n.action.embed();
+            if (!hasEmbed(page.children, id) and !hasEmbed(panel, id)) return error.UnknownEmbed;
+        }
+        try checkActions(childrenOf(n), page, panel);
+    }
 }
 
 fn validateFragment(id: Text) !void {
@@ -599,6 +732,7 @@ const Range = struct {
 const Scope = struct {
     form: ?Range = null,
     range: Range = .{},
+    fragment: bool = false,
 };
 
 /// Finds duplicates among any number of IDs in fixed memory. Each pass keeps
@@ -659,6 +793,7 @@ const Check = struct {
     ids: UniqueIds = .{},
     scroll_ids: UniqueIds = .{},
     fields: usize = 0,
+    actions: usize = 0,
     method: Method = .post,
     fn add(self: *Check, id: u32, label: Text) !void {
         try name(label);
@@ -676,9 +811,12 @@ const Check = struct {
         try self.add(l.id, l.label);
         if (l.external and std.mem.startsWith(u8, l.path, "https://")) {
             try checkText(l.path);
+            if (l.query.len != 0) return error.InvalidQuery;
             return;
         }
         try local(l.path);
+        try checkQuery(l.query);
+        if (l.query.len != 0 and l.path.len + 1 + l.query.len > max_target_bytes) return error.QueryTooLong;
         if (!l.external and pageFor(self.app, l.path) == null) return error.UnknownRoute;
     }
     fn slide(self: *Check, slides: Slides, group: Node, shadowed: bool, in_form: bool) !void {
@@ -741,7 +879,7 @@ const Check = struct {
                     if (d.id != 0 and !self.ids.add(d.id)) return error.InvalidId;
                     try self.walkIds(d.children);
                 },
-                inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button => |c| {
+                inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button, .embed, .action => |c| {
                     if (!self.ids.add(c.id)) return error.InvalidId;
                 },
                 .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure => {},
@@ -787,7 +925,25 @@ const Check = struct {
             },
             .fragment => |f| {
                 try validateFragment(f.id);
-                try self.walk(f.children, depth + 1, scope);
+                var body = scope;
+                body.fragment = true;
+                try self.walk(f.children, depth + 1, body);
+            },
+            // Replacing a region would reload the embedded page.
+            .embed => |e| {
+                if (scope.fragment) return error.SurfaceInFragment;
+                try self.add(e.id, e.title);
+                try local(e.src);
+            },
+            .action => |a| {
+                if (scope.fragment) return error.SurfaceInFragment;
+                try self.add(a.id, a.label);
+                try checkText(a.active_label);
+                if (a.does == .fullscreen) {
+                    try name(a.does.fullscreen.hint);
+                    try name(a.does.fullscreen.touch_hint);
+                }
+                self.actions += 1;
             },
             .hidden => |f| {
                 if (!in_form) return error.MissingForm;
@@ -915,6 +1071,10 @@ pub fn validate(app: App) !void {
     try c.walk(app.panel, 0, .{});
     try pages.combine(c.slides);
     try c.remainingIds();
+    if (c.actions != 0) for (app.pages) |p| {
+        try checkActions(p.children, p, app.panel);
+        try checkActions(app.panel, p, app.panel);
+    };
     // Command targets use recursive lookup only after the depth check.
     try interactions.validate(app);
 }
@@ -942,6 +1102,8 @@ pub const State = struct {
     page: usize = 0,
     focus: u32 = 0,
     entries: [max_fields]Entry = @splat(.{}),
+    /// Backs the destination of the last activated link that has a query.
+    destination: [max_target_bytes]u8 = @splat(0),
 
     /// Reset focus when the target leaves the layout. Edits remain keyed by ID.
     pub fn setViewportWidth(self: *State, app: App, width: ?f32) void {
@@ -1127,11 +1289,17 @@ pub const State = struct {
         }
         return null;
     }
+    fn linkTarget(self: *State, l: Link) error{QueryTooLong}!Text {
+        if (l.query.len == 0) return l.path;
+        return std.fmt.bufPrint(&self.destination, "{s}?{s}", .{ l.path, l.query }) catch error.QueryTooLong;
+    }
+    /// A returned destination stays valid until the next activation.
     pub fn activate(self: *State, app: App, id: u32) !Effect {
         const hit = self.visible(app, id) orelse return error.UnknownControl;
         switch (hit.node) {
             .link => |l| {
-                if (l.external) return .{ .external = l.path };
+                const destination = try self.linkTarget(l);
+                if (l.external) return .{ .external = destination };
                 const next_page = pageFor(app, l.path) orelse return error.UnknownRoute;
                 for (&self.entries) |*entry| {
                     // Navigation clears passwords even in a dormant group.
@@ -1143,8 +1311,9 @@ pub const State = struct {
                 }
                 self.page = next_page;
                 self.focus = 0;
-                return .{ .navigate = l.path };
+                return .{ .navigate = destination };
             },
+            .embed => |e| return .{ .external = e.src },
             .select => |f| {
                 if (!control_lookup.enabled(hit.node)) return error.UnknownControl;
                 const current = self.fieldValue(hit.node);
@@ -2303,4 +2472,69 @@ test "identified disclosures own their open state and gate their controls" {
         .{ .disclosure = .{ .id = 999, .summary = "More", .children = &.{} } },
     } }} };
     try t.expectError(error.TooManyFields, validate(full));
+}
+
+fn surfacePage(comptime children: []const Node) App {
+    return .{ .name = "Station", .pages = &.{.{ .path = "/", .title = "Station", .children = children }} };
+}
+
+test "embeds and actions validate their paths, labels, IDs and placement" {
+    const t = std.testing;
+    const embed: Node = .{ .embed = .{ .id = 1, .src = "/signal/index.html", .title = "Signal" } };
+    const lock: Node = .{ .action = .{ .id = 2, .label = "Lock", .does = .{ .pointer_lock = .{ .embed = 1 } } } };
+    try validate(surfacePage(&.{ .{ .row = &.{styled(.{ .gap = 1 }, lock)} }, styled(.{ .min_height = 400 }, embed) }));
+    inline for (.{ "", "signal", "//host/x", "https://example.org/", "/a?b=1", "/../a" }) |src|
+        try t.expectError(error.InvalidPath, validate(surfacePage(&.{.{ .embed = .{ .id = 1, .src = src, .title = "Signal" } }})));
+    try t.expectError(error.EmptyName, validate(surfacePage(&.{.{ .embed = .{ .id = 1, .src = "/a", .title = " " } }})));
+    try t.expectError(error.EmptyName, validate(surfacePage(&.{ embed, .{ .action = .{ .id = 2, .label = "Full", .does = .{ .fullscreen = .{ .embed = 1, .hint = "" } } } } })));
+    try t.expectError(error.InvalidId, validate(surfacePage(&.{ embed, embed })));
+    try t.expectError(error.InvalidId, validate(surfacePage(&.{ embed, lock, lock })));
+    try t.expectError(error.UnknownEmbed, validate(surfacePage(&.{lock})));
+    try t.expectError(error.UnknownEmbed, validate(surfacePage(&.{ lock, .{ .link = .{ .id = 1, .label = "Home", .path = "/" } } })));
+    try t.expectError(error.SurfaceInFragment, validate(surfacePage(&.{.{ .fragment = .{ .id = "live", .children = &.{.{ .column = &.{embed} }} } }})));
+    try t.expectError(error.SurfaceInFragment, validate(surfacePage(&.{ embed, .{ .fragment = .{ .id = "live", .children = &.{lock} } } })));
+
+    // The panel shares every document. Another page shares none.
+    var app = surfacePage(&.{lock});
+    app.panel = &.{embed};
+    try validate(app);
+    try t.expectError(error.UnknownEmbed, validate(.{ .name = "Station", .pages = &.{
+        .{ .path = "/", .title = "Bar", .children = &.{lock} },
+        .{ .path = "/room", .title = "Room", .children = &.{embed} },
+    } }));
+    // A command cannot press something that only some hosts show.
+    app.commands = &.{.{ .id = 1, .title = "Lock", .action = .{ .activate = 2 } }};
+    if (validate(app)) |_| return error.TestExpectedError else |_| {}
+}
+
+test "an embed opens as a link and an action does nothing outside a browser" {
+    const t = std.testing;
+    const app = surfacePage(&.{
+        .{ .embed = .{ .id = 1, .src = "/signal", .title = "Signal" } },
+        .{ .action = .{ .id = 2, .label = "Lock", .does = .{ .pointer_lock = .{ .embed = 1 } } } },
+    });
+    var state: State = .{};
+    try t.expectEqualStrings("/signal", (try state.activate(app, 1)).external);
+    try t.expect(!state.hasControl(app, 2));
+    try t.expectError(error.UnknownControl, state.activate(app, 2));
+}
+
+test "link queries are encoded, bounded and reach activation" {
+    const t = std.testing;
+    const app = surfacePage(&.{
+        .{ .link = .{ .id = 1, .label = "Page", .path = "/", .query = "page=2&sort=a+b%2Fc" } },
+        .{ .link = .{ .id = 2, .label = "Sign in", .path = "/sign-in", .query = "return_to=/?x=1", .external = true } },
+        .{ .link = .{ .id = 3, .label = "Home", .path = "/" } },
+    });
+    try validate(app);
+    var state: State = .{};
+    try t.expectEqualStrings("/?page=2&sort=a+b%2Fc", (try state.activate(app, 1)).navigate);
+    try t.expectEqualStrings("/sign-in?return_to=/?x=1", (try state.activate(app, 2)).external);
+    try t.expectEqualStrings("/", (try state.activate(app, 3)).navigate);
+    inline for (.{ "a b", "a=\"", "<b>", "a#b", "%", "%2", "%zz", "a\nb", "caf\xc3\xa9", "a\\b", "a|b" }) |query|
+        try t.expectError(error.InvalidQuery, validate(surfacePage(&.{.{ .link = .{ .id = 1, .label = "Page", .path = "/", .query = query } }})));
+    try t.expectError(error.InvalidQuery, validate(surfacePage(&.{.{ .link = .{ .id = 1, .label = "Out", .path = "https://example.org/", .query = "a=1", .external = true } }})));
+    const long: [max_target_bytes - 1]u8 = @splat('x');
+    try validate(surfacePage(&.{.{ .link = .{ .id = 1, .label = "Page", .path = "/", .query = long[1..] } }}));
+    try t.expectError(error.QueryTooLong, validate(surfacePage(&.{.{ .link = .{ .id = 1, .label = "Page", .path = "/", .query = &long } }})));
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
-const ui = @import("burin").ui;
+const burin = @import("burin");
+const ui = burin.ui;
 const app = @import("application").app;
 fn save(init: std.process.Init, root: []const u8, name: []const u8, data: []const u8) !void {
     const path = try std.fs.path.join(init.arena.allocator(), &.{ root, name });
@@ -21,11 +22,13 @@ pub fn main(init: std.process.Init) !void {
         std.crypto.hash.sha2.Sha256.hash(wasm, &digest, .{});
         options.wasm_sha256 = digest;
     }
+    var surface = ui.usesSurface(app.panel);
     for (app.pages, 0..) |page, i| {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const state: ui.State = .{ .page = i };
         try ui.web.documentWithOptions(app, &state, &out.writer, options);
+        surface = surface or ui.usesSurface(page.children);
         const name = ui.staticName(page.path);
         if (portable) {
             // Only the component serializer emits literal quotes here. Values
@@ -37,11 +40,12 @@ pub fn main(init: std.process.Init) !void {
                 try root.writer.writeAll("../");
             };
             var body = out.written();
-            inline for (.{ "href", "action", "src" }) |attr| {
+            inline for (.{ "href", "action", "src", "data-burin-src" }) |attr| {
                 const key = " " ++ attr ++ "=\"";
                 const prefix = try std.mem.concat(alloc, u8, &.{ key, root.written() });
                 const home = try std.mem.concat(alloc, u8, &.{ prefix, "index.html\"" });
                 body = try std.mem.replaceOwned(u8, alloc, body, key ++ "/\"", home);
+                body = try std.mem.replaceOwned(u8, alloc, body, key ++ "/?", try std.mem.concat(alloc, u8, &.{ prefix, "index.html?" }));
                 body = try std.mem.replaceOwned(u8, alloc, body, key ++ "/", prefix);
             }
             try save(init, args[1], name, body);
@@ -55,4 +59,8 @@ pub fn main(init: std.process.Init) !void {
     else
         css.written();
     try save(init, args[1], "_burin/components.css", styles);
+    if (surface) {
+        const host = "/_burin/surface-v1.js";
+        try save(init, args[1], host[1..], burin.html.navigationAsset(host).?.body);
+    }
 }

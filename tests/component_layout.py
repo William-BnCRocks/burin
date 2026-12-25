@@ -175,6 +175,53 @@ def nested_regions(browser):
         page.close()
 
 
+def portable_home(browser):
+    """Home links rendered by Wasm work on a host without directory indexes."""
+    root = Path("zig-out/regions")
+    site = "http://localhost/site/"
+    context = browser.new_context()
+    context.set_default_timeout(5000)
+    requests = []
+
+    def serve(route):
+        url = route.request.url
+        requests.append(url)
+        path = root / url.split("?")[0].removeprefix(site)
+        if not url.startswith(site) or not path.is_file():
+            return route.fulfill(status=404)
+        types = {".js": "text/javascript", ".wasm": "application/wasm"}
+        route.fulfill(path=path, content_type=types.get(path.suffix))
+
+    context.route("**/*", serve)
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(site + "index.html")
+    page.locator("main[data-burin-ready]").wait_for(state="attached")
+    page.get_by_role("link", name="Inspect").click()
+    page.wait_for_url(site + "detail.html")
+    page.wait_for_function("document.title === 'Detail'")
+    assert site + "detail.html" not in requests, "expected a view rendered by Wasm"
+    for name, target in (("All regions", "index.html"), ("More regions", "index.html?page=2")):
+        link = page.get_by_role("link", name=name)
+        href = link.get_attribute("href")
+        assert href == site + target, href
+        requests.clear()
+        tab = context.new_page()
+        tab.goto(href)
+        tab.wait_for_function("document.title === 'Regions'")
+        assert tab.url == site + target, tab.url
+        assert requests[0] == site + target, requests
+        tab.close()
+    requests.clear()
+    page.get_by_role("link", name="More regions").click()
+    page.wait_for_url(site + "index.html?page=2")
+    page.wait_for_function("document.title === 'Regions'")
+    assert not requests and not errors, (requests, errors)
+    context.close()
+    print("Portable home links passed")
+
+
 if __name__ == "__main__":
     with sync_playwright() as driver:
         # Hosted workers need an explicit WebGL backend. These are correctness tests.
@@ -187,4 +234,5 @@ if __name__ == "__main__":
             geometry(page, *size)
             print("Proof room passed", size)
         nested_regions(browser)
+        portable_home(browser)
         browser.close()

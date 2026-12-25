@@ -279,6 +279,9 @@ try ui.web.documentWithOptions(app, &state, page_writer, .{ .navigation = false 
 try ui.web.stylesheet(app, css_writer);
 ```
 
+When your server builds a different app per page, set `.styles` to a
+[path per app or an embedded stylesheet](surface.md#queries-and-styles).
+
 The options default to script-free output. The existing `ui.web.document`
 entry point keeps client navigation enabled. Both use the same component tree.
 The server handles POST requests, validates submitted values and persists changes.

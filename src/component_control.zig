@@ -26,7 +26,7 @@ pub fn find(nodes: []const Node, id: u32, form: ?Form, width: ?f32, state: ?*con
                 }
             },
             .form => |f| if (find(f.children, id, f, width, state)) |hit| return hit,
-            .link => |l| if (l.id == id) return .{ .node = n },
+            inline .link, .embed => |l| if (l.id == id) return .{ .node = n },
             .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
             .input => |f| if (f.id == id) return .{ .node = n, .form = form },
             .select => |f| if (f.id == id) return .{ .node = n, .form = form },

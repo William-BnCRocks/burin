@@ -22,17 +22,22 @@ assert(files.length > 0, "no static routes");
 for (const file of files) {
     const name = relative(site, file).replaceAll("\\", "/");
     const route = name === "index.html" ? "/" : "/" + name;
+    const html = readFileSync(file, "utf8");
     const path = new TextEncoder().encode(route);
     assert(path.length <= app.route_cap(), route + " exceeds route capacity");
     bytes(app.route_ptr(), path.length).set(path);
     const len = app.render_view(path.length);
+    // The router leaves a page with an embed or an action to the browser.
+    if (html.includes('/_burin/surface-v1.js"></script>') && app.view_native() === 1) {
+        console.log("verified", route, "as its own document");
+        continue;
+    }
     assert.equal(app.view_ok(), 1, route + " Wasm render failed");
     const body = decoder.decode(bytes(app.body_ptr(), len));
     const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
-    const html = readFileSync(file, "utf8");
     const root = "./" + "../".repeat(name.split("/").length - 1);
     const rebased = body.replace(/ (href|action|src)="\/([^"]*)"/g,
-        (_, attr, rest) => ' ' + attr + '="' + root + (rest || "index.html") + '"');
+        (_, attr, rest) => ' ' + attr + '="' + root + (/^(\?|$)/.test(rest) ? "index.html" : "") + rest + '"');
     const escaped = title.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
     assert(html.includes("<main data-burin-view>" + rebased + "</main>"), route + " body mismatch");

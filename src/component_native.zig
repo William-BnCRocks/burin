@@ -354,7 +354,13 @@ const Frame = struct {
             style = node.styled.style.overlay(style);
             node = node.styled.child.*;
         }
-        if (node == .hidden) return null;
+        if (node == .hidden or node == .action) return null;
+        // A frame's own box does not carry over to the link in its place.
+        if (node == .embed) {
+            const link = node.embed.link();
+            node = .{ .link = link };
+            style = .{};
+        }
         style = if (node == .link) ui.linkOverrides(self.app, node.link, style) else ui.nodeStyle(node).overlay(style);
         return .{ .node = node, .style = style, .layout = arrangement };
     }
@@ -365,7 +371,8 @@ const Frame = struct {
     }
 
     fn occupiesSpace(self: *const Frame, raw: ui.Node) bool {
-        return (raw.viewportContent(self.viewport_clip[2]) orelse return false) != .hidden;
+        const node = raw.viewportContent(self.viewport_clip[2]) orelse return false;
+        return node != .hidden and node != .action;
     }
 
     fn preferred(self: *Frame, raw: ui.Node) f32 {
@@ -414,7 +421,7 @@ const Frame = struct {
                 return @max(pad + img_w, cap_w);
             },
             .divider => return @max(1, dp(r.border_width)),
-            .hidden, .styled => unreachable,
+            .hidden, .styled, .embed, .action => unreachable,
         };
         return pad + self.b.atlas.measureTextStyled(text, self.textStyle(r, role, style));
     }
@@ -729,7 +736,7 @@ const Frame = struct {
             if (id != 0 and try self.target(id, action_label, caps, checked, controls.enabled(node), r)) {
                 self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
-                if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
+                if (node == .link and !node.link.external and node.link.query.len == 0 and ui.pageFor(self.app, node.link.path) == self.state.page)
                     try self.b.rectId(x, top + bounds.height - 2, w, 2, rgba(s.foreground), rgba(s.foreground), 0, 1, id);
             }
         }
@@ -2536,4 +2543,30 @@ test "identified disclosures publish a summary toggle and only open children" {
     try t.expect(!actions.findById(1).?.checked and actions.findById(2) == null);
     // Toggled twice, the frame is the original one again.
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(closed), std.mem.sliceAsBytes(b.slice()));
+}
+
+test "canvas draws an embed as a link and leaves no room for an action" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    const buf = try alloc.alloc(@import("instance.zig").Instance, 1024);
+    defer alloc.free(buf);
+    var actions = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    const embed: ui.Node = ui.styled(.{ .min_height = 600 }, .{ .embed = .{ .id = 2, .src = "/signal", .title = "Signal" } });
+    const action: ui.Node = .{ .action = .{ .id = 1, .label = "Lock", .does = .{ .pointer_lock = .{ .embed = 2 } } } };
+    var tops: [2]f32 = undefined;
+    for ([_][]const ui.Node{ &.{embed}, &.{ action, embed } }, &tops) |children, *top| {
+        const page = [_]ui.Page{.{ .path = "/", .title = "Station", .children = children }};
+        var b = kit.DrawBuilder.init(buf, &theme.DARK, ga);
+        try draw(.{ .name = "Station", .pages = &page }, &state, try viewport.ViewportMetrics.desktop(800, 600, 1), &b, &actions);
+        try t.expectEqual(1, actions.count);
+        const link = actions.findById(2).?;
+        try t.expectEqual(Item.DEFAULT_UI_LINK_CAPS, link.capabilities_mask);
+        try t.expect(link.rect[3] < 60);
+        top.* = link.rect[1];
+    }
+    try t.expectEqual(tops[0], tops[1]);
 }
