@@ -100,7 +100,7 @@ fn stage(init: std.process.Init, path: []const u8, prefix: []const u8) ![]const 
     };
     for (fonts) |font| try files.append(arena, .{
         .path = try std.mem.concat(arena, u8, &.{ prefix, font[0] }),
-        .body = try samples.woff2(arena, try samples.dejavu(arena, init.io, font[1]), 1),
+        .body = try samples.woff2(arena, try samples.dejavu(init, font[1]), 1),
     });
     return files.items;
 }

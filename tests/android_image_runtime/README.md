@@ -101,7 +101,7 @@ Run the offline guards from the repository root with a host C compiler and Zig
 0.17.1 on Linux. Set `ZIG` when the `zig` on `PATH` is another version.
 
 ```sh
-zig test tests/android_image_runtime/check_test.zig
+"${ZIG:-zig}" test tests/android_image_runtime/check_test.zig
 ```
 
 The geometry test links the Zig callback to the fixture's C emitter with a

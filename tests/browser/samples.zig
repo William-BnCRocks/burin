@@ -192,22 +192,21 @@ fn paeth(left: i16, up: i16, corner: i16) i16 {
     return if (near_up <= near_corner) up else corner;
 }
 
-const font_dirs = [_][]const u8{
-    "/usr/share/fonts/truetype/dejavu",
-    "/usr/share/fonts/dejavu-serif-fonts",
-    "/usr/share/fonts/dejavu-sans-fonts",
-    "/usr/share/fonts/dejavu",
-    "/usr/share/fonts/TTF",
-    "/usr/local/share/fonts",
-};
-
-/// The first of these DejaVu fonts that the system has.
-pub fn dejavu(arena: Allocator, io: Io, names: []const []const u8) ![]u8 {
-    for (names) |name| for (font_dirs) |dir| {
-        const path = try std.mem.concat(arena, u8, &.{ dir, "/", name });
-        return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20)) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => continue,
+/// The first of these DejaVu fonts that the system or the user has, in any directory for fonts.
+pub fn dejavu(init: std.process.Init, names: []const []const u8) ![]u8 {
+    const arena = init.arena.allocator();
+    const home = init.environ_map.get("HOME") orelse "";
+    const roots = [_][]const u8{ "/usr/share/fonts", "/usr/local/share/fonts", try std.mem.concat(arena, u8, &.{ home, "/.local/share/fonts" }) };
+    for (names) |name| for (roots) |root| {
+        var dir = Io.Dir.cwd().openDir(init.io, root, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.AccessDenied => continue,
             else => return err,
+        };
+        defer dir.close(init.io);
+        var walker = try dir.walk(arena);
+        defer walker.deinit();
+        while (try walker.next(init.io)) |entry| if (entry.kind != .directory and std.mem.eql(u8, entry.basename, name)) {
+            return dir.readFileAlloc(init.io, entry.path, arena, .limited(16 << 20));
         };
     };
     std.debug.print("found no DejaVu font named {s}\n", .{names[0]});

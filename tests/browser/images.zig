@@ -923,7 +923,7 @@ pub fn main(init: std.process.Init) !void {
         .tall = try samples.png(arena, 400, 2400, color),
         .short = try samples.png(arena, 400, 8, color),
         // The same words wrap onto many more lines once this font swaps in.
-        .font = try samples.woff2(arena, try samples.dejavu(arena, init.io, &.{ "DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf" }), 5),
+        .font = try samples.woff2(arena, try samples.dejavu(init, &.{ "DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf" }), 5),
     };
     var browser = try tabs.launch(init);
     defer browser.deinit();

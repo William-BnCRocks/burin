@@ -73,11 +73,18 @@ pub fn main(init: std.process.Init) !void {
 
     var browser = try tabs.launch(init);
     defer browser.deinit();
-    try exercise(&browser, try std.mem.concat(arena, u8, &.{ "file://", try dir.realPathFileAlloc(init.io, ".", arena), "/" }), false);
+    // A checkout may have any name, and `#` would end the path.
+    var path: std.Io.Writer.Allocating = .init(arena);
+    try std.Uri.Component.percentEncode(&path.writer, try dir.realPathFileAlloc(init.io, ".", arena), isPlain);
+    try exercise(&browser, try std.mem.concat(arena, u8, &.{ "file://", path.written(), "/" }), false);
     std.debug.print("pages opened as files passed\n", .{});
     const server = try cdp.serveDir(init.gpa, init.io, std.fs.path.dirname(args[2]).?, &.{});
     defer server.deinit();
     const base = try std.mem.concat(arena, u8, &.{ "/", std.fs.path.basename(args[2]), "/" });
     try exercise(&browser, try server.url(arena, base), true);
     std.debug.print("pages below a path passed\n", .{});
+}
+
+fn isPlain(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "-._~/", byte) != null;
 }
