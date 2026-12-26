@@ -54,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
             \\  await document.fonts.ready;
             \\  for (const own of document.getAnimations()) own.effect.getComputedTiming().endTime === Infinity ? own.cancel() : own.finish();
             \\  return !!document.querySelector("main[data-burin-view]") &&
-            \\    [...document.styleSheets].some((sheet) => sheet.href?.endsWith("/_burin/components.css"));
+            \\    [...document.styleSheets].some((sheet) => sheet.href?.endsWith("/_burin/components.css") || sheet.ownerNode?.hasAttribute("data-burin-styles"));
             \\})()
         );
         defer is_styled.deinit();

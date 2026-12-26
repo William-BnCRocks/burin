@@ -620,6 +620,7 @@ pub fn build(b: *std.Build) void {
         componentModule(b, b.path("examples/tasks.zig"), "tests/components_session_etch.zig", b.graph.host, optimize),
         componentModule(b, b.path("examples/tasks.zig"), "tests/filtered_rows.zig", b.graph.host, optimize),
         componentModule(b, b.path("tests/components_empty_select.zig"), "tests/empty_select.zig", b.graph.host, optimize),
+        componentModule(b, b.path("tests/controls_routed_site.zig"), "scripts/component_site.zig", b.graph.host, optimize),
     }) |m| {
         tests_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
@@ -2281,6 +2282,7 @@ fn addBrowserSteps(b: *std.Build, loupe: ?*std.Build.Dependency, etch_tester: *s
             .{ "tests/components_high_ids.zig", "./" },
             .{ "tests/components_command_free.zig", "./" },
         } },
+        .{ .name = "controls", .about = "copy and toggle buttons, overlays, linked images, video and code", .sites = &.{ .{ "tests/controls_site.zig", "/" }, .{ "tests/controls_routed_site.zig", "./" } } },
         .{ .name = "etch_preview", .about = "the Etch HTML tester", .sites = &.{} },
         .{ .name = "fragments", .about = "server-rendered fragments and their fallback", .sites = &.{} },
         .{ .name = "images", .about = "scroll offsets that late images and fonts clamp", .sites = &.{.{ "tests/navigation_images.zig", "/" }} },

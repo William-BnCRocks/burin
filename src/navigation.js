@@ -1,5 +1,7 @@
 // Only handle marked controls once the local Zig views are ready.
 (async () => {
+    // The document wants only the buttons below.
+    if (document.currentScript?.hasAttribute("data-burin-controls")) return;
     const main = document.querySelector("main[data-burin-view]");
     if (!main || document.querySelectorAll("main[data-burin-view]").length !== 1 ||
         document.querySelector("base") || !window.WebAssembly ||
@@ -90,17 +92,18 @@
     // pushState changes how relative URLs resolve, including persistent chrome
     // and newly rendered views before the URL updates. Resolve them explicitly.
     function pin(scope, base) {
-        const selector = portable
-            ? "a[href], form[action], img[src], audio[src], svg image[href]"
-            : "img[src], audio[src], svg image[href]";
-        for (const el of scope.querySelectorAll(selector)) {
-            const media = el.localName === "img" || el.localName === "audio" || el.localName === "image";
-            const key = el.localName === "form" ? "action" : (el.localName === "img" || el.localName === "audio") ? "src" : "href";
-            const raw = el.getAttribute(key);
-            if (portable && raw.startsWith("/") && !raw.startsWith("//"))
-                el.setAttribute(key, new URL(raw.slice(1).replace(/^(?=\?|$)/, "index.html"), root).href);
-            else if (raw.startsWith("./") || (media && !raw.startsWith("/")))
-                el.setAttribute(key, new URL(raw, base).href);
+        const assets = "img[src], audio[src], video[src], svg image[href], a[data-burin-media]";
+        for (const el of scope.querySelectorAll(portable ? "a[href], form[action], " + assets : assets)) {
+            const media = el.matches(assets);
+            const keys = { form: ["action"], img: ["src"], audio: ["src"], video: ["src", "poster"] }[el.localName] ?? ["href"];
+            for (const key of keys) {
+                const raw = el.getAttribute(key);
+                if (raw === null) continue;
+                if (portable && raw.startsWith("/") && !raw.startsWith("//"))
+                    el.setAttribute(key, new URL(raw.slice(1).replace(/^(?=\?|$)/, "index.html"), root).href);
+                else if (raw.startsWith("./") || (media && !raw.startsWith("/")))
+                    el.setAttribute(key, new URL(raw, base).href);
+            }
         }
     }
     pin(document, location.href);
@@ -1174,3 +1177,117 @@
     }
     main.setAttribute("data-burin-ready", "");
 })().catch(() => { /* Static links and forms remain usable without Wasm. */ });
+
+// Copy and toggle buttons. They need neither Wasm nor the router above, so a
+// server-rendered document can link this script just for them. Listeners stay
+// on the document and also serve what a fragment, visit or update brings in.
+(() => {
+    const page = document.documentElement;
+    if (page.hasAttribute("data-burin-controls")) return;
+    // Without this attribute the stylesheet hides both kinds of button.
+    page.setAttribute("data-burin-controls", "");
+
+    function relabel(button, active) {
+        const { burinLabel, burinActiveLabel } = button.dataset;
+        const label = active ? burinActiveLabel : burinLabel;
+        if (label && button.textContent !== label) button.textContent = label;
+    }
+
+    // Tells assistive tools about a copy, which moves no focus.
+    const status = document.createElement("span");
+    status.setAttribute("role", "status");
+    status.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+    const timers = new WeakMap();
+    async function copy(button) {
+        const text = button.dataset.burinCopy;
+        try {
+            await navigator.clipboard.writeText(text);
+        } catch {
+            // Plain HTTP has no clipboard API, and a policy can refuse it.
+            if (!copySelection(button, text)) return;
+        }
+        if (!button.dataset.burinActiveLabel) return;
+        clearTimeout(timers.get(button));
+        relabel(button, true);
+        if (!status.isConnected) document.body.append(status);
+        status.textContent = button.dataset.burinActiveLabel;
+        timers.set(button, setTimeout(() => {
+            relabel(button, false);
+            status.textContent = "";
+        }, 2000));
+    }
+    function copySelection(button, text) {
+        const holder = document.activeElement;
+        const field = document.createElement("textarea");
+        field.value = text;
+        field.readOnly = true;
+        field.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+        (button.parentNode ?? document.body).append(field);
+        field.select();
+        let copied = false;
+        try {
+            copied = document.execCommand("copy");
+        } catch { /* Not copied, so the label stays. */ }
+        field.remove();
+        holder?.focus?.({ preventScroll: true });
+        return copied;
+    }
+
+    const summaryOf = details => details.querySelector(":scope > summary");
+    const targetOf = button => document.querySelector(
+        `.burin details > summary[data-burin-id="${button.dataset.burinToggle}"]`)?.parentElement;
+    // An open disclosure inside a closed one shows nothing.
+    const isOpen = details => !!details?.open && !details.parentElement.closest("details:not([open])");
+    function sync() {
+        for (const button of document.querySelectorAll("button[data-burin-toggle]")) {
+            const active = isOpen(targetOf(button));
+            button.setAttribute("aria-expanded", String(active));
+            relabel(button, active);
+        }
+    }
+    const openers = new WeakMap();
+    function open(details, button) {
+        for (let at = details; at; at = at.parentElement.closest("details")) at.open = true;
+        if (!details.hasAttribute("data-burin-overlay")) return;
+        openers.set(details, button);
+        details.querySelector(":scope > [data-burin-box]").focus({ preventScroll: true });
+    }
+    function close(details) {
+        const summary = summaryOf(details), opener = openers.get(details);
+        const inside = details.contains(document.activeElement);
+        openers.delete(details);
+        details.open = false;
+        // Return the keyboard to where it came from, never into the closed box.
+        if (inside) (opener?.isConnected && !details.contains(opener) ? opener : summary).focus({ preventScroll: true });
+    }
+
+    document.addEventListener("click", event => {
+        const button = event.target.closest?.("button[data-burin-copy], button[data-burin-toggle]");
+        if (!button || event.defaultPrevented) return;
+        if (button.hasAttribute("data-burin-copy")) return void copy(button);
+        const details = targetOf(button);
+        if (!details) return;
+        if (isOpen(details)) close(details);
+        else open(details, button);
+        sync();
+    });
+    document.addEventListener("keydown", event => {
+        // A dialog above the page handles its own Escape.
+        if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.target.closest?.("dialog[open]")) return;
+        // An open overlay can be hidden at this width. It keeps its state, and the key goes to the one on show.
+        const details = Array.from(document.querySelectorAll("details[data-burin-overlay][open]"))
+            .filter(node => isOpen(node) && node.querySelector(":scope > [data-burin-box]")?.getClientRects().length).at(-1);
+        if (!details) return;
+        event.preventDefault();
+        close(details);
+        sync();
+    });
+    // A summary, the server or a local update can switch a disclosure as well.
+    document.addEventListener("toggle", event => {
+        // Its next opener may be another one.
+        if (!event.target.open) openers.delete(event.target);
+        sync();
+    }, { capture: true });
+    new MutationObserver(sync).observe(page, { childList: true, subtree: true });
+    sync();
+})();

@@ -420,9 +420,15 @@ const Frame = struct {
                     0;
                 return @max(pad + img_w, cap_w);
             },
-            .audio => |aud| {
-                const cap_w: f32 = if (aud.caption.len != 0) self.preferred(.{ .caption = aud.caption }) else 0;
-                return @max(pad + self.b.atlas.measureTextStyled(aud.label, self.textStyle(r, role, style)), cap_w);
+            inline .audio, .video => |clip| {
+                const cap_w: f32 = if (clip.caption.len != 0) self.preferred(.{ .caption = clip.caption }) else 0;
+                return @max(pad + self.b.atlas.measureTextStyled(clip.label, self.textStyle(r, role, style)), cap_w);
+            },
+            .code => |code| {
+                var width: f32 = 0;
+                var lines = std.mem.splitScalar(u8, code.text, '\n');
+                while (lines.next()) |line| width = @max(width, self.b.atlas.measureTextStyled(line, self.textStyle(r, role, style)));
+                return pad + width;
             },
             .audio_deck => |deck| deck.label,
             .divider => return @max(1, dp(r.border_width)),
@@ -672,16 +678,17 @@ const Frame = struct {
         switch (node) {
             .image => |img| return self.media(.{ .image = img }, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
             .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
-            .audio => |aud| {
+            // A canvas plays nothing, so it names the clip instead.
+            inline .audio, .video => |clip| {
                 const s = ui.resolve(self.app, role, overrides);
                 const bounds = try self.box();
                 const pad = padding(s, w);
                 const inner = w - 2 * pad;
                 if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
-                const text_h = try self.paragraph(aud.label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment);
+                const text_h = try self.paragraph(clip.label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment);
                 bounds.text_height = text_h;
                 bounds.height = @max(dp(s.min_height), 2 * pad + text_h);
-                const caption: f32 = if (aud.caption.len != 0) try self.render(.{ .caption = aud.caption }, x, y + bounds.height, w) else 0;
+                const caption: f32 = if (clip.caption.len != 0) try self.render(.{ .caption = clip.caption }, x, y + bounds.height, w) else 0;
                 return bounds.height + caption;
             },
             .audio_deck => |deck| {
@@ -720,6 +727,7 @@ const Frame = struct {
         const label = switch (node) {
             .divider => "",
             .badge, .heading, .title, .text, .caption, .alert, .status => |v| v,
+            .code => |code| code.text,
             inline .textarea, .input, .select, .checkbox => |v| v.label,
             inline .submit, .palette_button => |v| v.label,
             .link => |v| v.label,
@@ -2597,4 +2605,46 @@ test "canvas draws an embed as a link and leaves no room for an action" {
         top.* = link.rect[1];
     }
     try t.expectEqual(tops[0], tops[1]);
+}
+
+test "canvas names a video, draws code and omits copy and toggle" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    const buf = try alloc.alloc(@import("instance.zig").Instance, 1024);
+    defer alloc.free(buf);
+    var actions = a11y.ActionSurface.init(1);
+    // The link below moves with the height that each node takes.
+    const link: ui.Node = .{ .link = .{ .id = 9, .label = "Next", .path = "/" } };
+    const box: ui.Node = .{ .disclosure = .{ .id = 3, .summary = "More", .overlay = true, .children = &.{.{ .link = .{ .id = 4, .label = "Inner", .path = "/" } }} } };
+    const copy: ui.Node = .{ .action = .{ .id = 1, .label = "Copy", .does = .{ .copy = .{ .text = "a" } } } };
+    const toggle: ui.Node = .{ .action = .{ .id = 2, .label = "More", .does = .{ .toggle = .{ .disclosure = 3 } } } };
+    var tops: [6]f32 = undefined;
+    for ([_][]const ui.Node{
+        &.{ box, link },
+        &.{ copy, toggle, box, link },
+        &.{ box, .{ .code = .{ .text = "a" } }, link },
+        &.{ box, .{ .code = .{ .text = "a\nb\nc" } }, link },
+        &.{ box, .{ .video = .{ .src = "/a.mp4", .label = "Tour" } }, link },
+        &.{ box, .{ .row = &.{ .{ .video = .{ .src = "/a.mp4", .label = "Tour", .caption = "Long" } }, .{ .code = .{ .text = "a\nbb" } } } }, link },
+    }, &tops) |children, *top| {
+        var state: ui.State = .{};
+        const page = [_]ui.Page{.{ .path = "/", .title = "Media", .children = children }};
+        const app: ui.App = .{ .name = "Media", .pages = &page };
+        var b = kit.DrawBuilder.init(buf, &theme.DARK, ga);
+        const size = try viewport.ViewportMetrics.desktop(800, 600, 1);
+        try draw(app, &state, size, &b, &actions);
+        try t.expectEqual(2, actions.count);
+        top.* = actions.findById(9).?.rect[1];
+        // The summary opens the box in place.
+        _ = try state.activate(app, 3);
+        b = kit.DrawBuilder.init(buf, &theme.DARK, ga);
+        try draw(app, &state, size, &b, &actions);
+        try t.expect(actions.findById(4) != null);
+    }
+    try t.expectEqual(tops[0], tops[1]);
+    try t.expect(tops[2] > tops[0] and tops[3] > tops[2] + 20);
+    try t.expect(tops[4] > tops[0] and tops[5] > tops[4]);
 }

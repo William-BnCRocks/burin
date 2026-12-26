@@ -53,6 +53,46 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin [data-burin-fit]:is(img, [width]):not([height]) { height: fit-content }
 .burin [data-burin-fit="cover"] { object-fit: cover }
 .burin [data-burin-blend="multiply"] { mix-blend-mode: multiply }
+/* A link to the full image takes only the image's own space. */
+.burin a[data-burin-media] { display: block; width: fit-content; max-width: 100%; min-height: 0; padding: 0; border: 0; background: none }
+.burin [data-burin-layer="images"] > a[data-burin-media] > [data-burin-fit] { width: 100%; height: 100% }
+.burin [data-burin-video] > figcaption { margin-top: .45rem }
+.burin [data-burin-video] video { display: block; max-width: 100%; height: auto; background: #000; border-radius: inherit }
+.burin [data-burin-video] video:not([width]) { width: 100% }
+.burin pre[data-burin-code] { margin: 0; min-width: 0; max-width: 100%; overflow-x: auto; white-space: pre; overflow-wrap: normal; tab-size: 4 }
+.burin pre > code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: inherit }
+/* The summary reaches over the padding around it, so a press anywhere there
+   counts. A closed disclosure keeps its size. An open one gets the role's gap. */
+.burin summary {
+  min-height: 44px;
+  align-content: center;
+  margin: calc(-1 * var(--burin-inset, 0px));
+  padding: var(--burin-inset, 0px);
+  cursor: pointer;
+}
+.burin details[open]:not([data-burin-overlay]) > summary { margin-bottom: 0 }
+/* While the box is open its summary covers the page, so a press outside closes
+   it without scripts. */
+.burin [data-burin-overlay][open] > summary::before { content: ""; position: fixed; inset: 0; z-index: 2; background: #0006; cursor: default }
+.burin [data-burin-box] {
+  position: fixed;
+  z-index: 3;
+  inset: 0;
+  margin: auto;
+  width: min(34rem, 100% - 2rem);
+  height: fit-content;
+  max-height: calc(100dvh - 2rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: .6rem;
+  /* Opaque even when the app's own background is not. */
+  background: linear-gradient(var(--burin-paper, Canvas) 0 0), Canvas;
+}
+/* Copy and toggle buttons need their script. */
+html:not([data-burin-controls]) .burin :is([data-burin-copy], [data-burin-toggle]) { display: none !important }
+.burin :is([data-burin-copy], [data-burin-toggle]):disabled { opacity: .5; cursor: not-allowed; box-shadow: none }
 .burin [data-burin-audio-deck] {
   display: flex;
   flex-direction: column;

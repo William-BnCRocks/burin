@@ -286,6 +286,19 @@ The options default to script-free output. The existing `ui.web.document`
 entry point keeps client navigation enabled. Both use the same component tree.
 The server handles POST requests, validates submitted values and persists changes.
 
+The same options set the page's `icon`, `color_scheme` and opaque `theme_color`.
+An app module can export them for its generated site. The build writes the
+stylesheet to the path in `.styles.linked`.
+
+```zig
+pub const document_options: ui.web.DocumentOptions = .{
+    .navigation = true,
+    .icon = "/icon.svg",
+    .color_scheme = .light_dark,
+    .theme_color = 0x165d53ff,
+};
+```
+
 See the public [consumer test](consumer_smoke/src/main.zig) for a complete form.
 Use `.input` with `.text`, `.email` or `.search`, `.select` for a single choice,
 and `.checkbox` for an optional value. Unchecked boxes are omitted from the POST.
@@ -330,6 +343,39 @@ image descriptions as text. Canvas needs a matching image atlas entry.
 Use `.alert` for urgent messages and `.status` for routine updates. Browser
 email validation and live-region announcements are HTML features. Validate
 data in the receiving application on every target.
+
+### Media, code and local buttons
+
+```zig
+const ui = @import("burin").ui;
+const report = [_]ui.Node{
+    .{ .image = .{ .src = "/plan-small.png", .alt = "Floor plan", .lazy = true, .href = "/plan.png" } },
+    .{ .video = .{ .src = "/tour.mp4", .label = "Tour", .poster = "/tour.jpg", .caption = "Two minutes" } },
+    .{ .code = .{ .label = "Response", .text = "{\"ok\": true}" } },
+    .{ .action = .{ .id = 1, .label = "Copy link", .active_label = "Copied", .does = .{ .copy = .{ .text = "https://example.org/plan" } } } },
+    .{ .action = .{ .id = 2, .label = "Show filters", .active_label = "Hide filters", .does = .{ .toggle = .{ .disclosure = 3 } } } },
+    .{ .disclosure = .{ .id = 3, .summary = "Filters", .overlay = true, .children = &.{.{ .text = "Every filter" }} } },
+};
+```
+
+- An image with `.href` opens that address in a new tab and needs an `.alt`.
+  `.lazy` waits until the reader comes near.
+- Addresses in `.href`, `.video` and `.audio` are local paths or `https://` with
+  a host and a path or query. Anything else returns `error.InvalidPath`.
+- `.code` keeps spaces and line breaks. Long lines scroll sideways.
+- `.copy` puts its text on the clipboard and shows `.active_label` for two
+  seconds. The label stays as it was when the browser refuses.
+- `.toggle` opens or closes the disclosure with that ID on the same page or in
+  the panel. An unknown ID returns `error.UnknownDisclosure`.
+- `.overlay` shows an open disclosure in a box above the page. Escape or a
+  press outside closes it, and the press also works without scripts. Escape
+  skips an overlay that the current width hides.
+
+An app with either button links `/_burin/navigation-v1.js` on every page, even
+without `.navigation`. It then loads no Wasm. Serve it through
+`burin.html.navigationAsset`. Without scripts these buttons are hidden, and the
+summary still opens its disclosure. Native widgets and canvas omit the buttons,
+show media as its label and caption, and open an overlay in place.
 
 ### Dense content, forms and choices
 

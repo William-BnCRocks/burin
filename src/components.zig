@@ -62,7 +62,16 @@ pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "o
 /// children because nothing can toggle it there. A nonzero `id` makes the
 /// summary a toggle in every tier. `open` is then only the initial state,
 /// and children and their actions are published only while it is open.
-pub const Disclosure = struct { summary: Text, children: []const Node, open: bool = false, id: u32 = 0 };
+pub const Disclosure = struct {
+    summary: Text,
+    children: []const Node,
+    open: bool = false,
+    id: u32 = 0,
+    /// Browsers show open children in a box above the page. The summary, a
+    /// press outside the box or a toggle action closes it, and Escape does
+    /// where scripts run. Every other host opens the children in place.
+    overlay: bool = false,
+};
 /// Zero-based cell in a regular sprite sheet. Cell aspect is width:height
 /// (square icons by default), independent of the requested display size.
 pub const Sprite = struct {
@@ -83,9 +92,19 @@ pub const Image = struct {
     fit: enum { contain, cover } = .contain,
     blend: enum { normal, multiply } = .normal,
     sprite: ?Sprite = null,
+    /// Let the browser wait with loading until the image is near the viewport.
+    /// Set both sizes so that nothing moves then. A sprite always loads at once.
+    lazy: bool = false,
+    /// Address that a press on the image opens in a new tab, such as the full
+    /// size. It needs an alt as its name. Only browsers offer it.
+    href: ?Text = null,
 
     fn check(self: Image) !void {
         try checkText(self.alt);
+        if (self.href) |href| {
+            try name(self.alt);
+            try mediaAddress(href);
+        }
         if (self.src.len == 0 or self.src[self.src.len - 1] == '/') return error.InvalidPath;
         try assetPath(self.src);
         if (self.width == 0 or self.height == 0) return error.InvalidImageSize;
@@ -110,14 +129,7 @@ pub const Audio = struct {
     fn check(self: Audio) !void {
         try name(self.label);
         try checkText(self.caption);
-        if (self.src.len == 0 or self.src[self.src.len - 1] == '/') return error.InvalidPath;
-        if (std.mem.startsWith(u8, self.src, "https://")) {
-            if (self.src.len == "https://".len) return error.InvalidPath;
-            try checkText(self.src);
-            for (self.src) |ch| if (ch <= 0x20 or ch == 0x7f) return error.InvalidPath;
-        } else {
-            try audioAssetPath(self.src);
-        }
+        try mediaAddress(self.src);
         if (self.group.len != 0) try validateFragment(self.group);
         if (self.hotkey) |hk| {
             const upper = std.ascii.toUpper(hk);
@@ -129,6 +141,34 @@ pub const Audio = struct {
         if (self.peak_dbfs_tenth) |v| if (v < -1200 or v > 120) return error.InvalidAudioMetadata;
         if (self.target_lufs_tenth) |v| if (v < -1200 or v > 0) return error.InvalidAudioMetadata;
     }
+};
+/// Same-origin or HTTPS video with the browser's own controls. Other hosts show
+/// the label and caption.
+pub const Video = struct {
+    src: Text,
+    /// Accessible name of the player.
+    label: Text,
+    /// Picture shown before playback. Same rules as `src`.
+    poster: Text = "",
+    caption: Text = "",
+    /// Reserve the frame before the video loads. Without a width it fills its track.
+    width: ?u16 = null,
+    height: ?u16 = null,
+
+    fn check(self: Video) !void {
+        try name(self.label);
+        try checkText(self.caption);
+        try mediaAddress(self.src);
+        if (self.poster.len != 0) try mediaAddress(self.poster);
+        if (self.width == 0 or self.height == 0) return error.InvalidVideoSize;
+    }
+};
+/// Preformatted text such as JSON or a log. Browsers keep every line whole and
+/// scroll sideways. Other hosts wrap long lines.
+pub const Code = struct {
+    text: Text,
+    /// Accessible name of the scrolling region. Omit it for short text.
+    label: Text = "",
 };
 /// Synchronized control bar for a named group of Audio nodes sharing `group`.
 pub const AudioDeck = struct {
@@ -177,13 +217,14 @@ pub const Embed = struct {
         return .{ .id = self.id, .label = self.title, .path = self.src, .external = true };
     }
 };
-/// A push button for something only a browser can do to an embed on the same
-/// page. It stays hidden where the browser or device cannot do it, and other
-/// hosts omit it. The pressed state follows what the browser reports.
+/// A push button for something only a browser does. It stays hidden where the
+/// browser or device cannot do it, and other hosts omit it. Its state follows
+/// what the browser reports.
 pub const Action = struct {
     id: u32,
     label: Text,
-    /// Replaces the label while active. Omit to keep one label.
+    /// Replaces the label while active, or for two seconds after a copy. Omit
+    /// to keep one label.
     active_label: Text = "",
     /// Set to false to show the button greyed out.
     enabled: bool = true,
@@ -199,11 +240,21 @@ pub const Action = struct {
         /// Lock the pointer to the embedded page's own lock target, or to its
         /// largest canvas. Disable it for pages that read absolute positions.
         pointer_lock: struct { embed: u32 },
+        /// Put this text on the clipboard. Without the clipboard API, as on
+        /// plain HTTP, it uses the older copy command. The label changes only
+        /// after the text was copied.
+        copy: struct { text: Text },
+        /// Open or close the identified disclosure on the same page or in the
+        /// panel. Opening also opens the disclosures around it.
+        toggle: struct { disclosure: u32 },
     },
 
-    pub fn embed(self: Action) u32 {
+    /// The embed that this acts on. Copy and toggle need none, so they work
+    /// inside fragments, sessions and pages that the client router opens.
+    pub fn embed(self: Action) ?u32 {
         return switch (self.does) {
-            inline else => |does| does.embed,
+            inline .fullscreen, .pointer_lock => |does| does.embed,
+            .copy, .toggle => null,
         };
     }
 };
@@ -239,6 +290,8 @@ pub const Node = union(enum) {
     palette_button: PaletteButton,
     embed: Embed,
     action: Action,
+    video: Video,
+    code: Code,
 
     /// Resolve a validated wrapper chain using the outermost layout.
     pub fn viewportContent(self: Node, width: ?f32) ?Node {
@@ -623,7 +676,7 @@ pub fn nodeRole(node: Node) Role {
     return switch (node) {
         .styled, .hidden => unreachable,
         .badge => .caption,
-        .divider, .image, .figure, .audio => .text,
+        .divider, .image, .figure, .audio, .video, .code => .text,
         .audio_deck => .card,
         .palette_button, .action => .submit,
         .list, .fragment, .embed => .column,
@@ -652,6 +705,7 @@ pub fn nodeStyle(node: Node) Style {
         .link => |l| if (l.active) .{ .weight = 700 } else .{},
         // A frame has no natural height. A track or explicit style overrides it.
         .embed => .{ .min_height = 240 },
+        .code => .{ .background = 0x80909026, .padding = 12, .radius = 6, .font_size = 14 },
         .submit => |b| switch (b.variant) {
             .primary => .{},
             .secondary => .{ .background = 0xe7efebff, .foreground = 0x172e35ff },
@@ -692,13 +746,85 @@ fn assetPath(path: Text) !void {
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
 }
+/// A same-origin asset path or a complete https:// address.
+fn mediaAddress(address: Text) !void {
+    if (address.len == 0 or address[address.len - 1] == '/') return error.InvalidPath;
+    if (!std.mem.startsWith(u8, address, "https://")) return mediaPath(address);
+    try checkText(address);
+    try httpsAddress(address["https://".len..]);
+}
+/// Everything after https://. It needs a host and then a path or a query,
+/// because the bare host names no file. Browsers refuse credentials in media.
+fn httpsAddress(rest: Text) !void {
+    const end = std.mem.findAny(u8, rest, "/?#") orelse return error.InvalidPath;
+    if (rest[end] == '#') return error.InvalidPath;
+    try authority(rest[0..end]);
+    for (rest[end..], end..) |ch, i| switch (ch) {
+        0...0x20, 0x7f, '\\' => return error.InvalidPath,
+        '%' => if (rest.len - i < 3 or !isHexDigit(rest[i + 1]) or !isHexDigit(rest[i + 2])) return error.InvalidPath,
+        else => {},
+    };
+}
+/// A host name, IPv4 address or bracketed IPv6 address, and maybe a port.
+fn authority(text: Text) !void {
+    var host = text;
+    if (std.mem.startsWith(u8, text, "[")) {
+        const close = std.mem.findScalar(u8, text, ']') orelse return error.InvalidPath;
+        try ip6(text[1..close]);
+        if (close + 1 == text.len) return;
+        if (text[close + 1] != ':') return error.InvalidPath;
+        return port(text[close + 2 ..]);
+    }
+    if (std.mem.findScalar(u8, text, ':')) |colon| {
+        try port(text[colon + 1 ..]);
+        host = text[0..colon];
+    }
+    // One final dot marks a fully qualified name.
+    if (std.mem.endsWith(u8, host, ".")) host = host[0 .. host.len - 1];
+    if (host.len == 0 or host.len > 253) return error.InvalidPath;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return error.InvalidPath;
+        // Browsers encode an international name themselves.
+        for (label) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch < 0x80) return error.InvalidPath;
+    }
+}
+/// Eight groups of hex digits, or fewer around one double colon.
+fn ip6(text: Text) !void {
+    const gap = std.mem.find(u8, text, "::") orelse {
+        if (try hexGroups(text) != 8) return error.InvalidPath;
+        return;
+    };
+    if (try hexGroups(text[0..gap]) + try hexGroups(text[gap + 2 ..]) > 7) return error.InvalidPath;
+}
+fn hexGroups(text: Text) !usize {
+    if (text.len == 0) return 0;
+    var count: usize = 0;
+    var groups = std.mem.splitScalar(u8, text, ':');
+    while (groups.next()) |group| : (count += 1) {
+        if (group.len == 0 or group.len > 4) return error.InvalidPath;
+        for (group) |ch| if (!isHexDigit(ch)) return error.InvalidPath;
+    }
+    return count;
+}
+fn port(digits: Text) !void {
+    if (digits.len == 0) return error.InvalidPath;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPath;
+    _ = std.fmt.parseInt(u16, digits, 10) catch return error.InvalidPath;
+}
+/// Accept an asset that every page of a site can name the same way: a
+/// root-relative path or a complete https:// address.
+pub fn sharedAsset(address: Text) !void {
+    if (!std.mem.startsWith(u8, address, "https://") and !std.mem.startsWith(u8, address, "/")) return error.InvalidPath;
+    try mediaAddress(address);
+}
 fn isHexDigit(ch: u8) bool {
     return std.ascii.isHex(ch);
 }
 fn hexVal(ch: u8) u8 {
     return if (ch >= '0' and ch <= '9') ch - '0' else std.ascii.toLower(ch) - 'a' + 10;
 }
-fn audioAssetPath(path: Text) !void {
+fn mediaPath(path: Text) !void {
     if (std.mem.find(u8, path, "//") != null) return error.InvalidPath;
     var i: usize = 0;
     while (i < path.len) : (i += 1) {
@@ -739,11 +865,28 @@ fn childrenOf(node: Node) []const Node {
     };
 }
 
-/// Whether a validated tree needs the browser host for embeds and actions.
+/// Whether a validated tree needs the browser host for embeds and their actions.
 pub fn usesSurface(nodes: []const Node) bool {
     for (nodes) |raw| {
         const n = raw.viewportContent(null).?;
-        if (n == .embed or n == .action or usesSurface(childrenOf(n))) return true;
+        if (n == .embed or (n == .action and n.action.embed() != null) or usesSurface(childrenOf(n))) return true;
+    }
+    return false;
+}
+
+/// Whether a validated tree has a copy or toggle action.
+pub fn usesControls(nodes: []const Node) bool {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(null).?;
+        if ((n == .action and n.action.embed() == null) or usesControls(childrenOf(n))) return true;
+    }
+    return false;
+}
+
+fn hasDisclosure(nodes: []const Node, id: u32) bool {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(null).?;
+        if ((n == .disclosure and n.disclosure.id == id) or hasDisclosure(childrenOf(n), id)) return true;
     }
     return false;
 }
@@ -756,13 +899,17 @@ fn hasEmbed(nodes: []const Node, id: u32) bool {
     return false;
 }
 
-/// Every action needs its embed in the same document: a page and the panel.
-fn checkActions(nodes: []const Node, page: Page, panel: []const Node) error{UnknownEmbed}!void {
+/// Every action needs its target in the same document: a page and the panel.
+fn checkActions(nodes: []const Node, page: Page, panel: []const Node) error{ UnknownEmbed, UnknownDisclosure }!void {
     for (nodes) |raw| {
         const n = raw.viewportContent(null).?;
         if (n == .action) {
-            const id = n.action.embed();
-            if (!hasEmbed(page.children, id) and !hasEmbed(panel, id)) return error.UnknownEmbed;
+            if (n.action.embed()) |id| {
+                if (!hasEmbed(page.children, id) and !hasEmbed(panel, id)) return error.UnknownEmbed;
+            } else if (n.action.does == .toggle) {
+                const id = n.action.does.toggle.disclosure;
+                if (id == 0 or (!hasDisclosure(page.children, id) and !hasDisclosure(panel, id))) return error.UnknownDisclosure;
+            }
         }
         try checkActions(childrenOf(n), page, panel);
     }
@@ -957,7 +1104,7 @@ const Check = struct {
                 inline .link, .textarea, .input, .select, .checkbox, .submit, .palette_button, .embed, .action => |c| {
                     if (!self.ids.add(c.id)) return error.InvalidId;
                 },
-                .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure, .audio, .audio_deck => {},
+                .heading, .title, .text, .caption, .alert, .status, .badge, .divider, .hidden, .image, .figure, .audio, .audio_deck, .video, .code => {},
             }
         }
     }
@@ -1000,6 +1147,11 @@ const Check = struct {
             },
             .audio => |aud| try aud.check(),
             .audio_deck => |deck| try deck.check(),
+            .video => |v| try v.check(),
+            .code => |c| {
+                try checkText(c.text);
+                try checkText(c.label);
+            },
             .fragment => |f| {
                 try validateFragment(f.id);
                 var body = scope;
@@ -1013,12 +1165,19 @@ const Check = struct {
                 try local(e.src);
             },
             .action => |a| {
-                if (scope.fragment) return error.SurfaceInFragment;
+                if (scope.fragment and a.embed() != null) return error.SurfaceInFragment;
                 try self.add(a.id, a.label);
                 try checkText(a.active_label);
-                if (a.does == .fullscreen) {
-                    try name(a.does.fullscreen.hint);
-                    try name(a.does.fullscreen.touch_hint);
+                switch (a.does) {
+                    .fullscreen => |f| {
+                        try name(f.hint);
+                        try name(f.touch_hint);
+                    },
+                    .copy => |c| {
+                        if (c.text.len == 0) return error.EmptyCopyText;
+                        try checkText(c.text);
+                    },
+                    .pointer_lock, .toggle => {},
                 }
                 self.actions += 1;
             },
@@ -2820,4 +2979,124 @@ test "audio and audio_deck nodes validate asset paths, groups, hotkeys, and loud
         } },
     } };
     try validate(multi_page);
+}
+
+test "images link, videos and code validate their addresses, names and sizes" {
+    const t = std.testing;
+    const image: Image = .{ .src = "/a.png", .alt = "Chart", .lazy = true, .href = "/full/a%20b.png" };
+    const video: Video = .{ .src = "https://media.example.org/a.mp4?v=1", .label = "Tour", .poster = "/a.png", .width = 640, .height = 360 };
+    const Fixture = struct {
+        fn check(node: Node) !void {
+            return validate(.{ .name = "Media", .pages = &.{.{ .path = "/", .title = "Media", .children = &.{node} }} });
+        }
+    };
+    try Fixture.check(.{ .image = image });
+    try Fixture.check(.{ .figure = .{ .image = image, .caption = "Chart" } });
+    try Fixture.check(.{ .video = video });
+    try Fixture.check(.{ .code = .{ .text = "" } });
+    try t.expectEqual(Role.text, nodeRole(.{ .video = video }));
+    try t.expectEqual(Role.text, nodeRole(.{ .code = .{ .text = "" } }));
+    for ([_]Text{ "", "/full/", "//host/a.png", "javascript:alert(1)", "http://host/a.png", "data:image/png,x", "/../a.png", "/a.png\"", "/%2e%2e/a.png", "https://", "https://bad host/a.png" }) |bad| {
+        var link = image;
+        link.href = bad;
+        try t.expectError(error.InvalidPath, Fixture.check(.{ .image = link }));
+        try t.expectError(error.InvalidPath, Fixture.check(.{ .figure = .{ .image = link } }));
+        var movie = video;
+        movie.src = bad;
+        try t.expectError(error.InvalidPath, Fixture.check(.{ .video = movie }));
+        if (bad.len == 0) continue; // Without a poster there is nothing to check.
+        movie = video;
+        movie.poster = bad;
+        try t.expectError(error.InvalidPath, Fixture.check(.{ .video = movie }));
+        try t.expectError(error.InvalidPath, sharedAsset(bad));
+    }
+    try sharedAsset("/icon.svg");
+    try sharedAsset("https://cdn.example.org/icon.svg?v=2");
+    try t.expectError(error.InvalidPath, sharedAsset("icon.svg"));
+    try t.expectError(error.EmptyName, Fixture.check(.{ .image = .{ .src = "/a.png", .alt = " ", .href = "/a.png" } }));
+    try t.expectError(error.EmptyName, Fixture.check(.{ .video = .{ .src = "/a.mp4", .label = "" } }));
+    try t.expectError(error.InvalidVideoSize, Fixture.check(.{ .video = .{ .src = "/a.mp4", .label = "A", .width = 0 } }));
+    try t.expectError(error.InvalidText, Fixture.check(.{ .code = .{ .text = "\xff" } }));
+    try t.expectError(error.InvalidText, Fixture.check(.{ .code = .{ .text = "a", .label = "\x00" } }));
+}
+
+test "an https:// address of media or metadata needs a well-formed host and a file" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn check(node: Node) !void {
+            return validate(.{ .name = "Media", .pages = &.{.{ .path = "/", .title = "Media", .children = &.{node} }} });
+        }
+        fn all(address: Text) ![5]?anyerror {
+            var out: [5]?anyerror = @splat(null);
+            for ([_]Node{
+                .{ .image = .{ .src = "/a.png", .alt = "A", .href = address } },
+                .{ .video = .{ .src = address, .label = "A" } },
+                .{ .video = .{ .src = "/a.mp4", .label = "A", .poster = address } },
+                .{ .audio = .{ .src = address, .label = "A" } },
+            }, out[0..4]) |node, *result| check(node) catch |err| {
+                result.* = err;
+            };
+            sharedAsset(address) catch |err| {
+                out[4] = err;
+            };
+            return out;
+        }
+    };
+    const long: [64]u8 = @splat('a');
+    const no_host = [_]Text{ "https://", "https:///a.png", "https://?a.png", "https://#a.png", "https://:443/a.png", "https://./a.png" };
+    const no_file = [_]Text{ "https://example.org", "https://example.org#a", "https://example.org:443" };
+    const bad_host = [_]Text{
+        "https://.org/a.png",    "https://a..org/a.png", "https://a.org../a.png",        "https://a b/a.png",
+        "https://a%20b/a.png",   "https://@a.org/a.png", "https://me:pw@a.org/a.png",    "https://a.org\\@b.org/a.png",
+        "https://[/a.png",       "https://[]/a.png",     "https://[::1/a.png",           "https://[::1]x/a.png",
+        "https://[a.org]/a.png", "https://::1/a.png",    "https://[fe80::1%eth0]/a.png", "https://" ++ long ++ ".org/a.png",
+    };
+    const bad_ip = [_]Text{ "https://[1:2:3:4:5:6:7]/a.png", "https://[1:2:3:4:5:6:7:8:9]/a.png", "https://[1::2::3]/a.png", "https://[:::]/a.png", "https://[1:2:3:4::5:6:7:8]/a.png", "https://[12345::]/a.png", "https://[:1]/a.png" };
+    const bad_port = [_]Text{ "https://a.org:/a.png", "https://a.org:x/a.png", "https://a.org:+1/a.png", "https://a.org:65536/a.png", "https://[::1]:/a.png" };
+    const bad_path = [_]Text{ "https://a.org/a\\b.png", "https://a.org/a%2.png", "https://a.org/a%zz.png", "https://a.org/a.png%", "https://a.org/\x7f.png" };
+    for (no_host ++ no_file ++ bad_host ++ bad_ip ++ bad_port ++ bad_path) |bad| for (try Fixture.all(bad)) |result| {
+        errdefer std.debug.print("accepted {s}\n", .{bad});
+        try t.expectEqual(@as(?anyerror, error.InvalidPath), result);
+    };
+    for ([_]Text{
+        "https://localhost/a.png", "https://a.org./a.png",                   "https://a-b.my_cdn.org:8443/a.png",                 "https://a.org?id=1",
+        "https://127.0.0.1/a.png", "https://[2001:db8::1]/a.png",            "https://[::1]:8443/a.png",                          "https://[1:2:3:4:5:6:7:8]/a.png",
+        "https://[fe80::]/a.png",  "https://b\u{fc}cher.example/\u{fc}.png", "https://a.org/a%20b.png?u=https://b.org/x@y:z#t=1", "https://" ++ long[1..] ++ ".org/a.png",
+    }) |good| for (try Fixture.all(good)) |result| {
+        errdefer std.debug.print("rejected {s}\n", .{good});
+        try t.expectEqual(@as(?anyerror, null), result);
+    };
+}
+
+test "copy and toggle actions need text or a disclosure and no embed" {
+    const t = std.testing;
+    const copy: Node = .{ .action = .{ .id = 1, .label = "Copy", .active_label = "Copied", .does = .{ .copy = .{ .text = "a" } } } };
+    const toggle: Node = .{ .action = .{ .id = 2, .label = "Filters", .does = .{ .toggle = .{ .disclosure = 3 } } } };
+    const box: Node = .{ .disclosure = .{ .id = 3, .summary = "Filters", .overlay = true, .children = &.{.{ .text = "All" }} } };
+    // A fragment can replace them, unlike an embed.
+    try validate(surfacePage(&.{ .{ .fragment = .{ .id = "live", .children = &.{ copy, toggle } } }, .{ .card = &.{box} } }));
+    try t.expect(!usesSurface(&.{ copy, toggle, box }) and usesControls(&.{.{ .card = &.{copy} }}) and usesControls(&.{toggle}));
+    try t.expect(!usesControls(&.{ box, .{ .action = .{ .id = 4, .label = "Lock", .does = .{ .pointer_lock = .{ .embed = 5 } } } } }));
+    try t.expectError(error.EmptyCopyText, validate(surfacePage(&.{.{ .action = .{ .id = 1, .label = "Copy", .does = .{ .copy = .{ .text = "" } } } }})));
+    try t.expectError(error.InvalidText, validate(surfacePage(&.{.{ .action = .{ .id = 1, .label = "Copy", .does = .{ .copy = .{ .text = "\xff" } } } }})));
+    try t.expectError(error.UnknownDisclosure, validate(surfacePage(&.{toggle})));
+    try t.expectError(error.UnknownDisclosure, validate(surfacePage(&.{ toggle, .{ .link = .{ .id = 3, .label = "Home", .path = "/" } } })));
+    // Zero is every anonymous disclosure.
+    try t.expectError(error.UnknownDisclosure, validate(surfacePage(&.{
+        .{ .action = .{ .id = 2, .label = "Filters", .does = .{ .toggle = .{ .disclosure = 0 } } } },
+        .{ .disclosure = .{ .summary = "Filters", .children = &.{} } },
+    })));
+    // The panel shares every document. Another page shares none.
+    var app = surfacePage(&.{toggle});
+    app.panel = &.{box};
+    try validate(app);
+    try t.expectError(error.UnknownDisclosure, validate(.{ .name = "Station", .pages = &.{
+        .{ .path = "/", .title = "Bar", .children = &.{toggle} },
+        .{ .path = "/room", .title = "Room", .children = &.{box} },
+    } }));
+    // Other hosts omit the button and still have the summary.
+    var state: State = .{};
+    try t.expectError(error.UnknownControl, state.activate(app, 2));
+    _ = try state.activate(app, 3);
+    try t.expectEqual(true, state.disclosureOpen(app, 3).?);
 }

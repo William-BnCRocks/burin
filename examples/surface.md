@@ -27,11 +27,12 @@ returns `.external` with `src`, or result 2 in the C ABI.
 
 ## Action
 
-`.action` is a push button for its `embed`, which must be on the same page or
-in the panel. It is hidden until the browser reports support, and other hosts
-omit it. `aria-pressed` and `active_label` follow browser events, so Escape and
-the embedded page's own requests update the button too. Set `enabled = false`
-to show it greyed out.
+`.fullscreen` and `.pointer_lock` make an `.action` a push button for its
+`embed`, which must be on the same page or in the panel. It is hidden until the
+browser reports support, and other hosts omit it. `aria-pressed` and
+`active_label` follow browser events, so Escape and the embedded page's own
+requests update the button too. Set `enabled = false` to show it greyed out. For
+`.copy` and `.toggle` see [local buttons](navigation.md#media-code-and-local-buttons).
 
 - `.fullscreen` gives the embed the whole screen without the rest of the page.
   `hint` appears for three seconds and fades. Devices with a coarse pointer get
@@ -45,9 +46,10 @@ to show it greyed out.
 
 ## Serving
 
-A page with either node links `/_burin/surface-v1.js`. Serve it through
-`burin.html.navigationAsset`. The generated site includes it. Other pages never
-mention it, and an app without these nodes has none of their styles.
+A page with an embed or its buttons links `/_burin/surface-v1.js`. Serve it
+through `burin.html.navigationAsset`. The generated site includes it.
+Other pages never mention it, and an app without these nodes has none of their
+styles.
 
 The client router visits such a page as a full document. `ui.web.view` returns
 `error.NativeRoute` for it. A document with `.session = true` cannot hold these
