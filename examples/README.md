@@ -86,7 +86,7 @@ pub const preview_assets: []const burin.etch_preview.Media = &.{
 Run `zig build etch-preview-serve "-Dcomponent-app=examples/visibility.zig" -Dsluice=false` and open the printed URL.
 At 390 logical pixels the draft stands alone. At 768 the sidebar and Compact option join it.
 At 1440 the inspector replaces Compact. Type into the draft or inspector and change viewport sizes.
-Each view projects the same edits. Use the [browser test](../tests/component_visibility.py) for actual submissions.
+Each view projects the same edits. Use the [browser test](../tests/browser/visibility.zig) for actual submissions.
 
 Wrap a row or column once with `ui.arrange(.{ .visible_from = 600, .visible_below = 900 }, group)`.
 Both bounds are optional. The lower bound is inclusive and the upper bound exclusive.
@@ -178,7 +178,7 @@ Real GPU parity against the same CPU fixture is a Host check. See [gpu_parity.md
 | [etch_dual_track_demo.zig](etch_dual_track_demo.zig) | Run | `etch-v2-demo` | Version 2 capabilities, frame identity and scrolling |
 | [etch_windows.zig](etch_windows.zig) | Run | `etch-windows` | One local viewer receives a frame and sends a spatial invoke that resolves to the right button. Also builds for Windows with `etch-windows-compile` |
 | [etch_fanout.zig](../src/etch_fanout.zig) | Test | `test-etch -Dsluice=false` | Peer snapshots, lagging readers, disconnects and deterministic replay on one hub |
-| [etch_html.zig](../src/etch_html.zig) | Test | `test-etch -Dsluice=false` | [One retained document](etch_preview.md) with per-viewer delivery, shared edits and a single clock. [Chromium checks](../tests/etch_preview.py) compare the visible captions and controls. |
+| [etch_html.zig](../src/etch_html.zig) | Test | `test-etch -Dsluice=false` | [One retained document](etch_preview.md) with per-viewer delivery, shared edits and a single clock. [Chromium checks](../tests/browser/etch_preview.zig) compare the visible captions and controls. |
 | [apps_etch.zig](../src/apps_etch.zig) | Fixture | [Wasm showcase](../src/wasm_showcase.zig) | Etch Studio demonstrates multiple surfaces, forwarded clicks and time travel |
 | [etch_server.zig](../src/etch_server.zig) | Test | `test-etch` with Sluice | Several clients on one hub, cross-client input, backpressure and WebSocket bridging |
 | [web_etch_v2_bridge.mjs](../tests/web_etch_v2_bridge.mjs) | Test | `test-web` | Browser bridge packets in Node |
@@ -195,7 +195,7 @@ A running UI switches to a locally approved Wasm behavior and keeps its state. O
 
 ## Authoring lab
 
-[authoring/README.md](authoring/README.md) covers the CLI in [main.zig](authoring/main.zig). `zig build author test-author -Dsluice=false -j2` installs and tests it. The paired trial format is in [bench/README.md](authoring/bench/README.md).
+[authoring/README.md](authoring/README.md) covers the CLI in [main.zig](authoring/main.zig). `zig build author test-author -Dsluice=false -j2` installs and tests it. Then `zig run examples/authoring/trial.zig` runs the scripted checks in [trial.zig](authoring/trial.zig). The paired trial format is in [bench/README.md](authoring/bench/README.md).
 
 Fixtures are [event.zig](authoring/event.zig), [family.zig](authoring/family.zig) with [gallery.zig](authoring/family/gallery.zig) and [instrument.zig](authoring/family/instrument.zig), [layers.zig](authoring/layers.zig) with [weather.zig](authoring/layers/weather.zig), [media.zig](authoring/media.zig), [repair.zig](authoring/repair.zig), [directed.zig](authoring/directed.zig), [bench.zig](authoring/bench.zig), [submission.zig](authoring/submission.zig) and [discover.zig](authoring/discover.zig). The searchable examples behind `find` and `inspect` are in [discover/](authoring/discover).
 
@@ -210,4 +210,4 @@ Fixtures are [event.zig](authoring/event.zig), [family.zig](authoring/family.zig
 
 ## Keeping the index current
 
-Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `python3 tests/demo_index.py` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://william-bncrocks.github.io/burin/) and [its source](https://github.com/William-BnCRocks/burin/tree/gh-pages) together when updating that entry.
+Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `zig run tests/demo_index.zig` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://william-bncrocks.github.io/burin/) and [its source](https://github.com/William-BnCRocks/burin/tree/gh-pages) together when updating that entry.

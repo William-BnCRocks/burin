@@ -48,7 +48,7 @@ composition happen later. Callback rates describe the emulator as run.
 
 Build with `LIVE_REMOTE=1 sh tests/live_modules.sh` and
 `sh tests/live_refresh/native.sh android` using the same mobile interpreter.
-Run `python3 tests/live_refresh/peer.py out 19301 --remote` with the same
+Run `zig run tests/live_refresh/peer.zig -- serve out 19301 --remote` with the same
 fixtures on the serving runner. Forward the test host's loopback port to
 that peer. Keep the emulator's device-side port 18904 reserved for this run.
 

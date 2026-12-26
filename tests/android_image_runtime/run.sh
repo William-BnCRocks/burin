@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds a debug APK around the production BurinHostView, JNI shim and Zig static library,
-# and hands it to check.py, which installs it (adb install -R, only if absent) on one explicitly
-# named x86_64 emulator or opted-in USB lab unit, judges the stages and uninstalls only that install.
+# and hands it to the checker (check.zig), which installs it (adb install -R, only if absent) on one
+# explicitly named x86_64 emulator or opted-in USB lab unit, judges the stages and uninstalls only
+# that install.
 # --build-only stops after signing and never touches adb.
 set -eu
 
@@ -21,7 +22,6 @@ usage: sh tests/android_image_runtime/run.sh --serial emulator-NNNN --out DIR [o
   --java-home DIR    JDK 17 (default $JAVA_HOME, else a jdk* directory beside the SDK)
   --zig PATH         Zig 0.17.x (default $ZIG, else zig on PATH)
   --adb PATH         adb (default SDK platform-tools/adb); ADB_SERVER_SOCKET is honoured
-  --python PATH      Python 3 (default $PYTHON, else python3)
   --modes LIST       cpu,gpu (default), cpu or gpu
   --skip-surface     omit the hide/show and resize recovery stages
   --control-no-atlas diagnostic GPU control without any image atlas (needs --modes gpu)
@@ -38,7 +38,7 @@ die() {
     exit 1
 }
 
-serial= out= sdk= ndk= bt= java_home= zig=${ZIG:-zig} adb= python=${PYTHON:-python3}
+serial= out= sdk= ndk= bt= java_home= zig=${ZIG:-zig} adb=
 modes=cpu,gpu skip_surface=0 control=0 stage_timeout=30 keep=0 abi=x86_64 build_only=0 lab=0
 while [ $# -gt 0 ]; do
     case $1 in
@@ -59,7 +59,6 @@ while [ $# -gt 0 ]; do
         --java-home) java_home=$2 ;;
         --zig) zig=$2 ;;
         --adb) adb=$2 ;;
-        --python) python=$2 ;;
         --modes) modes=$2 ;;
         --stage-timeout) stage_timeout=$2 ;;
         --abi) abi=$2 ;;
@@ -125,28 +124,39 @@ kotlinc=${KOTLIN_COMPILE:-kotlinc}
 kotlinc_path=$(command -v "$kotlinc") || die "set KOTLIN_COMPILE or put kotlinc on PATH"
 stdlib=${KOTLIN_STDLIB:-$(dirname "$(readlink -f "$kotlinc_path")")/../lib/kotlin-stdlib.jar}
 [ -f "$stdlib" ] || die "set KOTLIN_STDLIB to a kotlin-stdlib jar (looked for $stdlib)"
-command -v "$python" >/dev/null || die "missing $python"
 
-lab_flag=
-[ "$lab" = 0 ] || lab_flag=--lab-arm64
-if [ "$build_only" = 0 ]; then
-    # check.py owns every target rule (emulator or lab unit) and refuses an installed test package.
-    "$python" -I "$here/check.py" --preflight $lab_flag --adb "$adb" --serial "$serial" --package "$pkg" ||
-        die "preflight refused the target"
+made=
+if [ -e "$out" ]; then
+    [ -z "$(ls -A "$out")" ] || die "--out $out is not empty"
+else
+    made=1
 fi
-
-if [ -e "$out" ] && [ -n "$(ls -A "$out")" ]; then die "--out $out is not empty"; fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 tmp=$out/tmp
 cleanup() {
     status=$?
     [ "$keep" = 1 ] || rm -rf "$tmp"
+    # A refused target leaves no directory behind. rmdir keeps one that holds anything.
+    [ -z "$made" ] || rmdir "$out" 2>/dev/null || :
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 mkdir -p "$tmp/dex" "$tmp/obj"
+
+echo "==> checker" >&2
+check=$tmp/check
+"$zig" build-exe -j2 -O ReleaseSafe -femit-bin="$check" --cache-dir "$tmp/zig-cache" "$here/check.zig" </dev/null
+[ -x "$check" ] || die "zig build-exe produced no $check"
+
+lab_flag=
+[ "$lab" = 0 ] || lab_flag=--lab-arm64
+if [ "$build_only" = 0 ]; then
+    # The checker owns every target rule (emulator or lab unit) and refuses an installed test package.
+    "$check" --preflight $lab_flag --adb "$adb" --serial "$serial" --package "$pkg" ||
+        die "preflight refused the target"
+fi
 
 echo "==> libburin.a ($zig_target)" >&2
 "$zig" build lib -j2 -Dtarget="$zig_target" -Dsluice=false -Doptimize=ReleaseSafe \
@@ -164,7 +174,7 @@ echo "==> lib$lib_name.so" >&2
 "$cc" -shared -o "$tmp/lib$lib_name.so" "$tmp/obj/burin_android_jni.o" "$tmp/obj/atlas_runtime.o" \
     "$tmp/obj/frame.o" "$archive" -Wl,--no-undefined -Wl,-z,max-page-size=16384 -lm
 # 16 KiB page devices: every LOAD segment must be 16 KiB aligned, and the ELF must match --abi.
-"$python" -I "$here/check.py" --check-elf "$tmp/lib$lib_name.so" --abi "$abi" || die "lib$lib_name.so rejected"
+"$check" --check-elf "$tmp/lib$lib_name.so" --abi "$abi" || die "lib$lib_name.so rejected"
 
 echo "==> classes.dex" >&2
 "$kotlinc" -classpath "$jar:$stdlib" -jvm-target 11 -no-reflect -d "$tmp/classes.jar" \
@@ -182,14 +192,10 @@ elif [ -x "$bt/aapt" ]; then
 else
     die "missing $bt/aapt2 and $bt/aapt"
 fi
-"$python" -I -c '
-import pathlib, sys, zipfile
-apk, dex, lib, name = sys.argv[1:5]
-with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
-    for f in sorted(pathlib.Path(dex).glob("classes*.dex")):
-        z.write(f, f.name)
-    z.write(lib, name)
-' "$tmp/unsigned.apk" "$tmp/dex" "$tmp/lib$lib_name.so" "lib/$abi/lib$lib_name.so"
+set --
+for dex in "$tmp"/dex/classes*.dex; do set -- "$@" "$(basename "$dex")=$dex"; done
+"$check" --add-to-apk "$tmp/unsigned.apk" "$@" "lib/$abi/lib$lib_name.so=$tmp/lib$lib_name.so" ||
+    die "could not add the dex files and library to the APK"
 "$bt/zipalign" -f -p 4 "$tmp/unsigned.apk" "$tmp/aligned.apk"
 keytool -genkeypair -keystore "$tmp/debug.keystore" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 2 \
@@ -203,7 +209,7 @@ if [ "$build_only" = 1 ]; then
     exit 0
 fi
 
-# check.py reads the APK manifest package with $aapt (dump badging), installs with -R only if
+# The checker reads the APK manifest package with $aapt (dump badging), installs with -R only if
 # $pkg is absent and matches it, and uninstalls only what it installed.
 echo "==> install and run" >&2
 set -- --adb "$adb" --serial "$serial" --out "$out" --package "$pkg" --apk "$tmp/signed.apk" --install \
@@ -225,7 +231,7 @@ cancel_checker() {
 }
 trap 'cancel_checker TERM' TERM
 trap 'cancel_checker INT' INT
-"$python" -I "$here/check.py" "$@" &
+"$check" "$@" &
 checker=$!
 if [ -n "$pending" ]; then cancel_checker "$pending"; fi
 wait "$checker"

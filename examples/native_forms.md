@@ -54,14 +54,13 @@ the server.
 ## Offer choices in a discussion
 
 The [trip planner](response_blocks.zig) renders a complete page from Zig.
-To try it, run the following commands from the repository root with
-Playwright and Chromium available. Set CHROME to the browser executable
-when using an installed copy of Chrome.
+To write that page and check it in Chromium, run the following commands from
+the repository root. Set `CHROME` to use another executable.
 
 ```sh
 mkdir -p zig-out
 zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > zig-out/choices.html
-python tests/fragments.py zig-out/choices.html
+zig build test-browser-fragments -Dbrowser=true -Dsluice=false
 ```
 
 A consumer importing Burin can use `const html = @import("burin").html;`.

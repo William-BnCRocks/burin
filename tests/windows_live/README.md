@@ -44,7 +44,7 @@ elapsed second. Compare these runs only under similar load conditions.
 Build the pinned fixtures with `LIVE_REMOTE=1 sh tests/live_modules.sh`
 and rerun `sh tests/windows_live/cross-build.sh`. On a separate runner
 with the same fixture files, start
-`python3 tests/live_refresh/peer.py out 19301 --remote`. Forward the
+`zig run tests/live_refresh/peer.zig -- serve out 19301 --remote`. Forward the
 Windows loopback port to that peer. Select the DXGI adapter by its
 one-based enumeration index (zero selects WARP). For example:
 

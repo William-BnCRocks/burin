@@ -587,24 +587,24 @@ pub fn build(b: *std.Build) void {
     etch_serve.addDirectoryArg(etch_site);
     etch_serve.addArg(b.fmt("{d}", .{b.option(u16, "etch-port", "Loopback preview port (0 selects a free port)") orelse 8080}));
     b.step("etch-preview-serve", "Serve the Etch HTML tester on loopback").dependOn(&etch_serve.step);
+    // A plain build never fetches the harness, and neither does a package that depends on this one.
+    const jig = if (b.option(bool, "browser", "Fetch the Chromium harness that test-browser and preview-screenshots need (default: false)") orelse false)
+        b.lazyDependency("jig", .{ .target = b.graph.host, .optimize = optimize })
+    else
+        null;
+    addBrowserSteps(b, jig, etch_tester, optimize);
     const preview_dir: std.Build.InstallDir = .{ .custom = "preview" };
-    for ([_]bool{ false, true }) |capture| {
-        const step = if (capture) b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium") else b.step("preview-bundle", "Package a relocatable HTML/Wasm component site");
-        const tool = b.addSystemCommand(&.{"python3"});
-        tool.addFileArg(b.path("scripts/component_preview.py"));
-        tool.addDirectoryArg(portable_site);
-        tool.addFileArg(views.getEmittedBin());
-        tool.addFileArg(b.path("src/navigation.js"));
-        tool.addFileArg(app_source);
-        if (capture) {
-            tool.addArg(widths);
-            const screens = tool.addOutputDirectoryArg("screenshots");
-            step.dependOn(&b.addInstallDirectory(.{ .source_dir = screens, .install_dir = preview_dir, .install_subdir = "screenshots" }).step);
-        } else {
-            const archive = tool.addOutputFileArg("preview.zip");
-            step.dependOn(&b.addInstallFileWithDir(archive, preview_dir, "preview.zip").step);
-        }
-    }
+    const preview_files = b.addWriteFiles();
+    _ = preview_files.addCopyDirectory(portable_site, "", .{});
+    _ = preview_files.addCopyFile(views.getEmittedBin(), "_burin/views.wasm");
+    _ = preview_files.addCopyFile(b.path("src/navigation.js"), "_burin/navigation-v1.js");
+    b.step("preview-bundle", "Package a relocatable HTML/Wasm component site")
+        .dependOn(&b.addInstallFileWithDir(previewArchive(b, preview_files.getDirectory(), app_source, optimize), preview_dir, "preview.zip").step);
+    const screenshots_step = b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium (needs -Dbrowser=true)");
+    if (jig) |harness| {
+        const screens = previewScreenshots(b, harness, preview_files.getDirectory(), widths, optimize);
+        screenshots_step.dependOn(&b.addInstallDirectory(.{ .source_dir = screens, .install_dir = preview_dir, .install_subdir = "screenshots" }).step);
+    } else screenshots_step.dependOn(&b.addFail(needs_browser).step);
     const native_components = b.addLibrary(.{ .name = "burin-components", .linkage = .static, .root_module = componentModule(b, app_source, "src/component_abi.zig", target, optimize) });
     native_components.root_module.pic = true;
     native_components.bundle_compiler_rt = true;
@@ -1611,8 +1611,14 @@ pub fn build(b: *std.Build) void {
     }
 
     // One-source component contract: no platform UI forks, optional tokens and styles.
-    const run_component_contract = b.addSystemCommand(&.{ if (host_is_windows) "python" else "python3", "-I", "-B" });
-    run_component_contract.addFileArg(b.path("tests/component_contract.py"));
+    const component_contract = b.addExecutable(.{ .name = "component-contract", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/component_contract.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    }) });
+    const run_component_contract = b.addRunArtifact(component_contract);
+    // It reads the source tree.
+    run_component_contract.has_side_effects = true;
     run_component_contract.setCwd(b.path("."));
 
     // The public consumer package: hostile inputs on a 1 MiB stack, headers, formatting, and Wasm.
@@ -2231,4 +2237,126 @@ fn componentModule(b: *std.Build, source: std.Build.LazyPath, entry: []const u8,
     m.addImport("burin", lib);
     m.addImport("application", app);
     return m;
+}
+
+/// Pages, styles, router and Wasm of an app in one directory, as `navigation` installs them.
+fn componentSite(b: *std.Build, source: []const u8, base: []const u8, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+    const app = b.path(source);
+    const views = b.addExecutable(.{ .name = "views", .root_module = componentModule(b, app, "src/component_wasm.zig", b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }), .ReleaseSmall) });
+    views.entry = .disabled;
+    views.rdynamic = true;
+    views.stack_size = 512 * 1024;
+    const pages = b.addRunArtifact(b.addExecutable(.{ .name = "component-pages", .root_module = componentModule(b, app, "scripts/component_site.zig", b.graph.host, optimize) }));
+    const site = b.addWriteFiles();
+    _ = site.addCopyDirectory(pages.addOutputDirectoryArg("site"), "", .{});
+    pages.addArg(base);
+    pages.addFileArg(views.getEmittedBin());
+    _ = site.addCopyFile(views.getEmittedBin(), "_burin/views.wasm");
+    _ = site.addCopyFile(b.path("src/navigation.js"), "_burin/navigation-v1.js");
+    return site.getDirectory();
+}
+
+/// Prints the controls that an app has through the native C ABI.
+fn componentProbe(b: *std.Build, source: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{ .name = "component-probe-app", .linkage = .static, .root_module = componentModule(b, b.path(source), "src/component_abi.zig", b.graph.host, optimize) });
+    lib.root_module.pic = true;
+    const probe = b.addExecutable(.{ .name = "component-probe", .root_module = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true }) });
+    probe.root_module.addCSourceFile(.{ .file = b.path("tests/components_probe.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    probe.root_module.addIncludePath(b.path("include"));
+    probe.root_module.linkLibrary(lib);
+    return probe;
+}
+
+/// Tests of generated pages in a real Chromium. Each suite builds the sites it needs.
+fn addBrowserSteps(b: *std.Build, jig: ?*std.Build.Dependency, etch_tester: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
+    const Suite = struct { name: []const u8, about: []const u8, sites: []const [2][]const u8 };
+    const suites = [_]Suite{
+        .{ .name = "commands", .about = "the command palette, popovers and toasts", .sites = &.{
+            .{ "examples/commands.zig", "./" },
+            .{ "tests/components_empty_select.zig", "./" },
+            .{ "tests/components_disclosures.zig", "./" },
+            .{ "tests/components_headerless.zig", "./" },
+            .{ "tests/components_high_ids.zig", "./" },
+            .{ "tests/components_command_free.zig", "./" },
+        } },
+        .{ .name = "etch_preview", .about = "the Etch HTML tester", .sites = &.{} },
+        .{ .name = "fragments", .about = "server-rendered fragments and their fallback", .sites = &.{} },
+        .{ .name = "images", .about = "scroll offsets that late images and fonts clamp", .sites = &.{.{ "tests/navigation_images.zig", "/" }} },
+        .{ .name = "layout", .about = "tracks, scroll regions and portable links", .sites = &.{ .{ "examples/tracks.zig", "./" }, .{ "tests/scroll_regions.zig", "./" } } },
+        .{ .name = "media", .about = "pictures, sprites and fonts", .sites = &.{ .{ "examples/authoring/media.zig", "/" }, .{ "examples/authoring/media.zig", "./" } } },
+        .{ .name = "navigation", .about = "routes, forms and their HTML fallback", .sites = &.{.{ "examples/navigation.zig", "/" }} },
+        .{ .name = "preview", .about = "the preview archive and screenshots", .sites = &.{} },
+        .{ .name = "session", .about = "sessions that stay in the browser", .sites = &.{ .{ "examples/tasks.zig", "/" }, .{ "tests/session_disclosures.zig", "/" } } },
+        .{ .name = "slides", .about = "slides with and without scripts", .sites = &.{.{ "examples/slides.zig", "./" }} },
+        .{ .name = "surface", .about = "embedded pages, fullscreen and pointer lock", .sites = &.{.{ "examples/surface.zig", "/" }} },
+        .{ .name = "visibility", .about = "controls that show at some widths", .sites = &.{.{ "examples/visibility.zig", "/" }} },
+    };
+    const all = b.step("test-browser", "Run every browser suite in Chromium (needs -Dbrowser=true)");
+    for (suites) |suite| {
+        const step = b.step(b.fmt("test-browser-{s}", .{suite.name}), b.fmt("Check {s} in Chromium (needs -Dbrowser=true)", .{suite.about}));
+        all.dependOn(step);
+        const harness = jig orelse {
+            step.dependOn(&b.addFail(needs_browser).step);
+            continue;
+        };
+        const run = b.addRunArtifact(b.addExecutable(.{ .name = b.fmt("test-browser-{s}", .{suite.name}), .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("tests/browser/{s}.zig", .{suite.name})),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "jig", .module = harness.module("jig") }},
+        }) }));
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        for (suite.sites) |site| run.addDirectoryArg(componentSite(b, site[0], site[1], optimize));
+        if (std.mem.eql(u8, suite.name, "navigation")) run.addArtifactArg(componentProbe(b, suite.sites[0][0], optimize));
+        if (std.mem.eql(u8, suite.name, "etch_preview")) {
+            const gen = b.addRunArtifact(b.addExecutable(.{ .name = "etch-preview-gen", .root_module = componentModule(b, b.path("tests/etch_preview_fixture.zig"), "scripts/etch_preview_gen.zig", b.graph.host, optimize) }));
+            run.addDirectoryArg(gen.addOutputDirectoryArg("etch-preview"));
+            gen.addArtifactArg(etch_tester);
+        }
+        if (std.mem.eql(u8, suite.name, "preview")) {
+            const site = componentSite(b, "examples/navigation.zig", "./", optimize);
+            run.addFileArg(previewArchive(b, site, b.path("examples/navigation.zig"), optimize));
+            run.addDirectoryArg(previewScreenshots(b, harness, site, "1280,390", optimize));
+            _ = run.addOutputDirectoryArg("mounted");
+        }
+        if (std.mem.eql(u8, suite.name, "fragments")) {
+            const html = b.createModule(.{ .root_source_file = b.path("src/html.zig"), .target = b.graph.host, .optimize = optimize });
+            const page = b.addRunArtifact(b.addExecutable(.{ .name = "response-blocks", .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/response_blocks.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "html", .module = html }},
+            }) }));
+            run.addFileArg(page.captureStdOut(.{}));
+        }
+        step.dependOn(&run.step);
+    }
+}
+
+const needs_browser = "this step needs -Dbrowser=true, which fetches the Chromium harness";
+
+/// Packs a portable site and the entry point of its app into a ZIP file.
+fn previewArchive(b: *std.Build, site: std.Build.LazyPath, source: std.Build.LazyPath, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+    const tool = b.addRunArtifact(b.addExecutable(.{ .name = "component-preview", .root_module = b.createModule(.{
+        .root_source_file = b.path("scripts/component_preview.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) }));
+    tool.addDirectoryArg(site);
+    tool.addFileArg(source);
+    return tool.addOutputFileArg("preview.zip");
+}
+
+/// Captures every page of a portable site at each width.
+fn previewScreenshots(b: *std.Build, jig: *std.Build.Dependency, site: std.Build.LazyPath, widths: []const u8, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+    const tool = b.addRunArtifact(b.addExecutable(.{ .name = "component-screenshots", .root_module = b.createModule(.{
+        .root_source_file = b.path("scripts/component_screenshots.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "jig", .module = jig.module("jig") }},
+    }) }));
+    tool.addDirectoryArg(site);
+    tool.addArg(widths);
+    return tool.addOutputDirectoryArg("screenshots");
 }

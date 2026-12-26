@@ -1,15 +1,15 @@
 # Offscreen pixel parity
 
-From the repository root with Zig 0.17.1 and Python 3.9 or later, select a
-**new** evidence directory for each run.
+From the repository root with Zig 0.17.1, select a **new** evidence
+directory for each run.
 
 ```sh
 # macOS with Xcode and a Metal device
-python3 tests/gpu_parity.py metal /tmp/burin-metal
+zig run tests/gpu_parity.zig -- metal /tmp/burin-metal
 
 # Linux with EGL and GLES3 headers and libraries
 # Ubuntu packages include libegl-dev libgles-dev libgl1-mesa-dri
-EGL_PLATFORM=surfaceless python3 tests/gpu_parity.py gles3 /tmp/burin-gles3
+EGL_PLATFORM=surfaceless zig run tests/gpu_parity.zig -- gles3 /tmp/burin-gles3
 ```
 
 For the hosted Linux CI path also set `LIBGL_ALWAYS_SOFTWARE=1`. This executes
@@ -20,8 +20,10 @@ Android surface or a WebGL context. On macOS with ANGLE, set `C_INCLUDE_PATH`
 to the Khronos header root and set both `LIBRARY_PATH` and `BURIN_ANGLE_DIR`
 to the directory containing its EGL and GLESv2 dynamic libraries.
 
-On machines without Zig, `--oracle /path/to/burin-shader-parity` accepts
-a target-native executable built from the same revision. The existing Zig
+On machines without Zig, copy a target-native build of this driver from
+`zig build-exe tests/gpu_parity.zig` with the matching `-target`. Its
+`--oracle /path/to/burin-shader-parity` option accepts a target-native
+executable built from the same revision. The existing Zig
 `--export-metal` and `--compare-metal` commands are shared by both backends.
 Each run exports a fresh 160 × 96 scene of nine instances, the glyph and
 image atlases, viewport parameters and the CPU RGBA8 oracle. The Zig checker
@@ -34,6 +36,7 @@ pixel metrics and a separate negative control. A pixel mismatches when a
 channel differs by more than two. Over 0.5% mismatches fails. Flipping all
 160 alpha bytes in the first row of the CPU oracle must trigger that exact pixel rejection.
 A failed build, stale fixture or driver error cannot satisfy this control.
+`zig test tests/gpu_parity.zig` checks these rules without a renderer.
 
 `--fixture multiply` exports a separate 11-instance scene (`--export-multiply`)
 over opaque, semitransparent and transparent destinations. It draws each

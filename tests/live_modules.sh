@@ -16,13 +16,9 @@ zig build-exe -target wasm32-freestanding -OReleaseSmall -fno-entry -rdynamic sr
 zig build-exe -target wasm32-freestanding -OReleaseFast -fno-entry -rdynamic src/web_workloads.zig -femit-bin=out/workload.wasm
 ls -l out/*.wasm
 cp tests/live_refresh/live.h tests/live_refresh/live_socket.c tests/live_refresh/modules.zig out/
-python3 - <<'PY'
-from pathlib import Path
-for i, line in enumerate(Path("tests/live_refresh/offers.hex").read_text().splitlines(), 1):
-    Path(f"out/offer-{i}.bin").write_bytes(bytes.fromhex(line))
-PY
+zig run tests/live_refresh/peer.zig -- offers
 if [ "${LIVE_REMOTE:-0}" = 1 ]; then
-    python3 tests/live_refresh/pins.py
+    zig run tests/live_refresh/peer.zig -- pins
     if [ "${LIVE_SCENE:-0}" = 1 ]; then
         echo 'pub const scene = true;' >>out/modules.zig
     fi

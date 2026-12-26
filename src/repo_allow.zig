@@ -35,6 +35,10 @@ pub const rule_reason = "non_zig_allow.zon entry needs a reason";
 pub const rule_order = "non_zig_allow.zon entries must be unique and sorted by path";
 pub const rule_category = "non_zig_allow.zon entry for a browser or script file needs a category";
 pub const rule_ungoverned = "non_zig_allow.zon category is only for browser and script files";
+pub const rule_ratchet = "too many legacy_remove entries: port one to Zig instead, and never raise max_legacy_remove";
+
+/// How many files may still wait for a Zig port. Lower it with every port.
+pub const max_legacy_remove = 27;
 
 const inert_extensions = [_][]const u8{ ".zig", ".zon", ".md", ".svg", ".png", ".ttf", ".geojson", ".hex" };
 const inert_names = [_][]const u8{ "LICENSE", ".gitattributes", ".gitignore" };
@@ -98,6 +102,10 @@ pub fn check(
         else if (!present.contains(entry.path))
             try findings.append(alloc, .{ .path = entry.path, .rule = rule_stale });
     }
+    var legacy_count: usize = 0;
+    for (entries) |entry| legacy_count += @intFromBool(entry.category == .legacy_remove);
+    if (legacy_count > max_legacy_remove)
+        try findings.append(alloc, .{ .path = list_path, .rule = rule_ratchet });
     for (files) |path| {
         if (!isInert(path) and !listed.contains(path))
             try findings.append(alloc, .{ .path = path, .rule = rule_unlisted });
@@ -160,4 +168,19 @@ test "the summary counts governed files by category" {
         .{ .path = "b.py", .category = .legacy_remove, .reason = "Driver" },
     }, &out);
     try std.testing.expectEqualStrings("non_zig: 3 allowlisted (1 platform_shim, 2 legacy_remove, 0 example_fixture)\n", out.buffered());
+}
+
+test "one legacy_remove entry above the ratchet fails" {
+    var names: [max_legacy_remove + 1][16]u8 = undefined;
+    var entries: [names.len]Entry = undefined;
+    var files: [names.len][]const u8 = undefined;
+    for (&names, &entries, &files, 0..) |*name, *entry, *file, i| {
+        file.* = try std.mem.print(name, "tests/{d:0>4}.py", .{i});
+        entry.* = .{ .path = file.*, .category = .legacy_remove, .reason = "Driver" };
+    }
+    try expectRules(entries[0..max_legacy_remove], files[0..max_legacy_remove], &.{});
+    try expectRules(&entries, &files, &.{.{ .path = list_path, .rule = rule_ratchet }});
+    // Only that category counts.
+    entries[0].category = .platform_shim;
+    try expectRules(&entries, &files, &.{});
 }

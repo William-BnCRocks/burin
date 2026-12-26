@@ -111,14 +111,14 @@ arguments, `replay` contains the exact argument array starting with
 `direct`. Pass it back to the same binary as argv without shell evaluation.
 The existing `replay KEY` command handles C3 geometry keys separately.
 
-Run the directed checks with Python 3 and Zig 0.17.1 on PATH:
+Run the directed checks with Zig 0.17.1 on PATH:
 
 ```sh
 zig build author test-author -Dsluice=false -j2
-python3 examples/authoring/trial.py
+zig run examples/authoring/trial.zig
 ```
 
-The script invokes the installed CLI for editorial/stacked/reserve,
+The trial invokes the installed CLI for editorial/stacked/reserve,
 instrument/compact/book and gallery/inline_row/hold. It checks menus,
 repeatability, disallowed and malformed replies, invalid constraints,
 geometry failures and diagnostic replay. It compiles the three captured
