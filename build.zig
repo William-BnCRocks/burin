@@ -1462,6 +1462,7 @@ pub fn build(b: *std.Build) void {
         "src/image_atlas.zig",
         "src/svg_export.zig",
         "src/ui_verifier.zig",
+        "src/motion_verifier.zig",
         "src/shader_gen.zig",
         "src/wgsl_eval.zig",
     });
