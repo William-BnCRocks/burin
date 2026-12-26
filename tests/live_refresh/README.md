@@ -158,7 +158,7 @@ blocking-first at 120 Hz and staged-first at 144 Hz.
 
 ```sh
 python tests/live_refresh/run.py --prestage --widths 2560 3840 --rates 120 144 --results zig-out/staged
-python tests/live_refresh/compare.py zig-out/staged
+zig run tests/live_refresh/compare.zig -- zig-out/staged
 ```
 
 The staged path asks for one offer 32 ticks ahead and prepares it on
@@ -203,7 +203,7 @@ Both listeners are restricted to IPv4 loopback. Then run on the client
 
 ```sh
 python tests/live_refresh/run.py --prestage --remote-port 27381 --widths 2560 3840 --rates 120 144 --results zig-out/delivery
-python tests/live_refresh/compare.py zig-out/delivery
+zig run tests/live_refresh/compare.zig -- zig-out/delivery
 ```
 
 In this mode each offer contains the 32-byte selector followed by

@@ -89,6 +89,7 @@ pub const replacement_native = switch (builtin.os.tag) {
 };
 pub const wasm_island = @import("wasm_island.zig");
 pub const wasm_showcase = @import("wasm_showcase.zig");
+pub const web_app = @import("web_app.zig");
 pub const web_preview = @import("web_preview.zig");
 pub const mobile = @import("mobile.zig");
 pub const mobile_trace = @import("mobile_trace.zig");
@@ -173,6 +174,7 @@ test {
     _ = wasm_island;
     _ = wasm_showcase;
     _ = html;
+    _ = web_app;
     _ = web_preview;
     _ = mobile;
     _ = mobile_trace;
