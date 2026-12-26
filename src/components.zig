@@ -750,9 +750,67 @@ fn assetPath(path: Text) !void {
 fn mediaAddress(address: Text) !void {
     if (address.len == 0 or address[address.len - 1] == '/') return error.InvalidPath;
     if (!std.mem.startsWith(u8, address, "https://")) return mediaPath(address);
-    if (address.len == "https://".len) return error.InvalidPath;
     try checkText(address);
-    for (address) |ch| if (ch <= 0x20 or ch == 0x7f) return error.InvalidPath;
+    try httpsAddress(address["https://".len..]);
+}
+/// Everything after https://. It needs a host and then a path or a query,
+/// because the bare host names no file. Browsers refuse credentials in media.
+fn httpsAddress(rest: Text) !void {
+    const end = std.mem.findAny(u8, rest, "/?#") orelse return error.InvalidPath;
+    if (rest[end] == '#') return error.InvalidPath;
+    try authority(rest[0..end]);
+    for (rest[end..], end..) |ch, i| switch (ch) {
+        0...0x20, 0x7f, '\\' => return error.InvalidPath,
+        '%' => if (rest.len - i < 3 or !isHexDigit(rest[i + 1]) or !isHexDigit(rest[i + 2])) return error.InvalidPath,
+        else => {},
+    };
+}
+/// A host name, IPv4 address or bracketed IPv6 address, and maybe a port.
+fn authority(text: Text) !void {
+    var host = text;
+    if (std.mem.startsWith(u8, text, "[")) {
+        const close = std.mem.findScalar(u8, text, ']') orelse return error.InvalidPath;
+        try ip6(text[1..close]);
+        if (close + 1 == text.len) return;
+        if (text[close + 1] != ':') return error.InvalidPath;
+        return port(text[close + 2 ..]);
+    }
+    if (std.mem.findScalar(u8, text, ':')) |colon| {
+        try port(text[colon + 1 ..]);
+        host = text[0..colon];
+    }
+    // One final dot marks a fully qualified name.
+    if (std.mem.endsWith(u8, host, ".")) host = host[0 .. host.len - 1];
+    if (host.len == 0 or host.len > 253) return error.InvalidPath;
+    var labels = std.mem.splitScalar(u8, host, '.');
+    while (labels.next()) |label| {
+        if (label.len == 0 or label.len > 63) return error.InvalidPath;
+        // Browsers encode an international name themselves.
+        for (label) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch < 0x80) return error.InvalidPath;
+    }
+}
+/// Eight groups of hex digits, or fewer around one double colon.
+fn ip6(text: Text) !void {
+    const gap = std.mem.find(u8, text, "::") orelse {
+        if (try hexGroups(text) != 8) return error.InvalidPath;
+        return;
+    };
+    if (try hexGroups(text[0..gap]) + try hexGroups(text[gap + 2 ..]) > 7) return error.InvalidPath;
+}
+fn hexGroups(text: Text) !usize {
+    if (text.len == 0) return 0;
+    var count: usize = 0;
+    var groups = std.mem.splitScalar(u8, text, ':');
+    while (groups.next()) |group| : (count += 1) {
+        if (group.len == 0 or group.len > 4) return error.InvalidPath;
+        for (group) |ch| if (!isHexDigit(ch)) return error.InvalidPath;
+    }
+    return count;
+}
+fn port(digits: Text) !void {
+    if (digits.len == 0) return error.InvalidPath;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPath;
+    _ = std.fmt.parseInt(u16, digits, 10) catch return error.InvalidPath;
 }
 /// Accept an asset that every page of a site can name the same way: a
 /// root-relative path or a complete https:// address.
@@ -2960,6 +3018,54 @@ test "images link, videos and code validate their addresses, names and sizes" {
     try t.expectError(error.InvalidVideoSize, Fixture.check(.{ .video = .{ .src = "/a.mp4", .label = "A", .width = 0 } }));
     try t.expectError(error.InvalidText, Fixture.check(.{ .code = .{ .text = "\xff" } }));
     try t.expectError(error.InvalidText, Fixture.check(.{ .code = .{ .text = "a", .label = "\x00" } }));
+}
+
+test "an https:// address of media or metadata needs a well-formed host and a file" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn check(node: Node) !void {
+            return validate(.{ .name = "Media", .pages = &.{.{ .path = "/", .title = "Media", .children = &.{node} }} });
+        }
+        fn all(address: Text) ![5]?anyerror {
+            var out: [5]?anyerror = @splat(null);
+            for ([_]Node{
+                .{ .image = .{ .src = "/a.png", .alt = "A", .href = address } },
+                .{ .video = .{ .src = address, .label = "A" } },
+                .{ .video = .{ .src = "/a.mp4", .label = "A", .poster = address } },
+                .{ .audio = .{ .src = address, .label = "A" } },
+            }, out[0..4]) |node, *result| check(node) catch |err| {
+                result.* = err;
+            };
+            sharedAsset(address) catch |err| {
+                out[4] = err;
+            };
+            return out;
+        }
+    };
+    const long: [64]u8 = @splat('a');
+    const no_host = [_]Text{ "https://", "https:///a.png", "https://?a.png", "https://#a.png", "https://:443/a.png", "https://./a.png" };
+    const no_file = [_]Text{ "https://example.org", "https://example.org#a", "https://example.org:443" };
+    const bad_host = [_]Text{
+        "https://.org/a.png",    "https://a..org/a.png", "https://a.org../a.png",        "https://a b/a.png",
+        "https://a%20b/a.png",   "https://@a.org/a.png", "https://me:pw@a.org/a.png",    "https://a.org\\@b.org/a.png",
+        "https://[/a.png",       "https://[]/a.png",     "https://[::1/a.png",           "https://[::1]x/a.png",
+        "https://[a.org]/a.png", "https://::1/a.png",    "https://[fe80::1%eth0]/a.png", "https://" ++ long ++ ".org/a.png",
+    };
+    const bad_ip = [_]Text{ "https://[1:2:3:4:5:6:7]/a.png", "https://[1:2:3:4:5:6:7:8:9]/a.png", "https://[1::2::3]/a.png", "https://[:::]/a.png", "https://[1:2:3:4::5:6:7:8]/a.png", "https://[12345::]/a.png", "https://[:1]/a.png" };
+    const bad_port = [_]Text{ "https://a.org:/a.png", "https://a.org:x/a.png", "https://a.org:+1/a.png", "https://a.org:65536/a.png", "https://[::1]:/a.png" };
+    const bad_path = [_]Text{ "https://a.org/a\\b.png", "https://a.org/a%2.png", "https://a.org/a%zz.png", "https://a.org/a.png%", "https://a.org/\x7f.png" };
+    for (no_host ++ no_file ++ bad_host ++ bad_ip ++ bad_port ++ bad_path) |bad| for (try Fixture.all(bad)) |result| {
+        errdefer std.debug.print("accepted {s}\n", .{bad});
+        try t.expectEqual(@as(?anyerror, error.InvalidPath), result);
+    };
+    for ([_]Text{
+        "https://localhost/a.png", "https://a.org./a.png",                   "https://a-b.my_cdn.org:8443/a.png",                 "https://a.org?id=1",
+        "https://127.0.0.1/a.png", "https://[2001:db8::1]/a.png",            "https://[::1]:8443/a.png",                          "https://[1:2:3:4:5:6:7:8]/a.png",
+        "https://[fe80::]/a.png",  "https://b\u{fc}cher.example/\u{fc}.png", "https://a.org/a%20b.png?u=https://b.org/x@y:z#t=1", "https://" ++ long[1..] ++ ".org/a.png",
+    }) |good| for (try Fixture.all(good)) |result| {
+        errdefer std.debug.print("rejected {s}\n", .{good});
+        try t.expectEqual(@as(?anyerror, null), result);
+    };
 }
 
 test "copy and toggle actions need text or a disclosure and no embed" {

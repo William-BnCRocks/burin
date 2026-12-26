@@ -3,12 +3,13 @@
 
 const std = @import("std");
 const loupe = @import("loupe");
+const samples = @import("samples.zig");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
 // Nothing inline: no script, handler or style attribute can run here.
 const headers = [_]tabs.Header{
-    .{ .name = "Content-Security-Policy", .value = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'" },
+    .{ .name = "Content-Security-Policy", .value = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'" },
 };
 
 fn svg(comptime width: []const u8, comptime height: []const u8) []const u8 {
@@ -42,6 +43,7 @@ const refused =
 
 fn head(tab: *Tab, url: []const u8) !void {
     try tab.goto(url);
+    try styles(tab, url, "assets/site.css");
     try tab.is(
         \\(() => {
         \\  const meta = (name) => one(`head > meta[name="${name}"]`).content;
@@ -56,6 +58,15 @@ fn head(tab: *Tab, url: []const u8) !void {
     try tab.click("role('link', 'Nested page')");
     try tab.title("Nested");
     try tab.expect(tab.countDocuments("/nested/page.html") == 1, "a link without the router opened no document", .{});
+}
+
+/// The page is styled from the address its site chose, and the font below the
+/// same root loads although the stylesheet lies elsewhere.
+fn styles(tab: *Tab, root: []const u8, sheet: []const u8) !void {
+    try tab.is("(url) => same([...document.styleSheets].map((own) => own.href), [url]) && document.styleSheets[0].cssRules.length > 0", .{try std.mem.concat(tab.arena(), u8, &.{ root, sheet })});
+    try tab.is("async () => { const faces = await document.fonts.load(\"16px Fixture\"); return faces.length === 1 && faces[0].status === 'loaded'; }", .{});
+    const font = tab.lastRequest("GET", "fonts/fixture.woff2") orelse return tab.fail("the font was not requested", .{});
+    try tab.expect(font.url.len == root.len + "fonts/fixture.woff2".len and std.mem.startsWith(u8, font.url, root), "asked for {s}", .{font.url});
 }
 
 fn pictures(tab: *Tab, url: []const u8) !void {
@@ -266,6 +277,33 @@ fn overlay(tab: *Tab, url: []const u8) !void {
     try tab.is("window.kept === true", .{});
 }
 
+/// Escape reaches the overlay on show, and never one that this width hides.
+fn hiddenOverlay(tab: *Tab, url: []const u8) !void {
+    const narrow = "id(40).parentElement";
+    const wide = "id(41).parentElement";
+    try tab.setViewport(1000, 720, 1);
+    try tab.goto(try std.mem.concat(tab.arena(), u8, &.{ url, "overlays.html" }));
+    try tab.click("id(41)");
+    try tab.until("shown(one(exact('Wide content')))", .{});
+    try tab.setViewport(500, 720, 1);
+    try tab.until("!shown(id(41)) && shown(id(40)) && " ++ wide ++ ".open", .{});
+    try tab.click("id(40)");
+    try tab.until("shown(one(exact('Narrow content')))", .{});
+    try tab.press("Escape");
+    try tab.until("!" ++ narrow ++ ".open", .{});
+    try tab.is(wide ++ ".open && focused(id(40))", .{});
+    // With only the hidden one open, the key belongs to the page.
+    try tab.run("() => { window.kept = null; addEventListener('keydown', (event) => { kept = !event.defaultPrevented; }); }", .{});
+    try tab.press("Escape");
+    try tab.is("window.kept === true && " ++ wide ++ ".open", .{});
+    // It closes once it shows again.
+    try tab.setViewport(1000, 720, 1);
+    try tab.until("shown(one(exact('Wide content')))", .{});
+    try tab.press("Escape");
+    try tab.until("!" ++ wide ++ ".open", .{});
+    try tab.is("window.kept === false", .{});
+}
+
 fn withoutScripts(browser: *loupe.Browser, url: []const u8) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = false });
     defer tab.close();
@@ -288,6 +326,7 @@ fn routed(browser: *loupe.Browser, origin: []const u8) !void {
     try tab.goto(try std.fmt.allocPrint(tab.arena(), "{s}/plain.html", .{origin}));
     try tab.ready();
     try tab.is("all('script').length === 1 && !one('script').hasAttribute('data-burin-controls') && all('button').length === 0", .{});
+    try styles(tab, try std.mem.concat(tab.arena(), u8, &.{ origin, "/" }), "assets/css/site.css");
     try tab.run("window.kept = true", .{});
     try tab.click("role('link', 'Nested page')");
     try tab.title("Nested");
@@ -313,10 +352,11 @@ fn routed(browser: *loupe.Browser, origin: []const u8) !void {
 }
 
 /// The same directory below `prefix`.
-fn stage(init: std.process.Init, path: []const u8, comptime prefix: []const u8) ![]const loupe.static_server.MemoryFile {
+fn stage(init: std.process.Init, path: []const u8, comptime prefix: []const u8, font: []const u8) ![]const loupe.static_server.MemoryFile {
     const arena = init.arena.allocator();
     var files: std.ArrayList(loupe.static_server.MemoryFile) = .empty;
     try files.appendSlice(arena, &media(prefix));
+    try files.append(arena, .{ .path = prefix ++ "fonts/fixture.woff2", .body = font });
     var dir = try std.Io.Dir.cwd().openDir(init.io, path, .{ .iterate = true });
     defer dir.close(init.io);
     var walker = try dir.walk(arena);
@@ -334,12 +374,13 @@ fn stage(init: std.process.Init, path: []const u8, comptime prefix: []const u8) 
 pub fn main(init: std.process.Init) !void {
     const args = try tabs.arguments(init, 2);
     const arena = init.arena.allocator();
-    const server = try loupe.serveFiles(init.gpa, init.io, try stage(init, args[0], ""), &headers);
+    const font = try samples.woff2(arena, try samples.dejavu(init, &.{ "DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf" }), 1);
+    const server = try loupe.serveFiles(init.gpa, init.io, try stage(init, args[0], "", font), &headers);
     defer server.deinit();
     const url = try server.url(arena, "/");
     var browser = try tabs.launch(init);
     defer browser.deinit();
-    inline for (.{ head, pictures, videoAndCode, toggling, overlay }, .{ "head", "pictures", "video and code", "toggles", "overlay" }) |check, name| {
+    inline for (.{ head, pictures, videoAndCode, toggling, overlay, hiddenOverlay }, .{ "head", "pictures", "video and code", "toggles", "overlay", "hidden overlay" }) |check, name| {
         const tab = try Tab.open(&browser, .{});
         defer tab.close();
         try check(tab, url);
@@ -350,7 +391,7 @@ pub fn main(init: std.process.Init) !void {
         try check(&browser, url);
         std.debug.print("{s} passed\n", .{name});
     }
-    const mounted = try loupe.serveFiles(init.gpa, init.io, try stage(init, args[1], "mounted/"), &headers);
+    const mounted = try loupe.serveFiles(init.gpa, init.io, try stage(init, args[1], "mounted/", font), &headers);
     defer mounted.deinit();
     try routed(&browser, try mounted.url(arena, "/mounted"));
     std.debug.print("routed pages passed\n", .{});

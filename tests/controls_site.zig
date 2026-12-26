@@ -6,6 +6,7 @@ pub const document_options: ui.web.DocumentOptions = .{
     .icon = "/media/icon.svg",
     .color_scheme = .light_dark,
     .theme_color = 0x165d53ff,
+    .styles = .{ .linked = "/assets/site.css" },
 };
 
 const main_page = [_]ui.Node{
@@ -49,11 +50,24 @@ const nested_page = [_]ui.Node{
     .{ .video = .{ .src = "/media/tour.mp4", .label = "Tour", .poster = "/media/small.svg" } },
 };
 
+/// Each overlay shows on one side of 700 pixels only. The wide one comes last.
+const overlays_page = [_]ui.Node{
+    .{ .heading = "Overlays" },
+    ui.arrange(.{ .visible_below = 700 }, .{ .column = &.{
+        .{ .disclosure = .{ .id = 40, .summary = "Narrow panel", .overlay = true, .children = &.{.{ .text = "Narrow content" }} } },
+    } }),
+    ui.arrange(.{ .visible_from = 700 }, .{ .column = &.{
+        .{ .disclosure = .{ .id = 41, .summary = "Wide panel", .overlay = true, .children = &.{.{ .text = "Wide content" }} } },
+    } }),
+};
+
 pub const app: ui.App = .{
     .name = "Controls",
+    .font_faces = &.{.{ .family = "Fixture", .src = "/fonts/fixture.woff2" }},
     .pages = &.{
         .{ .path = "/", .title = "Controls", .children = &main_page },
         .{ .path = "/nested/page.html", .title = "Nested", .children = &nested_page },
+        .{ .path = "/overlays.html", .title = "Overlays", .children = &overlays_page },
         .{ .path = "/plain.html", .title = "Plain", .children = &.{.{ .link = .{ .id = 92, .label = "Nested page", .path = "/nested/page.html" } }} },
     },
 };

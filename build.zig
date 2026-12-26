@@ -620,6 +620,7 @@ pub fn build(b: *std.Build) void {
         componentModule(b, b.path("examples/tasks.zig"), "tests/components_session_etch.zig", b.graph.host, optimize),
         componentModule(b, b.path("examples/tasks.zig"), "tests/filtered_rows.zig", b.graph.host, optimize),
         componentModule(b, b.path("tests/components_empty_select.zig"), "tests/empty_select.zig", b.graph.host, optimize),
+        componentModule(b, b.path("tests/controls_routed_site.zig"), "scripts/component_site.zig", b.graph.host, optimize),
     }) |m| {
         tests_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }

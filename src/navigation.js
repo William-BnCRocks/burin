@@ -1274,7 +1274,9 @@
     document.addEventListener("keydown", event => {
         // A dialog above the page handles its own Escape.
         if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.target.closest?.("dialog[open]")) return;
-        const details = Array.from(document.querySelectorAll("details[data-burin-overlay][open]")).filter(isOpen).at(-1);
+        // An open overlay can be hidden at this width. It keeps its state, and the key goes to the one on show.
+        const details = Array.from(document.querySelectorAll("details[data-burin-overlay][open]"))
+            .filter(node => isOpen(node) && node.querySelector(":scope > [data-burin-box]")?.getClientRects().length).at(-1);
         if (!details) return;
         event.preventDefault();
         close(details);
