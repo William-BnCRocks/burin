@@ -181,6 +181,17 @@ against a separate frame without the overlay using
 `burin.ui_verifier.firstCutoutChange`. Use `burin.screen_test.verify` to
 check that the intended actions receive input at their centers.
 
+To check an animation, record each frame as a slice of `burin.ui_verifier.MotionNode`
+and pass the frames to `burin.ui_verifier.verifyNodeMotion`. It follows every `node_id`
+and reports the frame, node and box of each pop, jump, snap, jiggle and cut fade.
+Declare a deliberate scene change by the index of its first frame:
+
+```zig
+var findings: [32]burin.ui_verifier.NodeMotionFinding = undefined;
+const report = try burin.ui_verifier.verifyNodeMotion(&frames, &.{scene_two}, .{}, &findings);
+if (!report.ok()) return error.MotionDefect;
+```
+
 ### Core `Instance` Struct Layout (`burin.instance.Instance`, 128 bytes)
 
 | Field | Type | Description |

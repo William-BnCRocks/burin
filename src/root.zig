@@ -127,6 +127,7 @@ test {
     _ = text_layout;
     _ = kit;
     _ = ui_verifier;
+    _ = @import("motion_verifier.zig");
     _ = games3d;
     _ = chart;
     _ = shatter;

@@ -104,6 +104,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "image_atlas.zig") or
             std.mem.eql(u8, name, "svg_export.zig") or
             std.mem.eql(u8, name, "ui_verifier.zig") or
+            std.mem.eql(u8, name, "motion_verifier.zig") or
             std.mem.eql(u8, name, "shader_gen.zig") or
             std.mem.eql(u8, name, "wgsl_eval.zig"))
         {

@@ -634,6 +634,17 @@ pub fn verifyInstancesWithPolicy(
     return rep;
 }
 
+// Checks every node of a recorded sequence, where `verifyMotionSequence` follows one node or value.
+const motion_verifier = @import("motion_verifier.zig");
+pub const MotionNode = motion_verifier.MotionNode;
+pub const NodeMotionRule = motion_verifier.NodeMotionRule;
+pub const NodeMotionSeverity = motion_verifier.NodeMotionSeverity;
+pub const NodeMotionFinding = motion_verifier.NodeMotionFinding;
+pub const NodeMotionPolicy = motion_verifier.NodeMotionPolicy;
+pub const NodeMotionReport = motion_verifier.NodeMotionReport;
+pub const NodeMotionError = motion_verifier.NodeMotionError;
+pub const verifyNodeMotion = motion_verifier.verifyNodeMotion;
+
 pub const MAX_MOTION_ANOMALIES: usize = 16;
 
 pub const MotionViolationKind = enum(u8) {

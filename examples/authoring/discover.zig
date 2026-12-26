@@ -76,7 +76,8 @@ const catalog = [_]Capability{
         .summary = "Verify spring animation for jumps, oscillation and settling",
         .source = "src/ui_verifier.zig",
         .guide = "Return a MotionFrame backed by scene storage on each renderFrame call. Track a stable node ID for position and a scalar for reversals. " ++
-            "SpringTrack.step takes nanoseconds. Use report.captureFrames to select frames for diagnosis.",
+            "SpringTrack.step takes nanoseconds. Use report.captureFrames to select frames for diagnosis. " ++
+            "Use verifyNodeMotion to check every node of a recorded sequence for pops, jumps, snaps, jiggle and cut fades.",
         .example = @embedFile("discover/motion.zig"),
     },
     .{
