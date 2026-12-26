@@ -17,9 +17,28 @@ pub const Styles = union(enum) {
 
 const shared_styles = "/_burin/components.css";
 
+/// Order matters: a browser prefers the first of two.
+pub const ColorScheme = enum {
+    light,
+    dark,
+    light_dark,
+    dark_light,
+
+    fn content(self: ColorScheme) Text {
+        return switch (self) {
+            .light => "light",
+            .dark => "dark",
+            .light_dark => "light dark",
+            .dark_light => "dark light",
+        };
+    }
+};
+
 /// Script-free by default. Enable only when serving the Burin navigation and Wasm assets.
-/// A page with an embed or an action always links its own small host script.
-/// Serve that through `html.navigationAsset`. Other pages never mention it.
+/// A page with an embed or its actions always links a small host script, and an
+/// app with a copy or toggle action links the navigation script on every page.
+/// Without `navigation` that script serves only those buttons and needs no Wasm.
+/// Serve both through `html.navigationAsset`. Other pages never mention them.
 pub const DocumentOptions = struct {
     navigation: bool = false,
     session: bool = false,
@@ -29,7 +48,40 @@ pub const DocumentOptions = struct {
     /// Omitting the digest keeps the static HTML fallback and disables client activation.
     wasm_sha256: ?[32]u8 = null,
     styles: Styles = .{ .linked = shared_styles },
+    /// Icon of the page: a root-relative path or an https:// address.
+    icon: ?Text = null,
+    /// Color schemes the page supports, for form controls and scroll bars.
+    color_scheme: ?ColorScheme = null,
+    /// Color for the browser's own bars, as an opaque 0xRRGGBBAA.
+    theme_color: ?u32 = null,
+
+    /// Fails before any output.
+    fn check(self: DocumentOptions) !void {
+        if (self.navigation and self.fragments) return error.ConflictingRouters;
+        if (self.icon) |address| try ui.sharedAsset(address);
+        if (self.theme_color) |color| if (color & 0xff != 0xff) return error.InvalidThemeColor;
+    }
+
+    fn head(self: DocumentOptions, out: *Writer) !void {
+        if (self.color_scheme) |scheme| {
+            try out.writeAll("<meta name=\"color-scheme\"");
+            try attribute(out, "content", scheme.content());
+            try out.writeAll(">");
+        }
+        if (self.theme_color) |color| try out.print("<meta name=\"theme-color\" content=\"#{x:0>6}\">", .{color >> 8});
+        if (self.icon) |address| {
+            try out.writeAll("<link rel=\"icon\"");
+            try attribute(out, "href", address);
+            try out.writeAll(">");
+        }
+    }
 };
+
+fn usesControls(app: ui.App) bool {
+    return for (app.pages) |page| {
+        if (ui.usesControls(page.children)) break true;
+    } else ui.usesControls(app.panel);
+}
 
 /// For apps with commands, use documentWithOptions and supply wasm_sha256
 /// to enable client navigation and shortcuts. See examples/commands.md.
@@ -41,7 +93,7 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.NativeRoute;
     const page = app.pages[state.page];
-    if (options.navigation and options.fragments) return error.ConflictingRouters;
+    try options.check();
     const surface = ui.usesSurface(page.children) or ui.usesSurface(app.panel);
     // A local update replaces the workspace, which would reload the embed.
     if (surface and options.session) return error.SurfaceInSession;
@@ -54,9 +106,12 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         .fragments = options.fragments,
         .surface = surface,
         .audio = options.audio,
+        // A visit or fragment can bring a button to a page that had none.
+        .controls = usesControls(app),
         .stylesheet = if (shared) shared_styles else null,
     };
     try doc.openHead(out);
+    try options.head(out);
     // The marker lets a client update find a stylesheet at another address.
     if (!shared) if (linked) |path| {
         try out.writeAll("<link rel=\"stylesheet\" data-burin-styles");
@@ -190,6 +245,20 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
             },
             .audio => |aud| try audioNode(out, item, aud),
             .audio_deck => |deck| try audioDeckNode(out, item, deck),
+            .video => |v| try videoNode(out, item, v),
+            .code => |c| {
+                // Long lines scroll, which the keyboard needs focus for.
+                try out.writeAll("<pre data-burin-code");
+                try item.attributeStyle(out);
+                try out.writeAll(" tabindex=\"0\"");
+                if (c.label.len != 0) {
+                    try out.writeAll(" role=\"region\"");
+                    try attribute(out, "aria-label", c.label);
+                }
+                try out.writeAll("><code>");
+                try escape(out, c.text);
+                try out.writeAll("</code></pre>");
+            },
             .caption => |s| try element(out, item, "small", s),
             .card => |items| {
                 try out.writeAll("<article");
@@ -281,16 +350,26 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("<button type=\"button\"");
                 try item.attributeStyle(out);
                 try identity(out, button.id);
-                try attribute(out, "data-burin-action", @tagName(button.does));
-                try out.print(" data-burin-target=\"{d}\"", .{button.embed()});
-                if (button.active_label.len != 0) try attribute(out, "data-burin-active-label", button.active_label);
+                switch (button.does) {
+                    .copy => |copy| try exactAttribute(out, "data-burin-copy", copy.text),
+                    .toggle => |toggle| try out.print(" data-burin-toggle=\"{d}\" aria-expanded=\"false\"", .{toggle.disclosure}),
+                    .fullscreen, .pointer_lock => {
+                        try attribute(out, "data-burin-action", @tagName(button.does));
+                        try out.print(" data-burin-target=\"{d}\"", .{button.embed().?});
+                    },
+                }
+                if (button.active_label.len != 0) {
+                    try attribute(out, "data-burin-active-label", button.active_label);
+                    if (button.embed() == null) try attribute(out, "data-burin-label", button.label);
+                }
                 if (button.does == .fullscreen) {
                     try attribute(out, "data-burin-hint", button.does.fullscreen.hint);
                     try attribute(out, "data-burin-touch-hint", button.does.fullscreen.touch_hint);
                 }
-                try out.writeAll(" aria-pressed=\"false\"");
+                if (button.embed() != null) try out.writeAll(" aria-pressed=\"false\"");
                 if (!button.enabled) try out.writeAll(" disabled");
-                try out.writeAll(" hidden>");
+                if (button.embed() != null) try out.writeAll(" hidden");
+                try out.writeAll(">");
                 try escape(out, button.label);
                 try out.writeAll("</button>");
             },
@@ -374,7 +453,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 // Native <details> toggles without script in every case. An
                 // identified one starts from the state and its focusable
                 // summary carries the ID, so a command activates it by click.
-                try out.writeAll("<details");
+                try out.writeAll(if (disclosure.overlay) "<details data-burin-overlay" else "<details");
                 try item.attributeStyle(out);
                 const open = if (state) |s| s.isOpen(disclosure) else disclosure.open;
                 if (open) try out.writeAll(" open");
@@ -383,8 +462,13 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll(">");
                 try escape(out, disclosure.summary);
                 try out.writeAll("</summary>");
+                if (disclosure.overlay) {
+                    try out.writeAll("<div data-burin-box role=\"dialog\" tabindex=\"-1\"");
+                    try attribute(out, "aria-label", disclosure.summary);
+                    try out.writeAll(">");
+                }
                 try nodes(out, disclosure.children, state, cursor);
-                try out.writeAll("</details>");
+                try out.writeAll(if (disclosure.overlay) "</div></details>" else "</details>");
             },
             inline .alert, .status => |value, tag| {
                 try out.writeAll("<div role=\"" ++ @tagName(tag) ++ "\"");
@@ -414,6 +498,16 @@ fn identity(out: *Writer, id: u32) !void {
 }
 
 fn media(out: *Writer, item: Item, img: ui.Image) !void {
+    if (img.href) |href| {
+        try out.writeAll("<a data-burin-media");
+        try attribute(out, "href", href);
+        try out.writeAll(" target=\"_blank\" rel=\"noopener\">");
+    }
+    try picture(out, item, img);
+    if (img.href != null) try out.writeAll("</a>");
+}
+
+fn picture(out: *Writer, item: Item, img: ui.Image) !void {
     try out.writeAll(if (img.sprite == null) "<img" else "<svg");
     try item.attributeStyle(out);
     try attribute(out, "data-burin-fit", @tagName(img.fit));
@@ -443,6 +537,8 @@ fn media(out: *Writer, item: Item, img: ui.Image) !void {
         try attribute(out, "href", img.src);
         try out.writeAll("/></svg></svg>");
     } else {
+        // Before the address, because some browsers start loading at once.
+        if (img.lazy) try out.writeAll(" loading=\"lazy\"");
         try attribute(out, "src", img.src);
         try attribute(out, "alt", img.alt);
         try out.writeAll(">");
@@ -520,6 +616,24 @@ fn audioNode(out: *Writer, item: Item, aud: ui.Audio) !void {
     try out.writeAll("</figure>");
 }
 
+fn videoNode(out: *Writer, item: Item, video: ui.Video) !void {
+    try out.writeAll("<figure data-burin-video");
+    try item.attributeStyle(out);
+    try out.writeAll("><video controls preload=\"metadata\" playsinline");
+    try attribute(out, "src", video.src);
+    if (video.poster.len != 0) try attribute(out, "poster", video.poster);
+    try attribute(out, "aria-label", video.label);
+    if (video.width) |w| try out.print(" width=\"{d}\"", .{w});
+    if (video.height) |h| try out.print(" height=\"{d}\"", .{h});
+    try out.writeAll("></video>");
+    if (video.caption.len != 0) {
+        try out.writeAll("<figcaption>");
+        try escape(out, video.caption);
+        try out.writeAll("</figcaption>");
+    }
+    try out.writeAll("</figure>");
+}
+
 fn audioDeckNode(out: *Writer, item: Item, deck: ui.AudioDeck) !void {
     try out.writeAll("<section data-burin-audio-deck");
     try item.attributeStyle(out);
@@ -554,6 +668,18 @@ fn element(out: *Writer, item: Item, comptime tag: Text, value: Text) !void {
 fn attribute(out: *Writer, comptime name: Text, value: Text) !void {
     try out.writeAll(" " ++ name ++ "=\"");
     try escape(out, value);
+    try out.writeAll("\"");
+}
+
+/// Keeps carriage returns, which the HTML parser turns into newlines.
+fn exactAttribute(out: *Writer, comptime name: Text, value: Text) !void {
+    try out.writeAll(" " ++ name ++ "=\"");
+    var lines = std.mem.splitScalar(u8, value, '\r');
+    try escape(out, lines.first());
+    while (lines.next()) |line| {
+        try out.writeAll("&#13;");
+        try escape(out, line);
+    }
     try out.writeAll("\"");
 }
 
@@ -776,7 +902,7 @@ fn writeStylesheet(app: ui.App, out: *Writer, surface: bool) !void {
         .{ ui.Role.page, ".burin main" },                                   .{ ui.Role.panel, ".burin aside" },
         .{ ui.Role.column, ".burin .column" },                              .{ ui.Role.row, ".burin .row" },
         .{ ui.Role.card, ".burin article,.burin [data-burin-audio-deck]" }, .{ ui.Role.heading, ".burin h1" },
-        .{ ui.Role.title, ".burin h2" },                                    .{ ui.Role.text, ".burin [data-burin-fit],.burin [data-burin-audio],.burin p" },
+        .{ ui.Role.title, ".burin h2" },                                    .{ ui.Role.text, ".burin [data-burin-fit],.burin :is([data-burin-audio],[data-burin-video]),.burin p" },
         .{ ui.Role.caption, ".burin :is(small,figcaption)" },               .{ ui.Role.link, ".burin a" },
         .{ ui.Role.form, ".burin form" },                                   .{ ui.Role.textarea, ".burin textarea" },
         .{ ui.Role.submit, ".burin button" },                               .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
@@ -819,6 +945,11 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
                 try hoverDeclarations(out, role, hover);
             }
             if (item.node == .checkbox) try checkboxLabel(app, out, key, item.style);
+            // Code ignores the body font of the app, but not a font of its own.
+            if (item.node == .code) if (item.style.font_family) |family| {
+                try styleSelector(out, key);
+                try out.print(">code{{font-family:\"{s}\",ui-monospace,monospace}}\n", .{family});
+            };
             if (item.layout) |layout| {
                 try writeLayout(out, key, role, layout);
                 if (layout.slides) |slides| try slideStyles(out, key, slides, switch (item.node) {
@@ -1086,7 +1217,9 @@ fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !
     const style = ui.cascadedStyle(app, role, overrides);
     try underlineDeclaration(out, style.underline);
     switch (role) {
-        .app => try out.print("--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px;", .{(app.tokens orelse ui.Tokens{}).focusColor()}),
+        .app => try out.print("--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px;--burin-paper:#{x:0>8};", .{ (app.tokens orelse ui.Tokens{}).focusColor(), r.background }),
+        // The summary covers this padding, so that all of it can be pressed.
+        .disclosure => try out.print("--burin-inset:{d}px;", .{r.padding}),
         .row, .nav, .link => try out.print("justify-content:{s};", .{@tagName(r.alignment)}),
         else => {},
     }
@@ -1650,7 +1783,7 @@ test "media shares text role styles with empty wrappers and preserves explicit o
     for ([_]Text{ "border-radius:0px;", "border-radius:12px;" }) |radius| {
         var out = Writer.fixed(&buf);
         try stylesheet(app, &out);
-        var css = std.mem.splitSequence(u8, out.buffered(), ".burin [data-burin-fit],.burin [data-burin-audio],.burin p{");
+        var css = std.mem.splitSequence(u8, out.buffered(), ".burin [data-burin-fit],.burin :is([data-burin-audio],[data-burin-video]),.burin p{");
         _ = css.first();
         const rules = css.next() orelse return error.MissingMediaRule;
         const base = std.mem.sliceTo(rules, '}');
@@ -2187,7 +2320,99 @@ test "audio and audio_deck emit escaped semantic markup and load audio script on
     try stylesheet(styled_app, &css_out);
     const css = css_out.buffered();
     try std.testing.expect(std.mem.find(u8, css, ".burin article,.burin [data-burin-audio-deck]{") != null);
-    try std.testing.expect(std.mem.find(u8, css, ".burin [data-burin-fit],.burin [data-burin-audio],.burin p{") != null);
+    try std.testing.expect(std.mem.find(u8, css, ".burin [data-burin-fit],.burin :is([data-burin-audio],[data-burin-video]),.burin p{") != null);
     try std.testing.expect(std.mem.find(u8, css, "border-radius:9px;") != null);
     try std.testing.expect(std.mem.find(u8, css, "border-radius:5px;") != null);
+}
+
+test "documents validate and write an icon, color schemes and a theme color" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Head", .pages = &.{.{ .path = "/", .title = "Head", .children = &.{} }} };
+    var buf: [2048]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try documentWithOptions(app, &.{}, &out, .{});
+    for ([_]Text{ "color-scheme", "theme-color", "rel=\"icon\"", "<script" }) |absent| try t.expect(std.mem.find(u8, out.buffered(), absent) == null);
+
+    out.end = 0;
+    try documentWithOptions(app, &.{}, &out, .{ .icon = "https://cdn.example.org/icon.svg?a=1&b='2'", .color_scheme = .light_dark, .theme_color = 0x00aaffff });
+    const head = "<meta name=\"color-scheme\" content=\"light dark\"><meta name=\"theme-color\" content=\"#00aaff\">" ++
+        "<link rel=\"icon\" href=\"https://cdn.example.org/icon.svg?a=1&amp;b=&#39;2&#39;\"></head>";
+    try t.expect(std.mem.find(u8, out.buffered(), head) != null);
+
+    out.end = 0;
+    for ([_]Text{ "", "icon.svg", "//cdn.example/icon.svg", "javascript:alert(1)", "data:image/svg+xml,x", "/icons/", "/a/../icon.svg", "/icon.svg\"><script>" }) |bad|
+        try t.expectError(error.InvalidPath, documentWithOptions(app, &.{}, &out, .{ .icon = bad }));
+    for ([_]u32{ 0, 0x00aaff00, 0x00aafffe }) |bad|
+        try t.expectError(error.InvalidThemeColor, documentWithOptions(app, &.{}, &out, .{ .theme_color = bad }));
+    try t.expectEqual(0, out.buffered().len);
+}
+
+test "lazy and linked images, videos and code escape their markup" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Media", .pages = &.{.{ .path = "/", .title = "Media", .children = &.{
+        .{ .image = .{ .src = "/a.png", .alt = "Plan <A>", .lazy = true, .href = "https://cdn.example.org/a.png?w=1&h='2'" } },
+        .{ .figure = .{ .image = .{ .src = "/s.png", .alt = "Cell", .href = "/full.png", .sprite = .{ .columns = 1, .rows = 1, .column = 0, .row = 0 } }, .caption = "One" } },
+        .{ .video = .{ .src = "/tour.mp4", .label = "Tour \"1\"", .poster = "/tour.png", .caption = "A & B", .width = 640, .height = 360 } },
+        .{ .video = .{ .src = "https://media.example.org/b.webm?x&y", .label = "B" } },
+        .{ .code = .{ .text = "\n{\"a\": \"<b>&\"}\n", .label = "JSON" } },
+        ui.styled(.{ .font_family = "Mono" }, .{ .code = .{ .text = "x" } }),
+    } }} };
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    for ([_]Text{
+        "<a data-burin-media href=\"https://cdn.example.org/a.png?w=1&amp;h=&#39;2&#39;\" target=\"_blank\" rel=\"noopener\">" ++
+            "<img data-burin-fit=\"contain\" loading=\"lazy\" src=\"/a.png\" alt=\"Plan &lt;A&gt;\"></a>",
+        "<figure><a data-burin-media href=\"/full.png\" target=\"_blank\" rel=\"noopener\"><svg ",
+        "</svg></svg></a><figcaption>One</figcaption></figure>",
+        "<figure data-burin-video><video controls preload=\"metadata\" playsinline src=\"/tour.mp4\" poster=\"/tour.png\"" ++
+            " aria-label=\"Tour &quot;1&quot;\" width=\"640\" height=\"360\"></video><figcaption>A &amp; B</figcaption></figure>",
+        "<video controls preload=\"metadata\" playsinline src=\"https://media.example.org/b.webm?x&amp;y\" aria-label=\"B\"></video></figure>",
+        "<pre data-burin-code data-burin-style=\"0-1\" tabindex=\"0\" role=\"region\" aria-label=\"JSON\"><code>\n{&quot;a&quot;: &quot;&lt;b&gt;&amp;&quot;}\n</code></pre>",
+        "<pre data-burin-code data-burin-style=\"0-2\" tabindex=\"0\"><code>x</code></pre>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    var css_buf: [32000]u8 = undefined;
+    var css = Writer.fixed(&css_buf);
+    try stylesheet(app, &css);
+    try t.expect(std.mem.find(u8, css.buffered(), ".burin [data-burin-style=\"0-2\"]>code{font-family:\"Mono\",ui-monospace,monospace}") != null);
+    try t.expect(std.mem.find(u8, css.buffered(), ".burin [data-burin-style=\"0-1\"]>code") == null);
+}
+
+test "copy and toggle buttons link one script and stay routable" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Controls", .pages = &.{
+        .{ .path = "/", .title = "Controls", .children = &.{
+            .{ .action = .{ .id = 1, .label = "Copy", .active_label = "Copied!", .does = .{ .copy = .{ .text = "a\r\n\"<b>\" & 'c'" } } } },
+            .{ .action = .{ .id = 2, .label = "Filters", .enabled = false, .does = .{ .toggle = .{ .disclosure = 3 } } } },
+            .{ .disclosure = .{ .id = 3, .summary = "All \"filters\"", .overlay = true, .children = &.{.{ .text = "None" }} } },
+        } },
+        .{ .path = "/plain", .title = "Plain", .children = &.{} },
+    } };
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    const markup = "<button type=\"button\" data-burin-id=\"1\" data-burin-copy=\"a&#13;\n&quot;&lt;b&gt;&quot; &amp; &#39;c&#39;\"" ++
+        " data-burin-active-label=\"Copied!\" data-burin-label=\"Copy\">Copy</button>" ++
+        "<button type=\"button\" data-burin-id=\"2\" data-burin-toggle=\"3\" aria-expanded=\"false\" disabled>Filters</button>" ++
+        "<details data-burin-overlay><summary data-burin-id=\"3\">All &quot;filters&quot;</summary>" ++
+        "<div data-burin-box role=\"dialog\" tabindex=\"-1\" aria-label=\"All &quot;filters&quot;\"><p>None</p></div></details>";
+    try t.expectEqualStrings("Controls", try view(app, "/", &out));
+    try t.expectEqualStrings(markup, out.buffered());
+
+    // Every page links it, because a visit can bring the buttons in.
+    for ([_]DocumentOptions{ .{}, .{ .fragments = true }, .{ .navigation = true }, .{ .navigation = true, .session = true } }) |options| for (0..2) |page| {
+        out.end = 0;
+        try documentWithOptions(app, &.{ .page = page }, &out, options);
+        try t.expectEqual(1, std.mem.count(u8, out.buffered(), "navigation-v1.js"));
+        const only = std.mem.find(u8, out.buffered(), "<script defer src=\"/_burin/navigation-v1.js\" data-burin-controls></script>") != null;
+        try t.expectEqual(!options.navigation, only);
+        try t.expect(std.mem.find(u8, out.buffered(), "surface-v1") == null);
+    };
+
+    out.end = 0;
+    try stylesheet(app, &out);
+    // The summary covers the padding of its disclosure, whatever the app sets.
+    const rule = std.mem.find(u8, out.buffered(), ".burin details{") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(out.buffered()[rule..], '}'), "padding:10px;") != null);
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(out.buffered()[rule..], '}'), "--burin-inset:10px;") != null);
 }

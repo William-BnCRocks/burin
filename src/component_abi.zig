@@ -168,7 +168,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             n = n.styled.child.*;
         }
         // Flattened nodes need a single native cell when they occupy a track.
-        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure or n == .audio);
+        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure or n == .audio or n == .video);
         if (wrap) try emit(.column, 0, "", "", .{ .gap = 0, .padding = 0 });
         if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
@@ -178,7 +178,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             // A frame's own box does not carry over to the link in its place.
             .embed => |e| try link(e.link(), .{}),
             .badge => |v| try emit(.caption, 0, v, "", style),
-            // Widget ABI v1 has no bitmap or audio channel. Preserve the accessible
+            // Widget ABI v1 has no bitmap, audio or video channel. Preserve the accessible
             // description and caption without exposing a file path as text.
             .image => |img| if (img.alt.len != 0 or tracks.len != 0) try emit(.text, 0, img.alt, "", style),
             .figure => |fig| {
@@ -187,10 +187,11 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                 // and family instead of inheriting the figure override.
                 if (fig.caption.len != 0) try emit(.caption, 0, fig.caption, "", .{});
             },
-            .audio => |aud| {
-                try emit(.text, 0, aud.label, "", style);
-                if (aud.caption.len != 0) try emit(.caption, 0, aud.caption, "", .{});
+            inline .audio, .video => |clip| {
+                try emit(.text, 0, clip.label, "", style);
+                if (clip.caption.len != 0) try emit(.caption, 0, clip.caption, "", .{});
             },
+            .code => |code| try emit(.text, 0, code.text, "", style),
             .audio_deck => |deck| try emitStyled(.title, ui.nodeRole(n), 0, &.{deck.label}, "", style),
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
@@ -2116,4 +2117,24 @@ test "widgets show an embed as a link, omit actions and keep link queries" {
     try t.expectEqual(2, activationResult(example, 2));
     try t.expectEqualStrings("/sign-in?to=/", std.mem.span(burin_ui_path()));
     try t.expectEqual(-1, activationResult(example, 1));
+}
+
+test "widget ABI names a video, keeps code as text and omits copy and toggle" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    try walk(&.{
+        .{ .video = .{ .src = "/tour.mp4", .label = "Tour", .poster = "/tour.png", .caption = "Two minutes" } },
+        .{ .code = .{ .text = "{\n  \"a\": 1\n}", .label = "JSON" } },
+        .{ .action = .{ .id = 1, .label = "Copy", .does = .{ .copy = .{ .text = "a" } } } },
+        .{ .action = .{ .id = 2, .label = "More", .does = .{ .toggle = .{ .disclosure = 3 } } } },
+        .{ .disclosure = .{ .id = 3, .summary = "More", .overlay = true, .children = &.{.{ .text = "Hidden" }} } },
+        .{ .image = .{ .src = "/a.png", .alt = "Plan", .href = "/full.png", .lazy = true } },
+    });
+    try t.expectEqual(@as(usize, 5), used);
+    for ([_]ui.Role{ .text, .caption, .text, .submit, .text }, [_]Text{ "Tour", "Two minutes", "{\n  \"a\": 1\n}", "More", "Plan" }, items[0..used]) |role, text, item| {
+        try t.expectEqual(role, item.role);
+        try t.expectEqualStrings(text, std.mem.span(item.text));
+        try t.expectEqualStrings("", std.mem.span(item.value));
+    }
 }

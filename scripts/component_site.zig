@@ -1,7 +1,8 @@
 const std = @import("std");
 const burin = @import("burin");
 const ui = burin.ui;
-const app = @import("application").app;
+const application = @import("application");
+const app = application.app;
 fn save(init: std.process.Init, root: []const u8, name: []const u8, data: []const u8) !void {
     const path = try std.fs.path.join(init.arena.allocator(), &.{ root, name });
     const cwd = std.Io.Dir.cwd();
@@ -27,7 +28,9 @@ pub fn main(init: std.process.Init) !void {
     const portable = std.mem.eql(u8, args[2], "./");
     if (!portable and !std.mem.eql(u8, args[2], "/")) return error.InvalidBasePath;
     try ui.validateStatic(app);
-    var options: ui.web.DocumentOptions = .{ .navigation = true, .session = ui.Session(@import("application")).dynamic };
+    // An app can set an icon or colors, or leave out the client router.
+    var options: ui.web.DocumentOptions = if (@hasDecl(application, "document_options")) application.document_options else .{ .navigation = true };
+    options.session = ui.Session(application).dynamic;
     if (app.commands.len != 0 or options.session) {
         const wasm = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], alloc, .unlimited);
         defer alloc.free(wasm);
@@ -62,7 +65,7 @@ pub fn main(init: std.process.Init) !void {
                 try root.writer.writeAll("../");
             };
             var body = out.written();
-            inline for (.{ "href", "action", "src", "data-burin-src" }) |attr| {
+            inline for (.{ "href", "action", "src", "poster", "data-burin-src" }) |attr| {
                 const key = " " ++ attr ++ "=\"";
                 const prefix = try std.mem.concat(alloc, u8, &.{ key, root.written() });
                 const home = try std.mem.concat(alloc, u8, &.{ prefix, "index.html\"" });

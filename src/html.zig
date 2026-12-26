@@ -28,6 +28,8 @@ pub const Document = struct {
     /// Host script for embedded pages and browser actions.
     surface: bool = false,
     audio: bool = false,
+    /// Copy and toggle buttons. Without `navigation` its script serves only them.
+    controls: bool = false,
 
     pub fn begin(self: Document, out: *Writer) !void {
         try self.openHead(out);
@@ -46,7 +48,8 @@ pub const Document = struct {
             try attribute(out, "href", href);
             try out.writeAll(">");
         }
-        if (self.navigation) try out.writeAll("<script defer src=\"" ++ navigation_path ++ "\"></script>");
+        if (self.navigation) try out.writeAll("<script defer src=\"" ++ navigation_path ++ "\"></script>") else if (self.controls)
+            try out.writeAll("<script defer src=\"" ++ navigation_path ++ "\" data-burin-controls></script>");
         if (self.fragments) try out.writeAll("<script defer src=\"" ++ fragments_path ++ "\"></script>");
         if (self.surface) try out.writeAll("<script defer src=\"" ++ surface_path ++ "\"></script>");
         if (self.audio) try out.writeAll("<script defer src=\"" ++ audio_path ++ "\"></script>");
@@ -693,4 +696,15 @@ test "audio asset matches exact target and emits script only when enabled" {
     try std.testing.expectEqualStrings("text/javascript; charset=utf-8", asset.content_type);
     try std.testing.expectEqualStrings(@embedFile("audio.js"), asset.body);
     try std.testing.expect(navigationAsset(audio_path ++ "?x") == null);
+}
+
+test "a document without navigation marks the script of its buttons" {
+    const marked = "<script defer src=\"" ++ navigation_path ++ "\" data-burin-controls></script>";
+    for ([_]Document{ .{ .title = "A" }, .{ .title = "A", .controls = true }, .{ .title = "A", .controls = true, .navigation = true } }, [_]usize{ 0, 1, 1 }, [_]usize{ 0, 1, 0 }) |page, scripts, marks| {
+        var buf: [512]u8 = undefined;
+        var out = Writer.fixed(&buf);
+        try page.begin(&out);
+        try std.testing.expectEqual(scripts, std.mem.count(u8, out.buffered(), "<script"));
+        try std.testing.expectEqual(marks, std.mem.count(u8, out.buffered(), marked));
+    }
 }

@@ -2281,6 +2281,7 @@ fn addBrowserSteps(b: *std.Build, loupe: ?*std.Build.Dependency, etch_tester: *s
             .{ "tests/components_high_ids.zig", "./" },
             .{ "tests/components_command_free.zig", "./" },
         } },
+        .{ .name = "controls", .about = "copy and toggle buttons, overlays, linked images, video and code", .sites = &.{ .{ "tests/controls_site.zig", "/" }, .{ "tests/controls_routed_site.zig", "./" } } },
         .{ .name = "etch_preview", .about = "the Etch HTML tester", .sites = &.{} },
         .{ .name = "fragments", .about = "server-rendered fragments and their fallback", .sites = &.{} },
         .{ .name = "images", .about = "scroll offsets that late images and fonts clamp", .sites = &.{.{ "tests/navigation_images.zig", "/" }} },
