@@ -1244,6 +1244,7 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build test-wasm", mapPathToTarget("src/apps_classic.zig").?);
     try std.testing.expectEqualStrings("zig build bench", mapPathToTarget("src/bench.zig").?);
     try std.testing.expectEqualStrings("zig build navigation", mapPathToTarget("src/navigation.js").?);
+    try std.testing.expectEqualStrings("zig build test-browser-audio -Dbrowser=true", mapPathToTarget("src/audio.js").?);
     try std.testing.expectEqualStrings("zig build test-browser-surface", mapPathToTarget("src/surface.js").?);
     try std.testing.expectEqualStrings("zig build test-browser-surface", mapPathToTarget("src/surface.css").?);
     try std.testing.expectEqualStrings("zig build test-web", mapPathToTarget("hosts/web/burin_dom.mjs").?);

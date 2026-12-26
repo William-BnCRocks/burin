@@ -8,6 +8,19 @@ fn save(init: std.process.Init, root: []const u8, name: []const u8, data: []cons
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(init.io, parent);
     try cwd.writeFile(init.io, .{ .sub_path = path, .data = data });
 }
+fn usesAudio(nodes: []const ui.Node) bool {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(null).?;
+        switch (n) {
+            .audio, .audio_deck => return true,
+            .card, .column, .row, .list, .list_row => |group| if (usesAudio(group)) return true,
+            inline .fragment, .form, .disclosure => |group| if (usesAudio(group.children)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
@@ -23,10 +36,15 @@ pub fn main(init: std.process.Init) !void {
         options.wasm_sha256 = digest;
     }
     var surface = ui.usesSurface(app.panel);
+    const panel_audio = usesAudio(app.panel);
+    var audio = panel_audio;
     for (app.pages, 0..) |page, i| {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const state: ui.State = .{ .page = i };
+        const page_audio = panel_audio or usesAudio(page.children);
+        options.audio = page_audio;
+        audio = audio or page_audio;
         try ui.web.documentWithOptions(app, &state, &out.writer, options);
         surface = surface or ui.usesSurface(page.children);
         const name = ui.staticName(page.path);
@@ -61,6 +79,10 @@ pub fn main(init: std.process.Init) !void {
     try save(init, args[1], "_burin/components.css", styles);
     if (surface) {
         const host = "/_burin/surface-v1.js";
+        try save(init, args[1], host[1..], burin.html.navigationAsset(host).?.body);
+    }
+    if (audio) {
+        const host = "/_burin/audio-v1.js";
         try save(init, args[1], host[1..], burin.html.navigationAsset(host).?.body);
     }
 }

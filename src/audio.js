@@ -290,7 +290,10 @@
             param.linearRampToValueAtTime(gain, now + FADE_S);
           } else {
             startVal = currentAutomatedGain(track, param, now);
-            if (typeof param.cancelAndHoldAtTime === "function") {
+            const hasActiveRamp = hasCtxTime
+              ? track.rampUntilCtx > now
+              : track.rampUntilMs > Date.now();
+            if (hasActiveRamp && typeof param.cancelAndHoldAtTime === "function") {
               param.cancelAndHoldAtTime(now);
               param.linearRampToValueAtTime(gain, now + FADE_S);
             } else {
