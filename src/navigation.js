@@ -91,11 +91,11 @@
     // and newly rendered views before the URL updates. Resolve them explicitly.
     function pin(scope, base) {
         const selector = portable
-            ? "a[href], form[action], img[src], svg image[href]"
-            : "img[src], svg image[href]";
+            ? "a[href], form[action], img[src], audio[src], svg image[href]"
+            : "img[src], audio[src], svg image[href]";
         for (const el of scope.querySelectorAll(selector)) {
-            const media = el.localName === "img" || el.localName === "image";
-            const key = el.localName === "form" ? "action" : el.localName === "img" ? "src" : "href";
+            const media = el.localName === "img" || el.localName === "audio" || el.localName === "image";
+            const key = el.localName === "form" ? "action" : (el.localName === "img" || el.localName === "audio") ? "src" : "href";
             const raw = el.getAttribute(key);
             if (portable && raw.startsWith("/") && !raw.startsWith("//"))
                 el.setAttribute(key, new URL(raw.slice(1).replace(/^(?=\?|$)/, "index.html"), root).href);

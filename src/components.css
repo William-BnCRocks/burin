@@ -53,6 +53,47 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin [data-burin-fit]:is(img, [width]):not([height]) { height: fit-content }
 .burin [data-burin-fit="cover"] { object-fit: cover }
 .burin [data-burin-blend="multiply"] { mix-blend-mode: multiply }
+.burin [data-burin-audio-deck] {
+  display: flex;
+  flex-direction: column;
+  gap: .6rem;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: .6rem;
+  padding: .75rem .9rem;
+}
+.burin [data-burin-audio-head],
+.burin [data-burin-audio-controls],
+.burin [data-burin-audio-tabs],
+.burin [data-burin-audio-track-head] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.burin [data-burin-audio-head],
+.burin [data-burin-audio-track-head] { justify-content: space-between }
+.burin [data-burin-audio] {
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+  padding: .5rem;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  border-radius: .5rem;
+}
+.burin [data-burin-audio][data-burin-audio-active="true"] {
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.burin [data-burin-audio] audio { display: block; width: 100%; max-width: 100% }
+.burin [data-burin-audio-deck] button[aria-pressed="true"],
+.burin [data-burin-audio] button[aria-pressed="true"] {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  border-color: currentColor;
+}
+.burin [data-burin-audio-legend],
+.burin [data-burin-audio-status],
+.burin [data-burin-audio-metrics],
+.burin [data-burin-audio-gain] { opacity: .85 }
 
 /* Command surfaces live outside the replaceable view and its scrolling panes. */
 [data-burin-commands] {

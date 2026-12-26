@@ -2272,6 +2272,7 @@ fn componentProbe(b: *std.Build, source: []const u8, optimize: std.builtin.Optim
 fn addBrowserSteps(b: *std.Build, loupe: ?*std.Build.Dependency, etch_tester: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
     const Suite = struct { name: []const u8, about: []const u8, sites: []const [2][]const u8 };
     const suites = [_]Suite{
+        .{ .name = "audio", .about = "audio decks, LUFS gain matching, hotkeys and crossfades", .sites = &.{ .{ "tests/audio_site.zig", "/" }, .{ "tests/audio_site.zig", "./" } } },
         .{ .name = "commands", .about = "the command palette, popovers and toasts", .sites = &.{
             .{ "examples/commands.zig", "./" },
             .{ "tests/components_empty_select.zig", "./" },

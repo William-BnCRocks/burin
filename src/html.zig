@@ -1,6 +1,7 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 
+const audio_path = "/_burin/audio-v1.js";
 const fragments_path = "/_burin/fragments-v1.js";
 const navigation_path = "/_burin/navigation-v1.js";
 const surface_path = "/_burin/surface-v1.js";
@@ -12,6 +13,7 @@ pub const Asset = struct {
 
 /// Call only for GET requests, passing the unmodified request target.
 pub fn navigationAsset(path: []const u8) ?Asset {
+    if (std.mem.eql(u8, path, audio_path)) return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("audio.js") };
     if (std.mem.eql(u8, path, fragments_path)) return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("fragments.js") };
     if (std.mem.eql(u8, path, surface_path)) return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("surface.js") };
     if (!std.mem.eql(u8, path, navigation_path)) return null;
@@ -25,6 +27,7 @@ pub const Document = struct {
     fragments: bool = false,
     /// Host script for embedded pages and browser actions.
     surface: bool = false,
+    audio: bool = false,
 
     pub fn begin(self: Document, out: *Writer) !void {
         try self.openHead(out);
@@ -46,6 +49,7 @@ pub const Document = struct {
         if (self.navigation) try out.writeAll("<script defer src=\"" ++ navigation_path ++ "\"></script>");
         if (self.fragments) try out.writeAll("<script defer src=\"" ++ fragments_path ++ "\"></script>");
         if (self.surface) try out.writeAll("<script defer src=\"" ++ surface_path ++ "\"></script>");
+        if (self.audio) try out.writeAll("<script defer src=\"" ++ audio_path ++ "\"></script>");
     }
 
     pub fn openBody(_: Document, out: *Writer) !void {
@@ -674,4 +678,19 @@ test "fragment assets, links and forms work independently of local views" {
     try std.testing.expectEqualStrings(
         \\<div id="thread" data-burin-region><a href="/?a&amp;b" data-burin-fragment="thread">A &lt; B</a><form method="post" action="/reply" data-burin-fragment="thread"></form></div>
     , out.buffered());
+}
+
+test "audio asset matches exact target and emits script only when enabled" {
+    var buf: [1024]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try (Document{ .title = "Audio", .audio = false }).begin(&out);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, out.buffered(), "<script"));
+    out.end = 0;
+    try (Document{ .title = "Audio", .audio = true }).begin(&out);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "<script"));
+    try std.testing.expect(std.mem.find(u8, out.buffered(), audio_path) != null);
+    const asset = navigationAsset(audio_path).?;
+    try std.testing.expectEqualStrings("text/javascript; charset=utf-8", asset.content_type);
+    try std.testing.expectEqualStrings(@embedFile("audio.js"), asset.body);
+    try std.testing.expect(navigationAsset(audio_path ++ "?x") == null);
 }

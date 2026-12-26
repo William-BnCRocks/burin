@@ -168,7 +168,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             n = n.styled.child.*;
         }
         // Flattened nodes need a single native cell when they occupy a track.
-        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure);
+        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure or n == .audio);
         if (wrap) try emit(.column, 0, "", "", .{ .gap = 0, .padding = 0 });
         if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
@@ -178,7 +178,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             // A frame's own box does not carry over to the link in its place.
             .embed => |e| try link(e.link(), .{}),
             .badge => |v| try emit(.caption, 0, v, "", style),
-            // Widget ABI v1 has no bitmap channel. Preserve the accessible
+            // Widget ABI v1 has no bitmap or audio channel. Preserve the accessible
             // description and caption without exposing a file path as text.
             .image => |img| if (img.alt.len != 0 or tracks.len != 0) try emit(.text, 0, img.alt, "", style),
             .figure => |fig| {
@@ -187,6 +187,11 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                 // and family instead of inheriting the figure override.
                 if (fig.caption.len != 0) try emit(.caption, 0, fig.caption, "", .{});
             },
+            .audio => |aud| {
+                try emit(.text, 0, aud.label, "", style);
+                if (aud.caption.len != 0) try emit(.caption, 0, aud.caption, "", .{});
+            },
+            .audio_deck => |deck| try emitStyled(.title, ui.nodeRole(n), 0, &.{deck.label}, "", style),
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
             .link => |l| try link(l, style),
