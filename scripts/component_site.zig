@@ -37,14 +37,18 @@ pub fn main(init: std.process.Init) !void {
     }
     var surface = ui.usesSurface(app.panel);
     const panel_audio = usesAudio(app.panel);
-    var audio = panel_audio;
+    var site_uses_audio = panel_audio;
+    for (app.pages) |page| {
+        if (usesAudio(page.children)) {
+            site_uses_audio = true;
+            break;
+        }
+    }
     for (app.pages, 0..) |page, i| {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const state: ui.State = .{ .page = i };
-        const page_audio = panel_audio or usesAudio(page.children);
-        options.audio = page_audio;
-        audio = audio or page_audio;
+        options.audio = if (options.navigation) site_uses_audio else (panel_audio or usesAudio(page.children));
         try ui.web.documentWithOptions(app, &state, &out.writer, options);
         surface = surface or ui.usesSurface(page.children);
         const name = ui.staticName(page.path);
@@ -81,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
         const host = "/_burin/surface-v1.js";
         try save(init, args[1], host[1..], burin.html.navigationAsset(host).?.body);
     }
-    if (audio) {
+    if (site_uses_audio) {
         const host = "/_burin/audio-v1.js";
         try save(init, args[1], host[1..], burin.html.navigationAsset(host).?.body);
     }

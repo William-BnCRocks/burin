@@ -927,17 +927,6 @@
     return controller.handle;
   }
 
-  if (typeof globalThis !== "undefined" && typeof globalThis.__burinAudioTestHook === "function") {
-    globalThis.__burinAudioTestHook({
-      computeGroupGains,
-      initAudioDecks,
-      formatDb,
-      canUseWebAudio,
-      normalizeTrackHotkey,
-    });
-    return;
-  }
-
   if (typeof document !== "undefined") {
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", () => initAudioDecks(document, window), { once: true });

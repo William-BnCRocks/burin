@@ -109,10 +109,11 @@ fn renderingAndLufs(browser: *loupe.Browser, origin: []const u8, wav: []const u8
     const tab = try Tab.open(browser, .{ .route = .of(&wav_route) });
     defer tab.close();
 
-    // Plain page carries no audio script.
+    // Client-routed sites that use audio load audio-v1.js on every route so in-place navigation hydrates decks.
     try tab.goto(try std.fmt.allocPrint(tab.arena(), "{s}/plain.html", .{origin}));
     try tab.ready();
-    try tab.is("!document.documentElement.outerHTML.includes('audio-v1.js')", .{});
+    try tab.is("all('script[src$=\"_burin/audio-v1.js\"]').length === 1", .{});
+    try tab.is("all('[data-burin-audio-deck], [data-burin-audio]').length === 0", .{});
 
     try tab.goto(try std.fmt.allocPrint(tab.arena(), "{s}/", .{origin}));
     try waitAudioReady(tab);
@@ -253,6 +254,9 @@ fn portableNavigationPinning(browser: *loupe.Browser, origin: []const u8, wav: [
     try tab.until("location.pathname.endsWith('/nested/deck.html') && all('audio').length === 1", .{});
     try tab.is("window.kept", .{});
     try tab.is("(expected) => one('audio').getAttribute('src') === expected", .{try std.fmt.allocPrint(tab.arena(), "{s}/media/nested.wav", .{origin})});
+    try tab.until("all('[data-burin-audio-tab]').length === 1", .{});
+    try tab.click("one('[data-burin-audio-match-toggle]')");
+    try tab.until("one('[data-burin-audio-match-toggle]').textContent === 'LUFS Match: OFF'", .{});
     try tab.noErrors();
 }
 
@@ -481,6 +485,9 @@ fn rampSteadyStateAndMidRampHold(browser: *loupe.Browser, origin: []const u8, wa
         \\  window.skipTime(25);
         \\  const paramA = gainOf(audios[0]);
         \\  const steadyGain = paramA.valueAt(0.032);
+        \\  if (!Number.isFinite(steadyGain) || steadyGain <= 0) {
+        \\    throw Error(JSON.stringify({ steadyGain, events: paramA.events }));
+        \\  }
         \\
         \\  // Remain at steady gain for 1 full second.
         \\  ctx.currentTime = 1.032;
@@ -494,7 +501,7 @@ fn rampSteadyStateAndMidRampHold(browser: *loupe.Browser, origin: []const u8, wa
         \\  const cancelled = paramA.calls.some((c) => c.op === 'cancelScheduledValues' && c.t === 1.032);
         \\  const midGain = paramA.valueAt(1.038);
         \\  const ratio = midGain / steadyGain;
-        \\  if (usedHold || !anchored || !cancelled || Math.abs(ratio - 0.5) > 0.02) {
+        \\  if (usedHold || !anchored || !cancelled || !Number.isFinite(ratio) || Math.abs(ratio - 0.5) > 0.02) {
         \\    throw Error(JSON.stringify({ usedHold, anchored, cancelled, steadyGain, midGain, ratio, calls: paramA.calls, events: paramA.events }));
         \\  }
         \\
@@ -506,8 +513,11 @@ fn rampSteadyStateAndMidRampHold(browser: *loupe.Browser, origin: []const u8, wa
         \\  const midHoldUsed = paramA.calls.some((c) => c.op === 'cancelAndHoldAtTime' && c.t === 1.038);
         \\  const heldAtSwitch = paramA.valueAt(1.038);
         \\  const heldMidBack = paramA.valueAt(1.044);
-        \\  if (!midHoldUsed || Math.abs(heldAtSwitch / steadyGain - 0.5) > 0.02 || Math.abs(heldMidBack / steadyGain - 0.75) > 0.02) {
-        \\    throw Error(JSON.stringify({ midHoldUsed, steadyGain, heldAtSwitch, heldMidBack, calls: paramA.calls, events: paramA.events }));
+        \\  const switchRatio = heldAtSwitch / steadyGain;
+        \\  const midBackRatio = heldMidBack / steadyGain;
+        \\  if (!midHoldUsed || !Number.isFinite(switchRatio) || !Number.isFinite(midBackRatio) ||
+        \\      Math.abs(switchRatio - 0.5) > 0.02 || Math.abs(midBackRatio - 0.75) > 0.02) {
+        \\    throw Error(JSON.stringify({ midHoldUsed, steadyGain, heldAtSwitch, heldMidBack, switchRatio, midBackRatio, calls: paramA.calls, events: paramA.events }));
         \\  }
         \\  return true;
         \\})()
