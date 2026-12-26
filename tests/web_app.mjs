@@ -142,6 +142,16 @@ async function effects(rig, ...commands) {
   return app.last;
 }
 
+/** Writes overlay record `i` the way a Zig app does. */
+function putOverlay(app, i, slot, visible, flags, rect) {
+  const view = new DataView(app.memory.buffer);
+  const offset = OVERLAYS + i * host.OVERLAY_RECT_SIZE;
+  view.setUint16(offset, slot, true);
+  view.setUint8(offset + 2, visible);
+  view.setUint8(offset + 3, flags);
+  rect.forEach((n, k) => view.setFloat32(offset + 4 + k * 4, n, true));
+}
+
 const fire = (target, type, props = {}) => target.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), props));
 
 const windowFake = new EventTarget();
@@ -241,14 +251,7 @@ for (const url of ["//other.example/x", "https://other.example/x", "http://app.e
 {
   const rig = makeHost();
   const { page, app, slots } = rig;
-  const view = new DataView(app.memory.buffer);
-  const put = (i, slot, visible, flags, rect) => {
-    const offset = OVERLAYS + i * host.OVERLAY_RECT_SIZE;
-    view.setUint16(offset, slot, true);
-    view.setUint8(offset + 2, visible);
-    view.setUint8(offset + 3, flags);
-    rect.forEach((n, k) => view.setFloat32(offset + 4 + k * 4, n, true));
-  };
+  const put = (...record) => putOverlay(app, ...record);
   slots[0].value = "draft";
   put(0, 0, 1, host.OVERLAY_FOCUS | host.OVERLAY_CLEAR, [10, 20, 200, 30, 16]);
   put(1, 5, 1, 0, [0, 0, 10, 10, 16]);
@@ -282,6 +285,18 @@ for (const url of ["//other.example/x", "https://other.example/x", "http://app.e
   assert.throws(build, /Too many field slots/);
   fields.children = [new FakeElement({ "data-burin-slot": "1" }, "text")];
   assert.throws(build, /out of order/);
+}
+{
+  const { page, app, slots } = makeHost();
+  app.overlays = 1;
+  putOverlay(app, 0, 0, 0, 0, [10, 20, 200, 30, 16]);
+  page.placeOverlays();
+  assert.deepEqual([slots[0].hidden, slots[0].style], [true, {}]);
+  putOverlay(app, 0, 0, 1, 0, [10, 20, 200, 30, 16]);
+  page.placeOverlays();
+  assert.equal(slots[0].hidden, false);
+  assert.deepEqual(slots[0].style, { transform: "translate(10px,20px)", width: "200px", height: "30px", fontSize: "16px" },
+    "showing a hidden record applies its unchanged geometry");
 }
 
 // --- Fields and secrets ------------------------------------------------------------------------
@@ -324,6 +339,19 @@ for (const url of ["//other.example/x", "https://other.example/x", "http://app.e
   key(slots[0], { key: "Enter", keyCode: 13 });
   assert.deepEqual(app.keys, [[65, 1, 2], [13, 1, 0]], "a field keeps what is typed into it");
   assert(fields.contains(slots[0]));
+}
+{
+  // A companion that cannot receive bytes must not swallow them.
+  const deaf = () => makeHost({ companionExtra: { burin_companion_receive: undefined } });
+  const typed = deaf();
+  typed.slots[1].value = "hunter2";
+  fire(typed.slots[1], "input");
+  assert.match(String(typed.errors), /needs a companion that receives it/);
+  const chosen = deaf();
+  chosen.slots[4].files = [new Blob(["key file"])];
+  fire(chosen.slots[4], "change");
+  await until(() => chosen.errors.length === 1);
+  assert.match(String(chosen.errors), /needs a companion that receives it/);
 }
 for (const page of live) page.dispose();
 live.clear();
@@ -429,12 +457,49 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   await until(() => doneCount(rig.app) === 1);
   assert.equal(rig.app.last.outcome, EffectOutcome.cancelled);
   assert.equal(rig.companion.log.some(([kind]) => kind === "receive"), false);
+  // Nor may bytes that the companion returned before a lock reach the app after it.
+  for (const name of ["upper", "refuse"]) {
+    const seen = [];
+    const late = makeHost({ app: {
+      burin_app_effect_done: (id, outcome, value, len) => seen.push([outcome, value, len, isZero(at(late.app, INPUT, INPUT_CAP))]),
+    } });
+    const pumped = effects(late, { op: EffectOp.companion_call, target: `burin_companion_call_${name}`, body: "seal", pending: true });
+    late.page.lock();
+    await pumped;
+    await until(() => seen.length === 1);
+    assert.deepEqual(seen, [[EffectOutcome.cancelled, 0, 0, true]], name);
+    late.page.dispose();
+  }
   // A companion that traps while it wipes still loses its buffers.
   rig.companion.burin_companion_wipe = () => { throw new WebAssembly.RuntimeError("unreachable"); };
   dirty(rig);
   fire(windowFake, "pagehide");
   assert(isZero(at(rig.companion, 0, 65536)));
   assert.equal(rig.page.disposed, true);
+}
+
+{
+  const { page, companion, slots } = makeHost();
+  slots[3].checked = true;
+  slots[3].attributes["data-burin-companion"] = "";
+  page.lock();
+  assert.equal(slots[3].checked, false, "a lock clears a secret checkbox");
+  assert.deepEqual(companion.log, [["wipe"]]);
+  page.dispose();
+}
+{
+  // A capacity without its pointer is no buffer, and never the bytes at address 0.
+  const rig = makeHost({
+    app: { burin_app_input_ptr: undefined, burin_app_input_cap: () => 32 },
+    companionExtra: { burin_companion_output_ptr: undefined, burin_companion_output_cap: () => 32 },
+  });
+  at(rig.app, 0, 32).fill(0x5a);
+  at(rig.companion, 0, 32).fill(0x5a);
+  rig.page.lock();
+  assert.equal((await effects(rig, { op: EffectOp.random_bytes, value: 16 })).outcome, EffectOutcome.too_large);
+  assert.equal((await effects(rig, { op: EffectOp.companion_call, target: "burin_companion_call_upper", body: "seal" })).outcome, EffectOutcome.too_large);
+  for (const wasm of [rig.app, rig.companion]) assert(at(wasm, 0, 32).every((byte) => byte === 0x5a));
+  rig.page.dispose();
 }
 
 // --- Effects -----------------------------------------------------------------------------------
@@ -492,6 +557,16 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   assert(isZero(at(app, APP_SLICES, 3)), "the source is wiped on request");
   await effects(rig, { op: EffectOp.sha256_digest, body: "abc" });
   assert.equal(text(at(app, APP_SLICES, 3)), "abc");
+  for (const [bad, outcome] of [
+    [{ meta: new Uint8Array([0xff]) }, EffectOutcome.rejected], [{ target: new Uint8Array([0xff]) }, EffectOutcome.rejected],
+    [{ metaPtr: 65535, metaLen: 2 }, EffectOutcome.rejected], [{ targetLen: host.MAX_URL_LEN + 1 }, EffectOutcome.too_large],
+  ]) {
+    const start = APP_SLICES + (bad.meta ?? bad.target ?? []).length;
+    at(app, start, 6).fill(0);
+    last = await effects(rig, { op: EffectOp.sha256_digest, body: "secret", flags: host.EFFECT_WIPE_BODY, ...bad });
+    assert.equal(last.outcome, outcome);
+    assert(isZero(at(app, start, 6)), "bad text does not keep the body from being wiped");
+  }
 
   const revoked = [];
   const links = [];
@@ -554,6 +629,54 @@ const assertWiped = ({ app, companion, slots }, reason, why) => {
   rig.page.dispose();
   assert.deepEqual(revoked, ["blob:1"], "dispose releases downloads");
   delete globalThis.document;
+}
+{
+  // A picker that cannot open answers at once and leaves nothing pending.
+  const rig = makeHost();
+  const { app, page, slots } = rig;
+  const el = slots[2];
+  const pick = (extra) => effects(rig, { op: EffectOp.open_file_picker, slot: 2, ...extra });
+  app.overlays = 1;
+  putOverlay(app, 0, 2, 1, host.OVERLAY_DISABLED, [0, 0, 10, 10, 16]);
+  page.placeOverlays();
+  assert.equal((await pick()).outcome, EffectOutcome.rejected);
+  assert.equal(el.clicked, 0);
+  putOverlay(app, 0, 2, 1, 0, [0, 0, 10, 10, 16]);
+  page.placeOverlays();
+
+  const realNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const userActivation = { isActive: false };
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userActivation } });
+  assert.equal((await pick()).outcome, EffectOutcome.rejected);
+  assert.equal(el.clicked, 0);
+  userActivation.isActive = true;
+  await pick({ pending: true });
+  assert.equal(el.clicked, 1);
+  let done = doneCount(app);
+  fire(el, "cancel");
+  await until(() => doneCount(app) === done + 1);
+  Object.defineProperty(globalThis, "navigator", realNavigator);
+
+  el.showPicker = () => { throw new DOMException("No user gesture", "NotAllowedError"); };
+  assert.equal((await pick()).outcome, EffectOutcome.rejected);
+  el.files = [new Blob(["later"])];
+  fire(el, "change");
+  await until(() => app.log.at(-1)[0] === "field");
+  assert.deepEqual(app.log.at(-1), ["field", 2, "later"], "a refused picker does not claim the next file");
+  let shown = 0;
+  el.showPicker = () => { shown += 1; };
+  await pick({ pending: true });
+  done = doneCount(app);
+  fire(el, "change");
+  await until(() => doneCount(app) === done + 1);
+  assert.deepEqual([shown, el.clicked, app.last.outcome, text(app.last.bytes)], [1, 1, ok, "later"]);
+  page.dispose();
+}
+{
+  const rig = makeHost({ companionExtra: { burin_companion_receive: undefined } });
+  const last = await effects(rig, { op: EffectOp.random_bytes, value: 8, flags: host.EFFECT_TO_COMPANION });
+  assert.deepEqual([last.outcome, last.value, last.bytes.length], [EffectOutcome.rejected, 0, 0]);
+  rig.page.dispose();
 }
 {
   const rig = makeHost({ companion: false });

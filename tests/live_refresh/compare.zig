@@ -224,6 +224,17 @@ fn writeCompare(alloc: Allocator, rows: []const json.ObjectMap, out: *Io.Writer)
     try out.writeAll("\n}");
 }
 
+/// `live.mjs` counts the GPU timer samples that it had to drop. One is enough to refuse a run.
+fn requireNoInvalidSamples(row: json.ObjectMap) !void {
+    const val = row.get("invalid") orelse return error.MissingField;
+    const none = switch (val) {
+        .integer => |n| n == 0,
+        .bool => |b| !b,
+        else => return error.InvalidShape,
+    };
+    if (!none) return error.IncompleteGpuTiming;
+}
+
 fn validatePair(pair: [2]json.ObjectMap, pins: ?[]const json.Value) !void {
     const p0 = pair[0].get("proof") orelse return error.MissingField;
     const p1 = pair[1].get("proof") orelse return error.MissingField;
@@ -262,9 +273,9 @@ fn validatePair(pair: [2]json.ObjectMap, pins: ?[]const json.Value) !void {
 
         const mode = try getString(row, "mode");
         if (!std.mem.eql(u8, mode, "semantic")) {
-            const invalid = getBoolOpt(row, "invalid", false);
+            try requireNoInvalidSamples(row);
             const gpu = try getArray(raw.get("gpu") orelse return error.MissingField);
-            if (invalid or gpu.len != 256) return error.IncompleteGpuTiming;
+            if (gpu.len != 256) return error.IncompleteGpuTiming;
         }
     }
 }
@@ -364,4 +375,36 @@ pub fn main(init: std.process.Init) !void {
     var stdout_file = Io.File.stdout().writer(init.io, &buf);
     try compareDir(alloc, init.io, root, &stdout_file.interface);
     try stdout_file.interface.flush();
+}
+
+/// Validates a well-formed GPU pair whose prestage row ends with `extra`.
+fn validateTestPair(extra: []const u8, gpu_len: usize) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pair: [2]json.ObjectMap = undefined;
+    for (&pair, 0..) |*row, i| {
+        var text: Io.Writer.Allocating = .init(alloc);
+        const w = &text.writer;
+        try w.print("{{\"proof\":1,\"records\":2,\"rate\":60,\"live\":true,\"prestage\":{},\"mode\":\"gpu\",\"events\":[", .{i == 1});
+        for (expected_ticks, 0..) |tick, n| try w.print("{s}{{\"tick\":{d}}}", .{ if (n == 0) "" else ",", tick });
+        try w.writeAll("],\"raw\":{\"late\":[");
+        for (0..256) |n| try w.writeAll(if (n == 0) "0" else ",0");
+        try w.writeAll("],\"gpu\":[");
+        for (0..gpu_len) |n| try w.writeAll(if (n == 0) "1" else ",1");
+        try w.print("]}}{s}}}", .{if (i == 1) extra else ",\"invalid\":0"});
+        row.* = try getObject(try json.parseFromSliceLeaky(json.Value, alloc, text.written(), .{}));
+    }
+    return validatePair(pair, null);
+}
+
+test "a GPU run needs a complete set of valid timer samples" {
+    const expectError = std.testing.expectError;
+    try validateTestPair(",\"invalid\":0", 256);
+    try validateTestPair(",\"invalid\":false", 256);
+    try expectError(error.IncompleteGpuTiming, validateTestPair(",\"invalid\":1", 256));
+    try expectError(error.IncompleteGpuTiming, validateTestPair(",\"invalid\":true", 256));
+    try expectError(error.IncompleteGpuTiming, validateTestPair(",\"invalid\":0", 255));
+    try expectError(error.MissingField, validateTestPair("", 256));
+    try expectError(error.InvalidShape, validateTestPair(",\"invalid\":null", 256));
 }

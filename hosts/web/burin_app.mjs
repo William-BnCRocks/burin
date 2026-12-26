@@ -83,12 +83,17 @@ function requireBytes(wasm, ptr, len) {
   return bytes;
 }
 
-/** The fixed buffer behind `<name>_ptr` and `<name>_cap`. Empty when the module has none. */
+/** The fixed buffer behind `<name>_ptr` and `<name>_cap`, or null unless the module exports both. */
 function bufferOf(wasm, name) {
-  return requireBytes(wasm, wasm[`${name}_ptr`]?.() >>> 0, wasm[`${name}_cap`]?.() >>> 0);
+  const ptrFn = wasm[`${name}_ptr`];
+  const capFn = wasm[`${name}_cap`];
+  if (typeof ptrFn !== "function" || typeof capFn !== "function") return null;
+  return requireBytes(wasm, ptrFn() >>> 0, capFn() >>> 0);
 }
 
-const inputOf = (wasm, isCompanion) => bufferOf(wasm, isCompanion ? "burin_companion_input" : "burin_app_input");
+/** The buffer that the host fills. Empty when the module has none. */
+const inputOf = (wasm, isCompanion) =>
+  bufferOf(wasm, isCompanion ? "burin_companion_input" : "burin_app_input") ?? new Uint8Array(0);
 
 export function decodeOverlayRect(view, offset) {
   return {
@@ -166,6 +171,12 @@ function collectSlots(fields) {
 }
 
 const isCompanionSlot = (el) => el.hasAttribute("data-burin-companion");
+const canReceive = (companion) => typeof companion?.burin_companion_receive === "function";
+
+function clearSlotElement(el) {
+  if (el.type === "checkbox") el.checked = false;
+  else el.value = "";
+}
 
 export class BurinAppHost {
   #abort = new AbortController();
@@ -285,7 +296,7 @@ export class BurinAppHost {
   lock(reason = LockReason.explicit) {
     if (this.disposed) return;
     this.#epoch += 1;
-    for (const el of this.slots) if (isCompanionSlot(el) || el.type === "password") el.value = "";
+    for (const el of this.slots) if (isCompanionSlot(el) || el.type === "password") clearSlotElement(el);
     try {
       this.companion?.burin_companion_wipe?.();
     } finally {
@@ -384,7 +395,8 @@ export class BurinAppHost {
     const visible = Boolean(rect?.visible);
     if (el.hidden === visible) el.hidden = !visible;
     if (!rect) return;
-    if (visible && ["x", "y", "w", "h", "fontSize"].some((key) => rect[key] !== last?.[key])) {
+    // A hidden record is remembered but never styled, so becoming visible always applies it.
+    if (visible && (!last?.visible || ["x", "y", "w", "h", "fontSize"].some((key) => rect[key] !== last[key]))) {
       el.style.transform = `translate(${rect.x}px,${rect.y}px)`;
       el.style.width = `${rect.w}px`;
       el.style.height = `${rect.h}px`;
@@ -393,10 +405,7 @@ export class BurinAppHost {
     const disabled = (rect.flags & OVERLAY_DISABLED) !== 0;
     if (el.disabled !== disabled) el.disabled = disabled;
     const rising = rect.flags & ~(last?.flags ?? 0);
-    if ((rising & OVERLAY_CLEAR) !== 0) {
-      if (el.type === "checkbox") el.checked = false;
-      else el.value = "";
-    }
+    if ((rising & OVERLAY_CLEAR) !== 0) clearSlotElement(el);
     if ((rising & OVERLAY_FOCUS) !== 0) el.focus();
   }
 
@@ -475,7 +484,7 @@ export class BurinAppHost {
   #sendField(el, index) {
     const isCompanion = isCompanionSlot(el);
     const wasm = isCompanion ? this.companion : this.app;
-    if (!wasm) throw new Error("A secret field needs a companion");
+    if (isCompanion && !canReceive(wasm)) throw new Error("A secret field needs a companion that receives it");
     const buffer = inputOf(wasm, isCompanion);
     let length = 0;
     if (el.type === "checkbox") {
@@ -495,7 +504,7 @@ export class BurinAppHost {
 
   #announce(wasm, isCompanion, op, index, length) {
     try {
-      if (isCompanion) wasm.burin_companion_receive?.(op, index, length);
+      if (isCompanion) wasm.burin_companion_receive(op, index, length);
       else wasm.burin_app_field_input?.(index, length);
     } finally {
       inputOf(wasm, isCompanion).fill(0, 0, length);
@@ -509,7 +518,7 @@ export class BurinAppHost {
     let bytes = null;
     try {
       if (!el.files?.[0]) return;
-      if (!wasm) throw new Error("A secret field needs a companion");
+      if (isCompanion && !canReceive(wasm)) throw new Error("A secret field needs a companion that receives it");
       bytes = await this.#readFile(el, el.files[0], inputOf(wasm, isCompanion).length);
       if (this.disposed || (isCompanion && epoch !== this.#epoch)) return;
       this.#guard(() => {
@@ -543,11 +552,12 @@ export class BurinAppHost {
     const command = { ...raw, target: "", meta: "", body: new Uint8Array(0), error: null };
     let source = null;
     try {
-      if (raw.target.len > MAX_URL_LEN || raw.meta.len > MAX_META_LEN) tooLarge("Command text exceeds its limit");
       const { target, meta, body } = raw;
+      // The body comes first, so a command with bad text still has its body wiped.
+      source = requireBytes(this.app, body.ptr, body.len);
+      if (target.len > MAX_URL_LEN || meta.len > MAX_META_LEN) tooLarge("Command text exceeds its limit");
       command.target = strictDecoder.decode(requireBytes(this.app, target.ptr, target.len));
       command.meta = strictDecoder.decode(requireBytes(this.app, meta.ptr, meta.len));
-      source = requireBytes(this.app, body.ptr, body.len);
       command.body = source.slice();
     } catch (error) {
       command.error = error instanceof EffectError ? error : new EffectError(EffectOutcome.rejected, String(error));
@@ -561,7 +571,7 @@ export class BurinAppHost {
     let result = {};
     try {
       if (command.error) throw command.error;
-      if (this.#toCompanion(command) && (!this.companion || !COMPANION_BYTES_OPS.has(command.op))) reject("No companion for this effect");
+      if (this.#toCompanion(command) && (!canReceive(this.companion) || !COMPANION_BYTES_OPS.has(command.op))) reject("No companion for this effect");
       result = (await this.#run(command)) ?? {};
     } catch (error) {
       outcome = error instanceof EffectError ? error.outcome : EffectOutcome.failed;
@@ -581,12 +591,14 @@ export class BurinAppHost {
 
   #complete(command, outcome, { value = 0, bytes = null }, epoch) {
     let length = 0;
+    const isCompanion = this.#toCompanion(command);
+    // Nothing goes to or comes from the companion across a lock.
+    const usesCompanion = isCompanion || command.op === EffectOp.companion_call;
+    if (outcome === EffectOutcome.ok && usesCompanion && epoch !== this.#epoch) outcome = EffectOutcome.cancelled;
     if (outcome === EffectOutcome.ok && bytes) {
-      const isCompanion = this.#toCompanion(command);
       const wasm = isCompanion ? this.companion : this.app;
       const buffer = inputOf(wasm, isCompanion);
       if (bytes.length > buffer.length) outcome = EffectOutcome.too_large;
-      else if (isCompanion && epoch !== this.#epoch) outcome = EffectOutcome.cancelled;
       else {
         buffer.set(bytes);
         if (isCompanion) this.#announce(wasm, true, command.op, command.slotIndex, bytes.length);
@@ -669,10 +681,20 @@ export class BurinAppHost {
   async #pickFile(command) {
     const el = this.slots[command.slotIndex];
     if (el?.type !== "file") reject("Not a file slot");
+    // A click that the browser ignores raises no event, so it would leave the request pending.
+    if (el.disabled) reject("The file slot is disabled");
+    const hasShowPicker = typeof el.showPicker === "function";
+    if (!hasShowPicker && globalThis.navigator?.userActivation?.isActive === false) reject("A file picker needs a user gesture");
     this.#settlePick(null);
     const file = await new Promise((resolve) => {
       this.#pick = { el, resolve, blurred: false };
-      el.click();
+      try {
+        if (hasShowPicker) el.showPicker();
+        else el.click();
+      } catch {
+        this.#pick = null;
+        reject("The browser refused the file picker");
+      }
     });
     if (!file) throw new EffectError(EffectOutcome.cancelled, "No file chosen");
     const bytes = await this.#readFile(el, file, this.#capacity(command));
@@ -737,7 +759,7 @@ export class BurinAppHost {
       input.set(command.body);
       const status = run(command.body.length) | 0;
       if (status < 0) return { value: status };
-      const output = bufferOf(companion, "burin_companion_output");
+      const output = bufferOf(companion, "burin_companion_output") ?? new Uint8Array(0);
       if (status > output.length || (command.value > 0 && status > command.value)) tooLarge("Companion output exceeds its limit");
       return { value: status, bytes: output.slice(0, status) };
     } finally {
@@ -747,7 +769,7 @@ export class BurinAppHost {
 
   #wipeCompanionBuffers() {
     inputOf(this.companion, true).fill(0);
-    bufferOf(this.companion, "burin_companion_output").fill(0);
+    bufferOf(this.companion, "burin_companion_output")?.fill(0);
   }
 }
 
