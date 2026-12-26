@@ -325,13 +325,13 @@ pub const OptionCards = struct {
     }
 };
 
-fn attribute(w: *Writer, comptime name: []const u8, value: []const u8) !void {
+pub fn attribute(w: *Writer, comptime name: []const u8, value: []const u8) !void {
     try w.writeAll(" " ++ name ++ "=\"");
     try escape(w, value);
     try w.writeAll("\"");
 }
 
-fn escape(w: *Writer, bytes: []const u8) !void {
+pub fn escape(w: *Writer, bytes: []const u8) !void {
     var start: usize = 0;
     for (bytes, 0..) |byte, i| {
         const entity: []const u8 = switch (byte) {
