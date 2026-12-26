@@ -45,7 +45,7 @@ with queued input so events from a replaced document cannot act on its successor
 [The Wasm test](../tests/etch_preview_wasm.mjs) exercises this with a failed
 field update, a late viewer and a delayed blur from the previous focus owner,
 and drives the browser adapter itself through stand-in DOM bindings.
-[The Chromium trace](../tests/etch_preview.py) deliberately changes one caption to confirm that the
+[The Chromium trace](../tests/browser/etch_preview.zig) deliberately changes one caption to confirm that the
 tester reports a mismatch. [The hosted four-pane example](README.md#live-browser-demo) is a separate demo.
 
 ## Run locally

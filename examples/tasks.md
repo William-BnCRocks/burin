@@ -106,12 +106,11 @@ shows rejection and retry for both a custom region and a fully drawn surface.
 
 ```sh
 zig build test-components test-etch -Dsluice=false -j2
-zig build navigation verify-wasm -Dcomponent-app=tests/session_disclosures.zig -Dout-dir=disclosures -Doptimize=ReleaseSmall -Dsluice=false -j2
-python3 tests/component_session_web.py zig-out/tasks zig-out/disclosures
+zig build test-browser-session -Dbrowser=true -Dsluice=false
 ```
 
-The browser test needs Playwright and Chromium. Set `CHROME` to use an
-installed browser. The [three-viewer test](../tests/components_session_etch.zig)
+The browser test needs Chromium. Set `CHROME` to use another executable. The
+[three-viewer test](../tests/components_session_etch.zig)
 uses one producer and independent Etch viewers. It checks late arrival,
 retry, stale input and recovery after a viewer falls behind the bounded
 history. It runs in process and measures no network or display latency.

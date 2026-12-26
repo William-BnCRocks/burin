@@ -35,9 +35,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
-          python3 tests/gpu_parity_test.py
-          python3 tests/gpu_parity.py gles3 "$RUNNER_TEMP/gles3-parity"
-          python3 tests/gpu_parity.py gles3 "$RUNNER_TEMP/gles3-parity/multiply" --fixture multiply
+          zig test tests/gpu_parity.zig
+          zig run tests/gpu_parity.zig -- gles3 "$RUNNER_TEMP/gles3-parity"
+          zig run tests/gpu_parity.zig -- gles3 "$RUNNER_TEMP/gles3-parity/multiply" --fixture multiply
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -54,8 +54,8 @@ jobs:
           version: 0.17.1
       - name: Run offscreen Metal parity when a device is available
         run: |
-          python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity" --allow-missing-metal
-          python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity/multiply" --allow-missing-metal --fixture multiply
+          zig run tests/gpu_parity.zig -- metal "$RUNNER_TEMP/metal-parity" --allow-missing-metal
+          zig run tests/gpu_parity.zig -- metal "$RUNNER_TEMP/metal-parity/multiply" --allow-missing-metal --fixture multiply
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -73,11 +73,11 @@ jobs:
       - name: Check source boundaries and the reviewed non-Zig list
         run: zig build audit-boundaries -j2 --summary all
       - name: Check the demo index and local example links
-        run: python3 tests/demo_index.py
+        run: zig run tests/demo_index.zig
       - name: Verify private simulator timeouts and cleanup with simulated failures
         run: bash tests/ios_runtime_cleanup.sh
       - name: Check Android image runtime device selection and cleanup
-        run: python3 -I -B tests/android_image_runtime/test_offline.py
+        run: zig test tests/android_image_runtime/check_test.zig
       - name: Check indexed Zig/ZON blobs and regular untracked sources, including hidden directories
         shell: bash
         run: |
@@ -113,7 +113,7 @@ jobs:
           zig build author test-author -Dsluice=false -j2
           zig-out/bin/burin-author sheet > "$RUNNER_TEMP/contact-sheet.html"
           zig-out/bin/burin-author layers
-          python3 examples/authoring/trial.py
+          zig run examples/authoring/trial.zig
       - name: Exercise GTK controls against the Zig application
         id: gtk-components
         run: |
@@ -185,44 +185,21 @@ jobs:
           cc -Iinclude -Wall -Wextra -Werror -DBURIN_GTK_TEST_CLOCK tests/components_commands_gtk.c hosts/linux/burin_components_gtk.c \
             commands-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/command-test"
           G_DEBUG=fatal-warnings xvfb-run -a dbus-run-session -- "$RUNNER_TEMP/command-test"
-      - name: Build static mail and test local Wasm navigation and HTML fallback
+      - name: Test components and generated pages in Chromium
         run: |
           zig build navigation test-components -Dsluice=false -j2
-          python3 -m venv "$RUNNER_TEMP/burin-browser"
-          . "$RUNNER_TEMP/burin-browser/bin/activate"
-          python -m pip install playwright==1.56.0 Pillow==13.0.0 fonttools==4.69.1 brotli==1.2.1
-          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/components_probe.c \
-            zig-out/lib/libburin-components.a -o "$RUNNER_TEMP/component-probe"
-          BURIN_COMPONENT_PROBE="$RUNNER_TEMP/component-probe" CHROME="$(command -v google-chrome)" python tests/navigation.py
-          CHROME="$(command -v google-chrome)" zig build verify-wasm preview-bundle preview-screenshots -Dsluice=false -Dwidths=1280,390 -j2
-          CHROME="$(command -v google-chrome)" python tests/component_preview.py
-          zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
-          zig build navigation -Dcomponent-app=tests/scroll_regions.zig -Dout-dir=regions -Dbase-path=./ -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/component_layout.py
-          zig build navigation verify-wasm -Dcomponent-app=examples/visibility.zig -Dout-dir=visibility -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/component_visibility.py
-          zig build navigation verify-wasm -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dbase-path=./ -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/component_slides.py
-          zig build navigation verify-wasm -Dcomponent-app=examples/surface.zig -Dout-dir=surface -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/surface.py zig-out/surface
+          CHROME="$(command -v google-chrome)" zig build test-browser -Dbrowser=true -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" zig build verify-wasm preview-bundle preview-screenshots -Dbrowser=true -Dsluice=false -Dwidths=1280,390 -j2
+          zig build verify-wasm -Dcomponent-app=examples/tracks.zig -Dsluice=false -j2
+          zig build verify-wasm -Dcomponent-app=examples/visibility.zig -Dsluice=false -j2
+          zig build verify-wasm -Dcomponent-app=examples/slides.zig -Dsluice=false -j2
+          zig build verify-wasm -Dcomponent-app=examples/surface.zig -Dsluice=false -j2
           zig build navigation verify-wasm -Dcomponent-app=examples/tasks.zig -Dout-dir=tasks -Doptimize=ReleaseSmall -Dsluice=false -j2
           zig build navigation verify-wasm -Dcomponent-app=tests/session_disclosures.zig -Dout-dir=disclosures -Doptimize=ReleaseSmall -Dsluice=false -j2
           node tests/session_post.mjs zig-out/disclosures/_burin/views.wasm
           node tests/session_history.mjs zig-out/tasks/_burin/views.wasm
-          CHROME="$(command -v google-chrome)" python tests/component_session_web.py zig-out/tasks zig-out/disclosures
           zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j2
           node tests/etch_preview_wasm.mjs
-          CHROME="$(command -v google-chrome)" python tests/etch_preview.py
-          zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/navigation_images.py
-          zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=media -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/media
-          zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=mounted -Dbase-path=./ -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/mounted --mounted
-          zig build navigation -Dcomponent-app=examples/commands.zig -Dout-dir=commands -Dbase-path=./ -Dsluice=false -j2
-          CHROME="$(command -v google-chrome)" python tests/component_commands.py
-          zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
-          CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
       - name: Run clean downstream Burin + Sluice build from empty package cache
         working-directory: examples/burin_sluice_smoke
         run: |
@@ -238,12 +215,12 @@ jobs:
         run: |
           sh tests/live_modules.sh
           sh tests/live_refresh/native.sh linux
-          python3 -B tests/live_refresh/check.py "$RUNNER_TEMP/libwasmtime.so"
+          zig run tests/live_refresh/peer.zig -- check "$RUNNER_TEMP/libwasmtime.so"
       - name: Recover live Etch delivery without resetting UI state
         run: |
           LIVE_REMOTE=1 sh tests/live_modules.sh
           sh tests/live_refresh/native.sh linux
-          python3 -B tests/live_refresh/recovery.py ci "$RUNNER_TEMP/libwasmtime.so"
+          zig run tests/live_refresh/peer.zig -- recovery ci "$RUNNER_TEMP/libwasmtime.so"
       - name: Build freestanding wasm32 module
         run: zig build wasm
       - name: Check script-free HTML studies

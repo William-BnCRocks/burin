@@ -75,5 +75,5 @@ builds a different `ui.App` per page needs a stylesheet for each one.
 ## Chromium check
 
 ```sh
-python3 tests/surface.py zig-out/surface
+zig build test-browser-surface -Dbrowser=true -Dsluice=false
 ```

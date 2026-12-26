@@ -11,7 +11,7 @@ connections must negotiate the stream and use the reliable receiver.
 For native targets run `sh tests/live_refresh/native.sh linux` (or
 `mac`, `ios`, `android`). Mobile builds require the optional bundled
 interpreter backend and WASM3_DIR pointing at wasm3 v0.5.0. Start
-`python3 tests/live_refresh/peer.py out 18904` in a second terminal
+`zig run tests/live_refresh/peer.zig -- serve out 18904` in a second terminal
 (18905 for GTK). Windows and Chrome launch their own peers.
 
 - [GTK](../gtk_live/README.md)
@@ -20,7 +20,7 @@ interpreter backend and WASM3_DIR pointing at wasm3 v0.5.0. Start
 - [Win32](../windows_live/README.md) includes the Windows build step
 
 The Linux CI smoke test starts its own loopback peer. Run
-`python3 -B tests/live_refresh/check.py /absolute/path/to/libwasmtime.so`
+`zig run tests/live_refresh/peer.zig -- check /absolute/path/to/libwasmtime.so`
 after building the Linux library. It checks a damaged offer, both scenes,
 all 1,024 control and live ticks, and eight exact replies.
 
@@ -45,7 +45,7 @@ SHA-256 digests. Only the sender needs the four replacement files at
 runtime. Do not ship the entire build folder to the receiver.
 
 On a second runner with the matching fixture output, run
-`python3 tests/live_refresh/peer.py out 19301 --remote`. Forward the
+`zig run tests/live_refresh/peer.zig -- serve out 19301 --remote`. Forward the
 receiver's loopback port to this listener through SSH. Follow the host
 instructions above, using one peer log per matrix. Check the expected
 number of complete four-ACK sessions against the output of the sender.
@@ -61,7 +61,7 @@ selection-only channels keep their original contract. The workload
 modules are tiny, about 460 bytes each. Larger download times, module
 authorisation and production distribution are outside this experiment.
 
-For a native Zig sender instead of Python use the two-session smoke trial.
+To test the production sender instead, use the two-session smoke trial.
 Build it with `zig build etch-replacement-peer -Dsluice=false` on the sender
 and run `zig-out/bin/etch-replacement-peer deliver out 19301`. Connect from
 the Linux receiver with the forward in place.
@@ -77,10 +77,10 @@ exchange between two native processes with the same fixed workload.
 
 ### Recovery under delayed delivery
 
-Run `python3 -B tests/live_refresh/recovery.py ci "$WASMTIME_LIB"` after
+Run `zig run tests/live_refresh/peer.zig -- recovery ci "$WASMTIME_LIB"` after
 the remote Linux build. To include real network traffic use
-`python3 tests/live_refresh/recovery.py serve 19304` on the peer and
-`python3 tests/live_refresh/recovery.py run 19304 "$WASMTIME_LIB"` on
+`zig run tests/live_refresh/peer.zig -- recovery serve 19304` on the peer and
+`zig run tests/live_refresh/peer.zig -- recovery run 19304 "$WASMTIME_LIB"` on
 the receiver through a separate forward. Start with a fresh peer.
 
 Each session rejects a truncated record, invalid CRC and the wrong module

@@ -254,18 +254,18 @@ Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval
 
 ## Verify
 
-With Python Playwright and Chromium installed, run `python3 tests/navigation.py`
-after building. Set `CHROME` to select a local Chromium executable. The fixture
-uses a loopback-only HTTP server. It tests the live Wasm path, disabled scripts,
-missing bridge, and missing Wasm at phone and desktop widths.
+With Chromium installed, run
+`zig build test-browser-navigation -Dbrowser=true -Dsluice=false`. Set `CHROME`
+to use another executable. The fixture uses a loopback-only HTTP server. It
+tests the live Wasm path, disabled scripts, missing bridge, and missing Wasm at
+phone and desktop widths.
 
 
-Run `python3 tests/component_contract.py` to check the reference apps and
+Run `zig run tests/component_contract.zig` to check the reference apps and
 framework entry points. It also verifies that intentional violations fail.
-The Linux browser job links `tests/components_probe.c` against the native
-library and passes its path in `BURIN_COMPONENT_PROBE`. The browser test
-compares the native text, control order, IDs, labels and resolved styles
-with Chromium before and after navigation, including static fallback.
+The browser step links `tests/components_probe.c` against the native library.
+The test compares the native text, control order, IDs, labels and resolved
+styles with Chromium before and after navigation, including static fallback.
 
 ## Server-rendered pages
 

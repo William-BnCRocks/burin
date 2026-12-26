@@ -20,8 +20,9 @@ sh tests/android_image_runtime/run.sh --serial emulator-5554 --out /tmp/atlas-ru
 ```
 
 `sh tests/android_image_runtime/run.sh --help` lists every option. The script
-refuses a non-empty `--out`, and `check.py --preflight` (the only place target
-rules live) requires API 35 or above and defaults to an x86_64 emulator.
+refuses a non-empty `--out` and builds the checker (`check.zig`) with `--zig`.
+`check --preflight` (the only place target rules live) requires API 35 or above
+and defaults to an x86_64 emulator.
 It never selects a device, starts or stops an emulator, or restarts adb. It
 refuses to run if the test package is already installed (including for
 another user or with data kept). Every install is
@@ -50,9 +51,9 @@ uninstallation, cleans up its fixture and records the interruption in
 termination with SIGKILL prevents cleanup.
 
 Scratch files live in `OUT/tmp` and are removed unless `--keep-build` is set.
-Calling `check.py --apk` without `--install` drives an emulator whose fixture
-was installed externally. It leaves the installation in place and needs no
-`--aapt`.
+Calling the checker with `--apk` but without `--install` drives an emulator
+whose fixture was installed externally. It leaves the installation in place and
+needs no `--aapt`.
 
 ## ABIs, build-only and physical lab units
 
@@ -61,7 +62,7 @@ was installed externally. It leaves the installation in place and needs no
 `<triple>30-clang` and the APK path `lib/<abi>/`. The JNI library is linked
 with `-Wl,-z,max-page-size=16384`, and the build fails unless every `PT_LOAD`
 segment is 16 KiB aligned and the ELF machine matches the ABI
-(`check.py --check-elf`). The library is stored compressed and extracted
+(`check --check-elf`). The library is stored compressed and extracted
 (`extractNativeLibs="true"`), so the APK needs no 16 KiB zip alignment.
 
 ```sh
@@ -75,14 +76,14 @@ sh tests/android_image_runtime/run.sh --lab-arm64 --abi arm64-v8a --serial SERIA
 
 Device runs with `--abi arm64-v8a` require `--lab-arm64`, and `--lab-arm64`
 requires `--abi arm64-v8a` and `--serial`. The emulator path stays x86_64.
-`check.py` (`target_problem`) accepts a lab unit only when the serial is not
+`check.zig` (`targetProblem`) accepts a lab unit only when the serial is not
 `emulator-*` or `host:port`, `adb -s SERIAL get-devpath` starts with `usb:`,
 the API is 35 or later, `ro.product.cpu.abi` is
 `arm64-v8a` and listed in `abilist`, both qemu properties are empty or `0`,
 hardware, model and device are readable, and none of hardware, model, device
 or characteristics names an emulator or virtual board (`generic`, `ranchu`,
 `cuttlefish`, ...). Unreadable properties or adb errors fail closed. The target
-is checked by `check.py --preflight` before the build and again before install
+is checked by `check --preflight` before the build and again before install
 and before each mode.
 
 Use a dedicated, authorized lab unit with the screen already on and unlocked.
@@ -96,10 +97,11 @@ screenshots or logcat on lab units. It replaces the serial with `<lab-unit>`
 in output strings without altering JSON numbers, including when the serial
 contains only digits.
 
-Run the offline guards with a host C compiler and Zig 0.17.1 on Linux.
+Run the offline guards from the repository root with a host C compiler and Zig
+0.17.1 on Linux. Set `ZIG` when the `zig` on `PATH` is another version.
 
 ```sh
-ZIG=/path/to/zig python3 -IB tests/android_image_runtime/test_offline.py
+"${ZIG:-zig}" test tests/android_image_runtime/check_test.zig
 ```
 
 The geometry test links the Zig callback to the fixture's C emitter with a
@@ -115,11 +117,11 @@ call, lab argument refusals, refusal of a preexisting package, the literal
 the run, lab evidence without serial, logcat or screenshots for a digits-only
 serial, the 16 KiB ELF check, and refusal of a wrong, unreadable or
 ambiguous APK manifest package (fake aapt) before any adb call. They also
-send SIGTERM and SIGINT to a separate `check.py` process during a hanging fake
+send SIGTERM and SIGINT to a separate checker process during a hanging fake
 `am start`, and SIGTERM during a slow fake install. The wrapper tests also cover PID-only SIGTERM and
 group SIGINT during installation with stub build tools. Each case must exit
 unsuccessfully and uninstall exactly once.
-The script fails up front if the tree lacks `BurinHostView.setImageAtlas` or
+`run.sh` fails up front if the tree lacks `BurinHostView.setImageAtlas` or
 `burin_android_session_set_image_atlas`.
 
 ## Stages

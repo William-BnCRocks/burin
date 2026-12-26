@@ -35,15 +35,14 @@ shows the captions in reading order and the study link still works.
 
 ## Chromium check
 
-With Python Playwright and its Chromium available, run
+With Chromium installed, run
 
 ```sh
-python3 tests/component_slides.py
+zig build test-browser-slides -Dbrowser=true -Dsluice=false
 ```
 
-For an existing system browser use `CHROME=/usr/bin/chromium python3 tests/component_slides.py`.
-The test opens the generated file with scripts disabled and serves the same
-build through Playwright routing for the Wasm check. It measures layer bounds
+Set `CHROME` to use another executable. The test opens the generated page
+with scripts disabled, and again with the live Wasm. It measures layer bounds
 and opacity at 390, 768 and 1440 pixels. It seeks just before a clock tick and
 lets Chromium advance it, including after a flag is chosen twice. It pins steps
 the way a host would and checks keyboard order. The Wasm comparison alone
