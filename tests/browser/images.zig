@@ -2,7 +2,7 @@
 //! Argument: the site of tests/navigation_images.zig, built with the base `/`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const samples = @import("samples.zig");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
@@ -38,7 +38,7 @@ const Visit = struct {
     /// By default only the panel's image is short.
     pictures: enum { by_name, all_tall, all_short } = .by_name,
 
-    fn open(self: *Visit, files: *const Files, browser: *cdp.Browser) !void {
+    fn open(self: *Visit, files: *const Files, browser: *loupe.Browser) !void {
         self.* = .{ .files = files, .tab = undefined };
         self.tab = try Tab.open(browser, .{ .width = 1024, .height = 720, .route = .of(self) });
     }
@@ -163,8 +163,8 @@ const Visit = struct {
             .{ "document", &.{ "load", "error" } },
             .{ "window", &.{ "keydown", "pointerdown", "pointercancel", "wheel" } },
         }) |place| {
-            const member = cdp.connection.member;
-            const string = cdp.connection.string;
+            const member = loupe.connection.member;
+            const string = loupe.connection.string;
             const object = member(try self.tab.call(arena, "Runtime.evaluate", .{ .expression = place[0] }), "result");
             const listeners = member(try self.tab.call(arena, "DOMDebugger.getEventListeners", .{ .objectId = string(member(object, "objectId")) orelse return error.UnexpectedReply }), "listeners");
             for ((listeners orelse return error.UnexpectedReply).array.items) |listener| {
@@ -893,8 +893,8 @@ fn boundedDrops(visit: *Visit) !void {
     try tab.is("sessionStorage.getItem(" ++ storage_key ++ ") === null", .{});
 
     // Held drops are the only records with a version and nothing else.
-    const member = cdp.connection.member;
-    const string = cdp.connection.string;
+    const member = loupe.connection.member;
+    const string = loupe.connection.string;
     const arena = tab.arena();
     const maps = member(try tab.call(arena, "Runtime.evaluate", .{ .expression = "Map.prototype" }), "result");
     const found = member(try tab.call(arena, "Runtime.queryObjects", .{ .prototypeObjectId = string(member(maps, "objectId")).? }), "objects");
@@ -908,14 +908,14 @@ fn boundedDrops(visit: *Visit) !void {
         \\}
         ,
     });
-    const count = cdp.connection.integer(member(member(reply, "result"), "value")) orelse return error.UnexpectedReply;
+    const count = loupe.connection.integer(member(member(reply, "result"), "value")) orelse return error.UnexpectedReply;
     try tab.expect(count > 0 and count <= 50, "{d} drops are held", .{count});
 }
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try tabs.arguments(init, 1);
-    const server = try cdp.serveDir(init.gpa, init.io, args[0], &policy);
+    const server = try loupe.serveDir(init.gpa, init.io, args[0], &policy);
     defer server.deinit();
     const color: samples.Rgb = .{ 0x30, 0x64, 0xd8 };
     const files: Files = .{

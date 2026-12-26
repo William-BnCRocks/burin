@@ -2,7 +2,7 @@
 //! Arguments: the sites of examples/tracks.zig and tests/scroll_regions.zig, built with the base `./`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -65,7 +65,7 @@ const placed = "[['auto-0-2', 0, 72], ['23', 0, 31], ['37', 0, 55], ['42', 173, 
 const is_placed = "same(" ++ offsets ++ ", " ++ placed ++ ")";
 const last_pane = "all('[data-burin-scroll]').at(-1)";
 
-fn nestedRegions(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
+fn nestedRegions(browser: *loupe.Browser, site: *tabs.Site, is_live: bool) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .route = .of(site) });
     defer tab.close();
     try tab.goto(site.origin);
@@ -145,7 +145,7 @@ fn nestedRegions(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
 }
 
 /// Home links rendered by Wasm work on a host without directory indexes.
-fn portableHome(browser: *cdp.Browser, directory: []const u8, init: std.process.Init) !void {
+fn portableHome(browser: *loupe.Browser, directory: []const u8, init: std.process.Init) !void {
     var site: tabs.Site = try .init(init, directory);
     defer site.deinit();
     site.origin = "http://localhost/site/";

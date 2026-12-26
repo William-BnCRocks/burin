@@ -2,8 +2,8 @@
 //! Arguments: the site, widths such as `1280,390`, and the directory for `<width>/<page>.png`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
-const member = cdp.connection.member;
+const loupe = @import("loupe");
+const member = loupe.connection.member;
 
 const max_widths = 32;
 const max_width = 8192;
@@ -31,10 +31,10 @@ pub fn main(init: std.process.Init) !void {
         try pages.append(arena, name);
     };
 
-    const server = try cdp.serveDir(init.gpa, init.io, args[1], &.{});
+    const server = try loupe.serveDir(init.gpa, init.io, args[1], &.{});
     defer server.deinit();
     var stderr = std.Io.File.stderr().writerStreaming(init.io, &.{});
-    var browser = try cdp.Browser.launch(init.gpa, init.io, init.environ_map, .{
+    var browser = try loupe.Browser.launch(init.gpa, init.io, init.environ_map, .{
         // The only pages are those of the site.
         .has_no_sandbox = true,
         .extra_args = &.{"--hide-scrollbars"},
@@ -75,7 +75,7 @@ fn invalidWidths(widths: []const u8) error{InvalidWidths} {
 }
 
 /// The whole page as a PNG, however tall it is.
-fn capture(page: *cdp.Page, arena: std.mem.Allocator) ![]const u8 {
+fn capture(page: *loupe.Page, arena: std.mem.Allocator) ![]const u8 {
     const metrics = try page.call(arena, "Page.getLayoutMetrics", struct {}{});
     const size = member(metrics, "cssContentSize") orelse return error.UnexpectedReply;
     const reply = try page.call(arena, "Page.captureScreenshot", .{
@@ -83,7 +83,7 @@ fn capture(page: *cdp.Page, arena: std.mem.Allocator) ![]const u8 {
         .clip = .{ .x = 0, .y = 0, .width = member(size, "width"), .height = member(size, "height"), .scale = 1 },
         .captureBeyondViewport = true,
     });
-    const data = cdp.connection.string(member(reply, "data")) orelse return error.UnexpectedReply;
+    const data = loupe.connection.string(member(reply, "data")) orelse return error.UnexpectedReply;
     const decoder = std.base64.standard.Decoder;
     const png = try arena.alloc(u8, try decoder.calcSizeForSlice(data));
     try decoder.decode(png, data);

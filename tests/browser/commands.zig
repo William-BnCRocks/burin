@@ -3,7 +3,7 @@
 //! _disclosures.zig, _headerless.zig, _high_ids.zig and _command_free.zig, built with the base `./`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -12,7 +12,7 @@ const launcher = "role('button', 'Commands')";
 const query = "role('combobox')";
 const no_dialog = "role('dialog').length === 0";
 
-fn commands(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
+fn commands(browser: *loupe.Browser, site: *tabs.Site, is_live: bool) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .width = 360, .height = 640, .script = tabs.fake_clock, .route = .of(site) });
     defer tab.close();
     try tab.goto(origin);
@@ -164,7 +164,7 @@ fn commands(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
     try tab.noErrors();
 }
 
-fn emptySelect(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
+fn emptySelect(browser: *loupe.Browser, site: *tabs.Site, is_live: bool) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .width = 599, .height = 700, .route = .of(site) });
     defer tab.close();
     try tab.goto(origin);
@@ -194,7 +194,7 @@ fn emptySelect(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
     try tab.noErrors();
 }
 
-fn disclosures(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
+fn disclosures(browser: *loupe.Browser, site: *tabs.Site, is_live: bool) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .width = 400, .height = 700, .route = .of(site) });
     defer tab.close();
     const outer = "'details > summary[data-burin-id=\"2\"]'";
@@ -245,7 +245,7 @@ fn disclosures(browser: *cdp.Browser, site: *tabs.Site, is_live: bool) !void {
     try tab.noErrors();
 }
 
-fn headerless(browser: *cdp.Browser, site: *tabs.Site) !void {
+fn headerless(browser: *loupe.Browser, site: *tabs.Site) !void {
     const tab = try Tab.open(browser, .{ .width = 240, .height = 700, .route = .of(site) });
     defer tab.close();
     try tab.goto(origin);
@@ -270,7 +270,7 @@ const has_unique_ids =
 ;
 
 /// IDs above the signed 32-bit range survive shortcuts, focus and anchoring.
-fn highIds(browser: *cdp.Browser, site: *tabs.Site) !void {
+fn highIds(browser: *loupe.Browser, site: *tabs.Site) !void {
     const tab = try Tab.open(browser, .{ .width = 400, .height = 700, .route = .of(site) });
     defer tab.close();
     try tab.goto(origin);
@@ -338,7 +338,7 @@ const Mixed = struct {
 };
 
 /// Commands need the module that the page was generated with.
-fn mismatchedCommands(browser: *cdp.Browser, init: std.process.Init, site: *tabs.Site, plain: *tabs.Site) !void {
+fn mismatchedCommands(browser: *loupe.Browser, init: std.process.Init, site: *tabs.Site, plain: *tabs.Site) !void {
     const arena = init.arena.allocator();
     const read = struct {
         fn read(from: *tabs.Site, name: []const u8) ![]const u8 {

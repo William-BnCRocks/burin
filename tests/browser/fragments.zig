@@ -2,7 +2,7 @@
 //! Arguments: the page of examples/response_blocks.zig.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -72,7 +72,7 @@ fn whole(tab: *Tab) !void {
     try tab.until("one('main').textContent === 'Whole page'", .{});
 }
 
-fn check(browser: *cdp.Browser, app: *App, is_live: bool) !void {
+fn check(browser: *loupe.Browser, app: *App, is_live: bool) !void {
     app.is_holding = is_live;
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .route = .of(app) });
     defer tab.close();
@@ -140,7 +140,7 @@ fn check(browser: *cdp.Browser, app: *App, is_live: bool) !void {
     try tab.noErrors();
 }
 
-fn historyAndFocus(browser: *cdp.Browser, app: *App) !void {
+fn historyAndFocus(browser: *loupe.Browser, app: *App) !void {
     const nested = "(path) => one('#thread #nested').textContent === path";
     app.is_holding = true;
     const tab = try Tab.open(browser, .{ .route = .of(app) });

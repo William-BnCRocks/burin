@@ -2,7 +2,7 @@
 //! Arguments: the output of `etch-preview` for tests/etch_preview_fixture.zig.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 const eql = std.mem.eql;
@@ -252,7 +252,7 @@ fn checkSize(site: *tabs.Site) !void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try tabs.arguments(init, 1);
-    const server = try cdp.serveDir(init.gpa, init.io, args[0], &.{});
+    const server = try loupe.serveDir(init.gpa, init.io, args[0], &.{});
     defer server.deinit();
     var preview: Preview = .{ .site = try .init(init, args[0]), .origin = try server.url(init.arena.allocator(), "") };
     defer preview.site.deinit();

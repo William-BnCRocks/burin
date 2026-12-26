@@ -2,7 +2,7 @@
 //! Arguments: the site of examples/slides.zig, built with the base `./`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -61,7 +61,7 @@ fn seek(tab: *Tab) ![]const u8 {
     , .{});
 }
 
-fn standalone(browser: *cdp.Browser, root: []const u8, width: u32) !void {
+fn standalone(browser: *loupe.Browser, root: []const u8, width: u32) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = false, .reduced_motion = true, .width = width, .height = 844 });
     defer tab.close();
     const still = "one('[data-burin-layer=clock]').getAnimations({ subtree: true }).length === 0";
@@ -109,7 +109,7 @@ fn standalone(browser: *cdp.Browser, root: []const u8, width: u32) !void {
     try tab.until("focused(role('link', 'Study tip'))", .{});
 }
 
-fn linked(browser: *cdp.Browser, site: *tabs.Site, width: u32) !void {
+fn linked(browser: *loupe.Browser, site: *tabs.Site, width: u32) !void {
     const tab = try Tab.open(browser, .{ .width = width, .height = 844, .route = .of(site) });
     defer tab.close();
     const tip = "role('link', 'Study tip')";

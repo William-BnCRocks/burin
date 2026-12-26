@@ -14,9 +14,9 @@
             .hash = "sinebar-0.2.0-X9PGUchHHQDFapNBSFnS5Rco1_pngcxJVVt1A2P4g3Ae",
             .lazy = true,
         },
-        .jig = .{
-            .url = "git+https://github.com/William-BnCRocks/jig#22ef129d4d4f263fac85fbd0b56f744be07893c2",
-            .hash = "jig-0.1.0-JcSByjyKFgAoHgCudFvT8uEXRlwSPozdN1v0BxjzPD7k",
+        .loupe = .{
+            .url = "git+https://github.com/William-BnCRocks/loupe#e019511a68556d58d89f718391a6b0a344e8541c",
+            .hash = "loupe-0.1.0-jeXcrZbXAQC3BTMuJJ1XrMcMLYLMuQjSDkVjYinH20_P",
             .lazy = true,
         },
     },

@@ -588,11 +588,11 @@ pub fn build(b: *std.Build) void {
     etch_serve.addArg(b.fmt("{d}", .{b.option(u16, "etch-port", "Loopback preview port (0 selects a free port)") orelse 8080}));
     b.step("etch-preview-serve", "Serve the Etch HTML tester on loopback").dependOn(&etch_serve.step);
     // A plain build never fetches the harness, and neither does a package that depends on this one.
-    const jig = if (b.option(bool, "browser", "Fetch the Chromium harness that test-browser and preview-screenshots need (default: false)") orelse false)
-        b.lazyDependency("jig", .{ .target = b.graph.host, .optimize = optimize })
+    const loupe = if (b.option(bool, "browser", "Fetch the Chromium harness that test-browser and preview-screenshots need (default: false)") orelse false)
+        b.lazyDependency("loupe", .{ .target = b.graph.host, .optimize = optimize })
     else
         null;
-    addBrowserSteps(b, jig, etch_tester, optimize);
+    addBrowserSteps(b, loupe, etch_tester, optimize);
     const preview_dir: std.Build.InstallDir = .{ .custom = "preview" };
     const preview_files = b.addWriteFiles();
     _ = preview_files.addCopyDirectory(portable_site, "", .{});
@@ -601,7 +601,7 @@ pub fn build(b: *std.Build) void {
     b.step("preview-bundle", "Package a relocatable HTML/Wasm component site")
         .dependOn(&b.addInstallFileWithDir(previewArchive(b, preview_files.getDirectory(), app_source, optimize), preview_dir, "preview.zip").step);
     const screenshots_step = b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium (needs -Dbrowser=true)");
-    if (jig) |harness| {
+    if (loupe) |harness| {
         const screens = previewScreenshots(b, harness, preview_files.getDirectory(), widths, optimize);
         screenshots_step.dependOn(&b.addInstallDirectory(.{ .source_dir = screens, .install_dir = preview_dir, .install_subdir = "screenshots" }).step);
     } else screenshots_step.dependOn(&b.addFail(needs_browser).step);
@@ -2268,7 +2268,7 @@ fn componentProbe(b: *std.Build, source: []const u8, optimize: std.builtin.Optim
 }
 
 /// Tests of generated pages in a real Chromium. Each suite builds the sites it needs.
-fn addBrowserSteps(b: *std.Build, jig: ?*std.Build.Dependency, etch_tester: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
+fn addBrowserSteps(b: *std.Build, loupe: ?*std.Build.Dependency, etch_tester: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
     const Suite = struct { name: []const u8, about: []const u8, sites: []const [2][]const u8 };
     const suites = [_]Suite{
         .{ .name = "commands", .about = "the command palette, popovers and toasts", .sites = &.{
@@ -2295,7 +2295,7 @@ fn addBrowserSteps(b: *std.Build, jig: ?*std.Build.Dependency, etch_tester: *std
     for (suites) |suite| {
         const step = b.step(b.fmt("test-browser-{s}", .{suite.name}), b.fmt("Check {s} in Chromium (needs -Dbrowser=true)", .{suite.about}));
         all.dependOn(step);
-        const harness = jig orelse {
+        const harness = loupe orelse {
             step.dependOn(&b.addFail(needs_browser).step);
             continue;
         };
@@ -2303,7 +2303,7 @@ fn addBrowserSteps(b: *std.Build, jig: ?*std.Build.Dependency, etch_tester: *std
             .root_source_file = b.path(b.fmt("tests/browser/{s}.zig", .{suite.name})),
             .target = b.graph.host,
             .optimize = optimize,
-            .imports = &.{.{ .name = "jig", .module = harness.module("jig") }},
+            .imports = &.{.{ .name = "loupe", .module = harness.module("loupe") }},
         }) }));
         run.setCwd(b.path("."));
         run.has_side_effects = true;
@@ -2349,12 +2349,12 @@ fn previewArchive(b: *std.Build, site: std.Build.LazyPath, source: std.Build.Laz
 }
 
 /// Captures every page of a portable site at each width.
-fn previewScreenshots(b: *std.Build, jig: *std.Build.Dependency, site: std.Build.LazyPath, widths: []const u8, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+fn previewScreenshots(b: *std.Build, loupe: *std.Build.Dependency, site: std.Build.LazyPath, widths: []const u8, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
     const tool = b.addRunArtifact(b.addExecutable(.{ .name = "component-screenshots", .root_module = b.createModule(.{
         .root_source_file = b.path("scripts/component_screenshots.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-        .imports = &.{.{ .name = "jig", .module = jig.module("jig") }},
+        .imports = &.{.{ .name = "loupe", .module = loupe.module("loupe") }},
     }) }));
     tool.addDirectoryArg(site);
     tool.addArg(widths);

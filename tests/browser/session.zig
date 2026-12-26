@@ -2,7 +2,7 @@
 //! Arguments: the sites of examples/tasks.zig and tests/session_disclosures.zig, built with the base `/`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -53,14 +53,14 @@ fn hasIntegrity(tab: *Tab, site: *tabs.Site) !void {
     try tab.is("(hash) => one('.burin[data-burin-session]').dataset.burinWasm === 'sha256-' + hash", .{std.base64.standard.Encoder.encode(&text, &digest)});
 }
 
-fn openTab(browser: *cdp.Browser, site: *tabs.Site, has_scripts: bool) !*Tab {
+fn openTab(browser: *loupe.Browser, site: *tabs.Site, has_scripts: bool) !*Tab {
     const tab = try Tab.open(browser, .{ .has_scripts = has_scripts, .width = 960, .height = 480, .route = .of(site) });
     errdefer tab.close();
     try tab.goto(origin);
     return tab;
 }
 
-fn staticTasks(browser: *cdp.Browser, site: *tabs.Site) !void {
+fn staticTasks(browser: *loupe.Browser, site: *tabs.Site) !void {
     const tab = try openTab(browser, site, false);
     defer tab.close();
     try hasIntegrity(tab, site);
@@ -72,7 +72,7 @@ fn staticTasks(browser: *cdp.Browser, site: *tabs.Site) !void {
     try tab.noErrors();
 }
 
-fn staticDisclosures(browser: *cdp.Browser, site: *tabs.Site) !void {
+fn staticDisclosures(browser: *loupe.Browser, site: *tabs.Site) !void {
     const tab = try openTab(browser, site, false);
     defer tab.close();
     try hasIntegrity(tab, site);
@@ -103,7 +103,7 @@ fn leavesShortcutAlone(tab: *Tab) !void {
     try tab.is("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))", .{});
 }
 
-fn disclosures(browser: *cdp.Browser, site: *tabs.Site) !void {
+fn disclosures(browser: *loupe.Browser, site: *tabs.Site) !void {
     const tab = try openTab(browser, site, true);
     defer tab.close();
     try tab.ready();
@@ -272,7 +272,7 @@ fn leavesNatively(tab: *Tab) !void {
     , .{suffix});
 }
 
-fn tasks(browser: *cdp.Browser, site: *tabs.Site) !void {
+fn tasks(browser: *loupe.Browser, site: *tabs.Site) !void {
     const tab = try openTab(browser, site, true);
     defer tab.close();
     try tab.ready();

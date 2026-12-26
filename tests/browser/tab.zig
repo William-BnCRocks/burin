@@ -1,4 +1,4 @@
-//! A tab for the browser tests: `jig.cdp` with waiting, routes and history.
+//! A tab for the browser tests: `loupe` with waiting, routes and history.
 //!
 //! Every `code` is JavaScript that sees the helpers in `prelude`. It is a value or
 //! a function, and a function gets `args`. A `target` is code for one element,
@@ -8,15 +8,15 @@
 //! its reply, so a held request can never block the browser from answering.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Value = std.json.Value;
-const member = cdp.connection.member;
-const string = cdp.connection.string;
-const integer = cdp.connection.integer;
+const member = loupe.connection.member;
+const string = loupe.connection.string;
+const integer = loupe.connection.integer;
 
-pub const Server = cdp.Server;
+pub const Server = loupe.Server;
 pub const Header = std.http.Header;
 
 const WAIT_MS: u32 = 5_000;
@@ -135,9 +135,9 @@ const switches = [_][]const u8{
     "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
 };
 
-pub fn launch(init: std.process.Init) !cdp.Browser {
+pub fn launch(init: std.process.Init) !loupe.Browser {
     var stderr = Io.File.stderr().writerStreaming(init.io, &.{});
-    return cdp.Browser.launch(init.gpa, init.io, init.environ_map, .{
+    return loupe.Browser.launch(init.gpa, init.io, init.environ_map, .{
         // The only pages are our own.
         .has_no_sandbox = true,
         .extra_args = &switches,
@@ -256,7 +256,7 @@ pub const Site = struct {
         };
         self.gpa.free(self.buffer);
         self.buffer = body;
-        return .{ .respond = .{ .content_type = cdp.static_server.contentType(path), .body = body } };
+        return .{ .respond = .{ .content_type = loupe.static_server.contentType(path), .body = body } };
     }
 };
 
@@ -275,7 +275,7 @@ pub const Options = struct {
 pub const Tab = struct {
     gpa: Allocator,
     io: Io,
-    page: cdp.Page,
+    page: loupe.Page,
     /// Holds what the test reads and the log. A tab lives for one test.
     arena_state: std.heap.ArenaAllocator,
     requests: std.ArrayList(Request) = .empty,
@@ -290,7 +290,7 @@ pub const Tab = struct {
     /// Decides how the mouse is reported.
     is_touch: bool,
 
-    pub fn open(browser: *cdp.Browser, options: Options) !*Tab {
+    pub fn open(browser: *loupe.Browser, options: Options) !*Tab {
         const self = try browser.gpa.create(Tab);
         errdefer browser.gpa.destroy(self);
         self.* = .{
@@ -344,7 +344,7 @@ pub const Tab = struct {
     }
 
     fn deadline(self: *Tab, ms: u32) Io.Timeout {
-        return cdp.websocket.milliseconds(self.io, ms);
+        return loupe.websocket.milliseconds(self.io, ms);
     }
 
     /// For `Connection`.
@@ -612,9 +612,10 @@ pub const Tab = struct {
             .null => false,
             .bool => |own| own,
             .string => |own| own.len > 0,
+            .integer => |own| own != 0,
+            .float => |own| own != 0,
             .number_string => |own| !std.mem.eql(u8, own, "0"),
             .array, .object => true,
-            else => true,
         };
     }
 

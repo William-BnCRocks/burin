@@ -3,7 +3,7 @@
 //! headless shell has no window that could fill the screen.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -31,8 +31,8 @@ const fullscreen_button = "all('[data-burin-action=fullscreen]')[0]";
 const lock_button = "'[data-burin-action=pointer_lock]'";
 
 const Stand = struct {
-    browser: *cdp.Browser,
-    server: *cdp.Server,
+    browser: *loupe.Browser,
+    server: *loupe.Server,
 
     fn url(self: Stand, tab: *Tab, path: []const u8) ![]const u8 {
         return self.server.url(tab.arena(), path);
@@ -278,7 +278,7 @@ pub fn main(init: std.process.Init) !void {
     var dir = try std.Io.Dir.cwd().openDir(init.io, args[0], .{});
     defer dir.close(init.io);
     const page = try dir.readFileAlloc(init.io, "console.html", arena, .unlimited);
-    const server = try cdp.Server.start(init.gpa, init.io, .{ .dir = dir, .headers = &headers, .files = &.{
+    const server = try loupe.Server.start(init.gpa, init.io, .{ .dir = dir, .headers = &headers, .files = &.{
         .{ .path = "signal.html", .body = signal_page },
         .{ .path = "signal.css", .body = signal_style },
         .{ .path = "signal.js", .body = signal_script },

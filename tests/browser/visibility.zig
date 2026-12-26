@@ -2,7 +2,7 @@
 //! Argument: the site of examples/visibility.zig.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -158,7 +158,7 @@ fn answered(tab: *Tab) !tabs.Request {
     return tab.fail("the post has no answer", .{});
 }
 
-fn check(browser: *cdp.Browser, host: *Host, is_live: bool, dpr: f64) !void {
+fn check(browser: *loupe.Browser, host: *Host, is_live: bool, dpr: f64) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .dpr = dpr, .width = 901, .route = .of(host) });
     defer tab.close();
     try tab.goto(origin ++ "?start");

@@ -3,7 +3,7 @@
 //! Arguments: the sites of examples/authoring/media.zig built with the bases `/` and `./`.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const samples = @import("samples.zig");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
@@ -65,9 +65,9 @@ fn pairImage(arena: std.mem.Allocator, cell: usize) !Image {
 }
 
 /// Every file of the site and the media that its pages ask for, all under `prefix`.
-fn stage(init: std.process.Init, path: []const u8, prefix: []const u8) ![]const cdp.static_server.MemoryFile {
+fn stage(init: std.process.Init, path: []const u8, prefix: []const u8) ![]const loupe.static_server.MemoryFile {
     const arena = init.arena.allocator();
-    var files: std.ArrayList(cdp.static_server.MemoryFile) = .empty;
+    var files: std.ArrayList(loupe.static_server.MemoryFile) = .empty;
     var dir = try std.Io.Dir.cwd().openDir(init.io, path, .{ .iterate = true });
     defer dir.close(init.io);
     var walker = try dir.walk(arena);
@@ -253,7 +253,7 @@ fn checkEdges(tab: *Tab) !void {
     }
 }
 
-fn exercise(browser: *cdp.Browser, origin: []const u8, is_live: bool, width: u32, height: u32) !void {
+fn exercise(browser: *loupe.Browser, origin: []const u8, is_live: bool, width: u32, height: u32) !void {
     const tab = try Tab.open(browser, .{ .has_scripts = is_live, .width = width, .height = height });
     defer tab.close();
     const has_tracks = width >= 700;
@@ -331,7 +331,7 @@ pub fn main(init: std.process.Init) !void {
     var browser = try tabs.launch(init);
     defer browser.deinit();
     for (args, [_][]const u8{ "", "mounted/" }) |site, prefix| {
-        const server = try cdp.serveFiles(init.gpa, init.io, try stage(init, site, prefix), &.{.{
+        const server = try loupe.serveFiles(init.gpa, init.io, try stage(init, site, prefix), &.{.{
             .name = "Content-Security-Policy",
             .value = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; base-uri 'none'; form-action 'self'",
         }});

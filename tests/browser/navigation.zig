@@ -3,7 +3,7 @@
 //! linked with the same app, which prints the controls through the C ABI.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
@@ -51,7 +51,7 @@ const unavailable: tabs.Action = .{ .respond = .{ .status = 503, .body = "Unavai
 
 const Stand = struct {
     init: std.process.Init,
-    browser: *cdp.Browser,
+    browser: *loupe.Browser,
     origin: []const u8,
     probe: []const u8,
 
@@ -274,7 +274,7 @@ fn exerciseRemountedForm(stand: Stand) !void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try tabs.arguments(init, 2);
-    const server = try cdp.serveDir(init.gpa, init.io, args[0], &policy);
+    const server = try loupe.serveDir(init.gpa, init.io, args[0], &policy);
     defer server.deinit();
     var browser = try tabs.launch(init);
     defer browser.deinit();

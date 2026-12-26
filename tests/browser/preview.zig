@@ -2,12 +2,12 @@
 //! Arguments: preview.zip, the screenshots at 1280 and 390 pixels, and a directory to extract to.
 
 const std = @import("std");
-const cdp = @import("jig").cdp;
+const loupe = @import("loupe");
 const samples = @import("samples.zig");
 const tabs = @import("tab.zig");
 const Tab = tabs.Tab;
 
-fn exercise(browser: *cdp.Browser, base: []const u8, has_wasm: bool) !void {
+fn exercise(browser: *loupe.Browser, base: []const u8, has_wasm: bool) !void {
     const tab = try Tab.open(browser, .{});
     defer tab.close();
     const draft = "'textarea'";
@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     try std.Uri.Component.percentEncode(&path.writer, try dir.realPathFileAlloc(init.io, ".", arena), isPlain);
     try exercise(&browser, try std.mem.concat(arena, u8, &.{ "file://", path.written(), "/" }), false);
     std.debug.print("pages opened as files passed\n", .{});
-    const server = try cdp.serveDir(init.gpa, init.io, std.fs.path.dirname(args[2]).?, &.{});
+    const server = try loupe.serveDir(init.gpa, init.io, std.fs.path.dirname(args[2]).?, &.{});
     defer server.deinit();
     const base = try std.mem.concat(arena, u8, &.{ "/", std.fs.path.basename(args[2]), "/" });
     try exercise(&browser, try server.url(arena, base), true);
