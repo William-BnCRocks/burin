@@ -85,8 +85,8 @@ pub const NodeMotionReport = struct {
     /// Node snapshots read across all frames.
     nodes_checked: u64 = 0,
     /// Every defect found, including any that did not fit in the caller's buffer.
-    total_findings: u32 = 0,
-    counts: std.EnumArray(NodeMotionRule, u32) = .initFill(0),
+    total_findings: u64 = 0,
+    counts: std.EnumArray(NodeMotionRule, u64) = .initFill(0),
     buffer: []NodeMotionFinding,
 
     /// False when a defect was found or when the sequence contained no nodes to check.
@@ -96,7 +96,7 @@ pub const NodeMotionReport = struct {
 
     /// Stored findings, ordered by frame.
     pub fn findingSlice(self: *const NodeMotionReport) []const NodeMotionFinding {
-        return self.buffer[0..@min(self.total_findings, self.buffer.len)];
+        return self.buffer[0..@intCast(@min(self.total_findings, self.buffer.len))];
     }
 
     pub fn writeSummaryText(self: *const NodeMotionReport, writer: anytype) !void {
@@ -112,7 +112,7 @@ pub const NodeMotionReport = struct {
     }
 
     fn record(self: *NodeMotionReport, frame: u32, node: MotionNode, defect: Defect) void {
-        if (self.total_findings < self.buffer.len) self.buffer[self.total_findings] = .{
+        if (self.total_findings < self.buffer.len) self.buffer[@intCast(self.total_findings)] = .{
             .frame = frame,
             .node_id = node.node_id,
             .rule = defect.rule,
@@ -177,7 +177,9 @@ pub fn verifyNodeMotion(
             const node = shown(raw) orelse continue;
             const track: Track = .init(clip, node.node_id, position);
             if (track.opacityDefect(clip, position, policy)) |defect| report.record(frame, node, defect);
-            if (track.motionDefect(policy)) |defect| report.record(frame, node, defect);
+            for (track.motionDefects(policy)) |found| {
+                if (found) |defect| report.record(frame, node, defect);
+            }
         }
         for (frames[index - 1], 0..) |raw, position| {
             const last = shown(raw) orelse continue;
@@ -273,10 +275,10 @@ const Track = struct {
         const vanished = self.seen[3] == null;
         if (vanished and self.scalesOut()) return null;
 
-        const pace = if (self.joined[1]) before - opacityOf(self.seen[1]) else 0.0;
-        const fading = @abs(pace) > min_fade_pace and @abs(pace) <= policy.max_opacity_step;
-        const expected = @max(if (after > before) pace else -pace, 0.0);
-        if (fading and step > policy.max_mid_fade_step and step > 3.0 * expected) {
+        // Compared by size alone, so a pulse that turns around at an even pace is not a cut.
+        const pace = if (self.joined[1]) @abs(before - opacityOf(self.seen[1])) else 0.0;
+        const fading = pace > min_fade_pace and pace <= policy.max_opacity_step;
+        if (fading and step > policy.max_mid_fade_step and step > 3.0 * pace) {
             return .{ .rule = .fade_cut, .measured = step, .limit = policy.max_mid_fade_step };
         }
         if (vanished) {
@@ -338,13 +340,15 @@ const Track = struct {
         return .{ .delta = .{ b.x - a.x, b.y - a.y, b.width - a.width, b.height - a.height } };
     }
 
-    fn motionDefect(self: *const Track, policy: NodeMotionPolicy) ?Defect {
-        const last = self.stepAt(2) orelse return null;
-        if (last.jump(policy)) |defect| return defect;
-        const middle = self.stepAt(1) orelse return null;
-        const first = self.stepAt(0) orelse return null;
+    /// A jump alone, or the worst jiggle and the worst snap. One axis never counts as both.
+    fn motionDefects(self: *const Track, policy: NodeMotionPolicy) [2]?Defect {
+        const none: [2]?Defect = @splat(null);
+        const last = self.stepAt(2) orelse return none;
+        if (last.jump(policy)) |defect| return .{ defect, null };
+        const middle = self.stepAt(1) orelse return none;
+        const first = self.stepAt(0) orelse return none;
         // A jump is already its own finding. Its speed says nothing about the motion around it.
-        if (middle.jump(policy) != null or first.jump(policy) != null) return null;
+        if (middle.jump(policy) != null or first.jump(policy) != null) return none;
 
         var jiggle: f32 = 0.0;
         var snap: f32 = 0.0;
@@ -355,9 +359,10 @@ const Track = struct {
                 snap = @max(snap, @abs(c));
             }
         }
-        if (jiggle > 0.0) return .{ .rule = .jiggle, .measured = jiggle, .limit = policy.min_jiggle_px };
-        if (snap > 0.0) return .{ .rule = .snap, .measured = snap, .limit = policy.min_snap_speed_px };
-        return null;
+        return .{
+            if (jiggle > 0.0) .{ .rule = .jiggle, .measured = jiggle, .limit = policy.min_jiggle_px } else null,
+            if (snap > 0.0) .{ .rule = .snap, .measured = snap, .limit = policy.min_snap_speed_px } else null,
+        };
     }
 };
 
@@ -601,6 +606,51 @@ test "node motion: planted fade_cut is caught in both directions" {
     try expectOpacity(&.{ 0.6, 0.5, 0.4, null, null }, &.{}, &cut);
     // Leaving one faint frame behind does not disguise a pop.
     try expectOpacity(&.{ 1, 1, 1, 0.05, 0 }, &.{}, &cut);
+}
+
+test "node motion: an opacity reversal is measured against the size of the previous step" {
+    try expectOpacity(&.{ 0.4, 0.8, 0.4 }, &.{}, &.{});
+    try expectOpacity(&.{ 0.8, 0.4, 0.8, 0.4, 0.8 }, &.{}, &.{});
+    // Over three times the previous step is a cut whichever way the fade was going.
+    try expectOpacity(&.{ 0.5, 0.6, 0.2 }, &.{}, &.{.{ .frame = 2, .node_id = 7, .rule = .fade_cut }});
+    try expectOpacity(&.{ 0.5, 0.4, 0.8 }, &.{}, &.{.{ .frame = 2, .node_id = 7, .rule = .fade_cut }});
+    // Vanishing right after a brisk fade-in is still a pop.
+    try expectOpacity(&.{ 0.4, 0.8, null }, &.{}, &.{.{ .frame = 2, .node_id = 7, .rule = .pop_out }});
+}
+
+test "node motion: jiggle on one axis does not hide a snap on another" {
+    const xs = [_]f32{ 0, 1, 0, 1 };
+    const ys = [_]f32{ 0, 10, 20, 10 };
+    var clip: TestClip(4, 1) = .{};
+    for (xs, ys, 0..) |x, y, i| clip.add(i, .{ .node_id = 7, .x = x, .y = y, .width = 40, .height = 40 });
+    const report = try clip.verify(&.{});
+    try expectFindings(&.{
+        .{ .frame = 3, .node_id = 7, .rule = .jiggle },
+        .{ .frame = 3, .node_id = 7, .rule = .snap },
+    }, &report);
+    try std.testing.expectEqual(1, report.findingSlice()[0].measured);
+    try std.testing.expectEqual(10, report.findingSlice()[1].measured);
+
+    const none = try verifyNodeMotion(&clip.slices, &.{}, .{}, &.{});
+    try std.testing.expectEqual(2, none.total_findings);
+    try std.testing.expectEqual(1, none.counts.get(.jiggle));
+    try std.testing.expectEqual(1, none.counts.get(.snap));
+
+    // On a single axis, a fast oscillation is jiggle alone.
+    try expectPath(&.{ 0, 10, 0, 10, 10 }, &.{}, &.{.{ .frame = 3, .node_id = 7, .rule = .jiggle }});
+}
+
+test "node motion: finding counters keep counting past 32 bits" {
+    const max = std.math.maxInt(u32);
+    var one: [1]NodeMotionFinding = undefined;
+    var report: NodeMotionReport = .{ .frames_checked = 2, .nodes_checked = 2, .total_findings = max, .counts = .initFill(max), .buffer = &one };
+    const node: MotionNode = .{ .node_id = 7, .x = 0, .y = 0, .width = 9, .height = 9 };
+    report.record(1, node, .{ .rule = .jump, .measured = 100, .limit = 64 });
+    try std.testing.expectEqual(@as(u64, max) + 1, report.total_findings);
+    try std.testing.expectEqual(@as(u64, max) + 1, report.counts.get(.jump));
+    try std.testing.expectEqual(max, report.counts.get(.snap));
+    try std.testing.expectEqual(1, report.findingSlice().len);
+    try std.testing.expect(!report.ok());
 }
 
 test "node motion: a declared cut excuses only its own pair" {
